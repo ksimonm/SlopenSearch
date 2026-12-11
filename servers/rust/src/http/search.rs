@@ -34,6 +34,12 @@ use std::collections::{HashMap, HashSet};
 
 // ------------------------------------------------------------------ run search
 
+struct AggregationMatch<'a> {
+    doc: &'a Value,
+    position: usize,
+    number: u32,
+}
+
 pub fn run_search(
     store: &Store,
     url_name: &str,
@@ -248,14 +254,28 @@ pub fn run_search(
         .or_else(|| req.param("terminate_after").and_then(|v| v.parse::<i64>().ok()));
     let mut matched: Vec<MultiHit> = vec![];
     let mut shards = 0i64;
+    let agg_section = bodym
+        .iter()
+        .rfind(|(key, _)| matches!(key.as_str(), "aggs" | "aggregations"))
+        .and_then(|(_, value)| value.as_object());
+    let simple_aggs = names.len() == 1
+        && agg_section.is_some_and(|aggs| crate::aggs::simple_agg_tree(aggs, &store.indices[&names[0]]));
+    let sampler = agg_section.is_some_and(|aggs| crate::aggs::contains_sampler(&Value::Object(aggs.clone())));
+    let hit_page_params = req.query.iter().all(|(k, _)| {
+        matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache")
+    });
+    let aggregations_only = size == 0 && simple_aggs && !sampler && hit_page_params
+        && req.param("scroll").is_none()
+        && bodym.keys().all(|k| matches!(
+            k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "aggs" | "aggregations"
+        ));
+    let mut aggregation_matches = None;
     // a top-level match ranked by score where only the page is read: keep
     // the best `from + size` hits (score desc, then index order, as the
     // stable score sort orders them) and count the rest
     let topk_body = names.len() == 1
         && bodym.keys().all(|k| matches!(k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout"))
-        && req.query.iter().all(|(k, _)| {
-            matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache")
-        });
+        && hit_page_params;
     // a search sorted by fields (and `_doc`) where only the page is read:
     // select the page from sort columns (see search::sort_topk)
     let sort_topk_specs = if names.len() == 1
@@ -272,7 +292,7 @@ pub fn run_search(
     } else {
         None
     };
-    let mut topk_total: Option<usize> = None;
+    let mut total_matches: Option<usize> = None;
     for n in names {
         let idx = &store.indices[n];
         if let Some(e) = shared::read_block_error(idx) {
@@ -315,20 +335,10 @@ pub fn run_search(
         // both tables hold as many ids (no document lacks doc values here)
         let docs_match = cands.is_some() && idx.docs.len() == idx.doc_values.len();
         let named_queries = crate::search::request::find_query_name(qv).is_some();
-        let topk = topk_body
-            && !verify
-            && !dup_ids
-            && !named_queries
-            && routing_tokens.is_none()
-            && pref_shard.is_none()
-            && cands.as_ref().is_some_and(|c| c.results.is_some());
-        let sort_topk = sort_topk_specs.is_some()
-            && !verify
-            && !dup_ids
-            && !named_queries
-            && routing_tokens.is_none()
-            && pref_shard.is_none()
-            && cands.as_ref().is_some_and(|c| c.results.is_some());
+        let direct_all = !verify && !dup_ids && !named_queries && routing_tokens.is_none() && pref_shard.is_none();
+        let has_results = direct_all && cands.as_ref().is_some_and(|c| c.results.is_some());
+        let topk = topk_body && has_results;
+        let sort_topk = sort_topk_specs.is_some() && has_results;
         if sort_topk {
             let c = cands.as_ref().unwrap();
             let results = c.results.as_ref().unwrap();
@@ -354,7 +364,7 @@ pub fn run_search(
                     let score = crate::mapping::knn::f32r(results[k].1);
                     matched.push(MultiHit { idx_name: n, id, doc, score, pos: i as i64, named: Vec::new() });
                 }
-                topk_total = Some(sel.count);
+                total_matches = Some(sel.count);
                 continue;
             }
         }
@@ -394,16 +404,45 @@ pub fn run_search(
                     let Some(doc) = idx.docs.get(id) else { continue };
                     matched.push(MultiHit { idx_name: n, id, doc, score, pos: i as i64, named: Vec::new() });
                 }
-                topk_total = Some(count);
+                total_matches = Some(count);
                 continue;
             }
         }
         // direct results without per-hit work beyond the hit itself: build the
         // hits on several threads (in index order)
-        let direct_all = !verify && !dup_ids && !named_queries && routing_tokens.is_none() && pref_shard.is_none();
         if let (true, Some(c)) = (direct_all, cands.as_ref()) {
             if let Some(results) = c.results.as_ref().filter(|_| c.positions.len() >= 8192) {
                 use rayon::prelude::*;
+                let visible_source = |position: usize| {
+                    let id = &idx.order[position];
+                    let doc = idx.docs.get(id)?;
+                    if !idx.pending.is_empty() && idx.pending.contains(id) {
+                        return None;
+                    }
+                    Some((id, doc))
+                };
+                if aggregations_only {
+                    // Preserve index order for metrics and keep only what the
+                    // aggregation reads. The query has already matched these docs.
+                    let parts: Vec<Vec<AggregationMatch>> = c.positions.par_chunks(4096)
+                        .zip(c.docs.par_chunks(4096))
+                        .zip(results.par_chunks(4096))
+                        .map(|((positions, numbers), results)| {
+                            positions.iter().zip(numbers).zip(results)
+                                .filter_map(|((&position, &number), &(ok, _))| {
+                                    if !ok {
+                                        return None;
+                                    }
+                                    let (_, doc) = visible_source(position)?;
+                                    Some(AggregationMatch { doc, position, number })
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    total_matches = Some(parts.iter().map(Vec::len).sum());
+                    aggregation_matches = Some((c.version, parts));
+                    continue;
+                }
                 let parts: Vec<Vec<MultiHit>> = c
                     .positions
                     .par_chunks(4096)
@@ -415,11 +454,7 @@ pub fn run_search(
                                 if !ok {
                                     return None;
                                 }
-                                let id = &idx.order[i];
-                                let doc = idx.docs.get(id)?;
-                                if !idx.pending.is_empty() && idx.pending.contains(id) {
-                                    return None;
-                                }
+                                let (id, doc) = visible_source(i)?;
                                 Some(MultiHit {
                                     idx_name: n,
                                     id,
@@ -582,7 +617,7 @@ pub fn run_search(
         }
         matched = kept;
     }
-    let mut total = topk_total.unwrap_or(matched.len());
+    let mut total = total_matches.unwrap_or(matched.len());
 
     let collapse_cfg = bodym.get("collapse").and_then(|v| v.as_object()).cloned();
     if let Some(c) = &collapse_cfg {
@@ -875,7 +910,7 @@ pub fn run_search(
     }
     // The top-k path has already sorted its hits. Without hits to return
     // (size 0) the order is only needed for collapse.
-    if topk_total.is_none() && specs.is_empty() && !(size <= 0 && collapse_cfg.is_none()) {
+    if total_matches.is_none() && specs.is_empty() && !(size <= 0 && collapse_cfg.is_none()) {
         matched.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1457,17 +1492,25 @@ pub fn run_search(
 
     if let Some(first) = names.first() {
         let idx = &store.indices[first];
-        let agg_section = bodym
-            .iter()
-            .filter(|(k, _)| k.as_str() == "aggs" || k.as_str() == "aggregations")
-            .last()
-            .map(|(_, v)| v)
-            .and_then(|a| a.as_object());
         if let Some(aggs) = agg_section {
-            {
+            let typed = req.param("typed_keys").is_some_and(|value| value != "false");
+            let mut tokens = HashSet::new();
+            collect_tokens(query, &mut tokens);
+            let out = if let Some((version, parts)) = aggregation_matches {
+                let matches = parts.iter().flatten();
+                let mut docs = Vec::with_capacity(total);
+                let mut numbers = Vec::with_capacity(total);
+                for matched in matches.clone() {
+                    docs.push(matched.doc);
+                    numbers.push(matched.number);
+                }
+                let ids = matches.map(|matched| (matched.doc, idx.order[matched.position].as_str()));
+                crate::aggs::set_agg_search_context(HashMap::new(), tokens);
+                crate::aggs::eval_aggs_with_sources(aggs, &docs, idx, typed, ids, Some((version, numbers)))
+            } else {
                 let agg_hits: &[MultiHit] = if agg_shared { &matched } else { &agg_matched };
                 let mut order: Vec<usize> = (0..agg_hits.len()).collect();
-                if crate::aggs::contains_sampler(&Value::Object(aggs.clone())) {
+                if sampler {
                     order.sort_by(|&a, &b| {
                         agg_hits[b]
                             .score
@@ -1477,11 +1520,15 @@ pub fn run_search(
                 }
                 // simple aggregations read the stored sources (their ids in a
                 // side table); others get copies with an `_id` and the scores
-                let simple = names.len() == 1 && crate::aggs::simple_agg_tree(aggs, idx);
-                let with_ids: Vec<Value> = if simple {
-                    Vec::new()
+                if simple_aggs {
+                    let docs: Vec<&Value> = order.iter().map(|&i| agg_hits[i].doc).collect();
+                    let ids = agg_hits.iter().map(|h| (h.doc, h.id));
+                    let positions = order.iter().map(|&i| agg_hits[i].pos as usize);
+                    let numbers = crate::search::index::doc_numbers_at(idx, positions);
+                    crate::aggs::set_agg_search_context(HashMap::new(), tokens);
+                    crate::aggs::eval_aggs_with_sources(aggs, &docs, idx, typed, ids, numbers)
                 } else {
-                    order
+                    let with_ids: Vec<Value> = order
                         .iter()
                         .map(|&i| {
                             let h = &agg_hits[i];
@@ -1493,42 +1540,16 @@ pub fn run_search(
                             }
                             d
                         })
-                        .collect()
-                };
-                let docs: Vec<&Value> = if simple {
-                    order.iter().map(|&i| agg_hits[i].doc).collect()
-                } else {
-                    with_ids.iter().collect()
-                };
-                let typed = req
-                    .param("typed_keys")
-                    .map(|v| v != "false")
-                    .unwrap_or(false);
-                let mut agg_scores: HashMap<(String, String), f64> = HashMap::new();
-                if simple {
-                    let ids = agg_hits.iter().map(|h| (h.doc, h.id));
-                    // SAFETY: the ids belong to the hits (borrowed from the
-                    // index), which outlive the aggregation; cleared below
-                    unsafe { crate::aggs::set_doc_ids(ids) };
-                    let positions = order.iter().map(|&i| agg_hits[i].pos as usize);
-                    let doc_numbers = crate::search::index::doc_numbers_at(idx, positions);
-                    crate::aggs::set_root_docs(doc_numbers.map(|(v, nums)| (docs.as_slice(), v, nums)));
-                } else {
-                    for h in &matched {
-                        agg_scores.insert((h.idx_name.to_string(), h.id.to_string()), h.score);
-                    }
+                        .collect();
+                    let docs: Vec<&Value> = with_ids.iter().collect();
+                    let agg_scores = matched.iter().map(|h| {
+                        ((h.idx_name.to_string(), h.id.to_string()), h.score)
+                    }).collect();
+                    crate::aggs::set_agg_search_context(agg_scores, tokens);
+                    eval_aggs_root(aggs, &docs, idx, typed)
                 }
-                let mut tokens = HashSet::new();
-                collect_tokens(query, &mut tokens);
-                crate::aggs::set_agg_search_context(agg_scores, tokens);
-                let out = eval_aggs_root(aggs, &docs, idx, typed);
-                if simple {
-                    unsafe { crate::aggs::set_doc_ids(std::iter::empty()) };
-                    crate::aggs::set_root_docs(None);
-                }
-                let out = out?;
-                resp.insert("aggregations".to_string(), out);
-            }
+            }?;
+            resp.insert("aggregations".to_string(), out);
         }
         if let Some(suggest) = bodym.get("suggest").and_then(|s| s.as_object()).filter(|s| !s.is_empty()) {
             let all: Vec<&Index> = names.iter().filter_map(|n| store.indices.get(n)).collect();

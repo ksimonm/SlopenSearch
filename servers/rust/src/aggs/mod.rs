@@ -815,6 +815,32 @@ pub fn eval_aggs_root(
     eval_aggs_typed(aggs, docs, idx, "", typed)
 }
 
+/// Evaluates aggregations over stored sources with their document ids and,
+/// when available, the corresponding document numbers for column reads.
+pub fn eval_aggs_with_sources<'a>(
+    aggs: &Map<String, Value>,
+    docs: &[&'a Value],
+    idx: &Index,
+    typed: bool,
+    ids: impl Iterator<Item = (&'a Value, &'a str)>,
+    numbers: Option<(u64, Vec<u32>)>,
+) -> Result<Value, ApiError> {
+    struct ClearSources;
+    impl Drop for ClearSources {
+        fn drop(&mut self) {
+            // SAFETY: an empty iterator clears the table without borrowing ids.
+            unsafe { set_doc_ids(std::iter::empty()) };
+            set_root_docs(None);
+        }
+    }
+
+    let _clear = ClearSources;
+    // SAFETY: the borrowed ids live until the guard clears the table.
+    unsafe { set_doc_ids(ids) };
+    set_root_docs(numbers.map(|(version, nums)| (docs, version, nums)));
+    eval_aggs_root(aggs, docs, idx, typed)
+}
+
 const AGG_TYPES: &[&str] = &[
     "terms",
     "multi_terms",
@@ -2387,7 +2413,7 @@ fn with_bucket_docs<R>(docs: &[&Value], version: u64, nums: Vec<u32>, f: impl Fn
 
 /// Names the index document numbers (at index content `version`) of the
 /// root documents `docs` of the next aggregation (None clears).
-pub fn set_root_docs(docs: Option<(&[&Value], u64, Vec<u32>)>) {
+fn set_root_docs(docs: Option<(&[&Value], u64, Vec<u32>)>) {
     ROOT_DOCS.with(|r| {
         let mut r = r.borrow_mut();
         r.clear();
@@ -8757,7 +8783,7 @@ thread_local! {
 ///
 /// The table keeps the addresses of the id strings: they must stay alive
 /// and unchanged until the table is cleared.
-pub unsafe fn set_doc_ids<'a>(docs: impl Iterator<Item = (&'a Value, &'a str)>) {
+unsafe fn set_doc_ids<'a>(docs: impl Iterator<Item = (&'a Value, &'a str)>) {
     AGG_DOC_IDS.with(|m| {
         let mut m = m.borrow_mut();
         m.by_addr = None;
