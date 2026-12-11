@@ -275,6 +275,19 @@ pub(crate) fn filter_source(doc: &Value, spec: &Value) -> Value {
         }
         _ => {}
     }
+    // With every field selected, these values are copied as whole top-level
+    // keys by merge_path. Copy the object once instead of rebuilding each key.
+    if excludes.is_empty() && (includes.is_empty() || includes.iter().any(|p| p == "*"))
+        && doc.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+            !key.is_empty() && match value {
+                Value::Object(object) => object.is_empty(),
+                Value::Array(items) => items.iter().all(|item| !item.is_object() && !item.is_array()),
+                _ => true,
+            }
+        }))
+    {
+        return doc.clone();
+    }
     if includes.is_empty() {
         includes.push("*".to_string());
     }

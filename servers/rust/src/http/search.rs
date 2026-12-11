@@ -317,6 +317,28 @@ pub fn run_search(
         crate::search::index::trace("query prepared");
         let extra = precompute_doc_values(idx);
         crate::search::index::trace("extra values");
+        let named_queries = crate::search::request::find_query_name(qv).is_some();
+        // When every hit has the same score, index order already ranks the
+        // page. Fetch only that slice. Past the end, the regular path still
+        // reports the maximum score from the preceding hits.
+        let start = from as usize;
+        if topk_body && !named_queries && extra.is_empty() && (start == 0 || start < idx.order.len()) {
+            if let Some(score) = crate::search::index::match_all_page_score(idx, qm) {
+                let score = crate::mapping::knn::f32r(score);
+                let page: Option<Vec<_>> = idx.order.iter().enumerate().skip(start).take(size as usize)
+                    .map(|(position, id)| {
+                        let doc = idx.docs.get(id)?;
+                        Some(MultiHit { idx_name: n, id, doc, score, pos: position as i64, named: Vec::new() })
+                    })
+                    .collect();
+                if let Some(page) = page {
+                    matched = page;
+                    total_matches = Some(idx.order.len());
+                    from = 0;
+                    continue;
+                }
+            }
+        }
         let cands = crate::search::index::candidates(idx, qm, !extra.is_empty());
         crate::search::index::trace("candidates");
         let verify = cands.is_some() && crate::search::index::verify();
@@ -334,7 +356,6 @@ pub fn run_search(
         // every candidate (a doc number: it has doc values) has a source when
         // both tables hold as many ids (no document lacks doc values here)
         let docs_match = cands.is_some() && idx.docs.len() == idx.doc_values.len();
-        let named_queries = crate::search::request::find_query_name(qv).is_some();
         let direct_all = !verify && !dup_ids && !named_queries && routing_tokens.is_none() && pref_shard.is_none();
         let has_results = direct_all && cands.as_ref().is_some_and(|c| c.results.is_some());
         let topk = topk_body && has_results;
@@ -1162,10 +1183,6 @@ pub fn run_search(
     let mut hits = vec![];
     for h in page {
         let idx = &store.indices[h.idx_name];
-        let src = match &source_filter {
-            Some(spec) => filter_source(&h.doc, spec),
-            None => h.doc.clone(),
-        };
         let score_val = if omit_scores {
             Value::Null
         } else if !h.score.is_finite() {
@@ -1216,6 +1233,10 @@ pub fn run_search(
             entry.insert("sort".to_string(), Value::Array(svals));
         }
         if !omit_source && source_enabled_search(idx) {
+            let src = match &source_filter {
+                Some(spec) => filter_source(h.doc, spec),
+                None => h.doc.clone(),
+            };
             entry.insert("_source".to_string(), src);
         }
         if let Some(ign) = idx.doc_ignored.get(h.id) {

@@ -1683,6 +1683,34 @@ fn direct_results(idx: &Index, inv: &InvertedIndex, d: &Direct, docs: &[u32]) ->
     Some(results)
 }
 
+/// For a constant-score query matching the entire index, returns its score
+/// if each position in index order represents one visible stored document.
+pub fn match_all_page_score(idx: &Index, query: &Map<String, Value>) -> Option<f64> {
+    if disabled() || verify() || idx.uuid.is_empty() || !idx.pending.is_empty()
+        || idx.order.len() != idx.docs.len()
+    {
+        return None;
+    }
+    let score = if query.is_empty() {
+        1.0
+    } else {
+        query.get("match_all")?;
+        let ctx = QueryCtx::new(idx, "", &NULL);
+        let Direct::All { boost } = direct_query(&ctx, query)? else { return None };
+        boost
+    } as f32;
+    if !score.is_finite() {
+        return None;
+    }
+    with_index(idx, &[], |inv| {
+        if !inv.missing.is_empty() || inv.live_count() != idx.docs.len() {
+            return None;
+        }
+        let (order, duplicate_ids) = order_docs(idx, inv);
+        (!duplicate_ids && !order.contains(&NO_DOC)).then_some(score as f64)
+    })
+}
+
 /// The documents `query` can match, or None when every document has to be
 /// evaluated (unsupported query, or documents without doc values).
 pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -> Option<Candidates> {
