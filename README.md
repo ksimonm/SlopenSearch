@@ -93,7 +93,7 @@ took 16.2 seconds before and 9.8 seconds after.
 
 ### Container comparison, 2026-12-11
 
-OpenSearch 3.9.0 and Rust (`85adef1`) ran the same OpenSearch Benchmark
+OpenSearch 3.9.0 and Rust (`a6f061b`) ran the same OpenSearch Benchmark
 **geonames** `sample` workload (`ingest_percentage=1`, 120,000 indexed documents).
 Each container had 4 CPUs and 8 GiB of memory. Indexing used 8 clients. Search
 tasks used 1 client with 2 warmup iterations and 10 measured iterations.
@@ -103,35 +103,35 @@ took half the time. Bold marks operations where Rust matched or beat OpenSearch.
 Small differences on millisecond operations may reflect desktop measurement noise.
 Earlier results are in the [benchmark history](bench/history.jsonl).
 
-| Operation | OpenSearch 3.9.0 | Rust, 85adef1 | Rust vs OpenSearch |
+| Operation | OpenSearch 3.9.0 | Rust, a6f061b | Rust vs OpenSearch |
 |---|---:|---:|---:|
-| `index-append` | 2,289 | 2,559 | 0.89× |
-| `index-stats` | 3.83 | 1.88 | **2.04×** |
-| `node-stats` | 4.61 | 3.14 | **1.47×** |
-| `match-all` | 6.64 | 2.04 | **3.25×** |
-| `term` | 6.51 | 0.8 | **8.19×** |
-| `phrase` | 3.68 | 0.45 | **8.21×** |
-| `country_agg_uncached` | 10.6 | 12.85 | 0.83× |
-| `country_agg_cached` | 5.04 | 0.85 | **5.93×** |
-| `scroll` | 253 | 657 | 0.39× |
-| `expression` | 10.01 | 7.94 | **1.26×** |
-| `painless_static` | 11.09 | 16.4 | 0.68× |
-| `painless_dynamic` | 7.93 | 13.25 | 0.60× |
-| `decay_geo_gauss_function_score` | 7.96 | 6.05 | **1.32×** |
-| `decay_geo_gauss_script_score` | 8.02 | 15.49 | 0.52× |
-| `field_value_function_score` | 5.53 | 3.71 | **1.49×** |
-| `field_value_script_score` | 6.24 | 11.4 | 0.55× |
-| `large_terms` | 60.26 | 26.42 | **2.28×** |
-| `large_filtered_terms` | 59.42 | 25.18 | **2.36×** |
-| `large_prohibited_terms` | 58.8 | 23.79 | **2.47×** |
-| `desc_sort_population` | 6.19 | 7.47 | 0.83× |
-| `asc_sort_population` | 4.27 | 5.18 | 0.82× |
-| `asc_sort_with_after_population` | 4.87 | 4.66 | **1.05×** |
-| `desc_sort_geonameid` | 6.85 | 5.1 | **1.34×** |
-| `desc_sort_with_after_geonameid` | 5.89 | 5.66 | **1.04×** |
-| `asc_sort_geonameid` | 4.24 | 5.95 | 0.71× |
-| `asc_sort_with_after_geonameid` | 4.15 | 5.37 | 0.77× |
-| `numeric-term-cardinality-agg-high` | 97.69 | 191 | 0.51× |
+| `index-append` | 2,289 | 2,605 | 0.88× |
+| `index-stats` | 3.83 | 3.55 | **1.08×** |
+| `node-stats` | 4.61 | 3.89 | **1.18×** |
+| `match-all` | 6.64 | 0.98 | **6.78×** |
+| `term` | 6.51 | 0.6 | **10.92×** |
+| `phrase` | 3.68 | 0.61 | **6.00×** |
+| `country_agg_uncached` | 10.6 | 13.59 | 0.78× |
+| `country_agg_cached` | 5.04 | 0.89 | **5.65×** |
+| `scroll` | 253 | 511 | 0.50× |
+| `expression` | 10.01 | 7.04 | **1.42×** |
+| `painless_static` | 11.09 | 15.12 | 0.73× |
+| `painless_dynamic` | 7.93 | 11.45 | 0.69× |
+| `decay_geo_gauss_function_score` | 7.96 | 5.23 | **1.52×** |
+| `decay_geo_gauss_script_score` | 8.02 | 13.82 | 0.58× |
+| `field_value_function_score` | 5.53 | 4.12 | **1.34×** |
+| `field_value_script_score` | 6.24 | 11.39 | 0.55× |
+| `large_terms` | 60.26 | 25.13 | **2.40×** |
+| `large_filtered_terms` | 59.42 | 23.74 | **2.50×** |
+| `large_prohibited_terms` | 58.8 | 22.41 | **2.62×** |
+| `desc_sort_population` | 6.19 | 5.3 | **1.17×** |
+| `asc_sort_population` | 4.27 | 5.07 | 0.84× |
+| `asc_sort_with_after_population` | 4.87 | 4.22 | **1.15×** |
+| `desc_sort_geonameid` | 6.85 | 4.8 | **1.43×** |
+| `desc_sort_with_after_geonameid` | 5.89 | 5.14 | **1.15×** |
+| `asc_sort_geonameid` | 4.24 | 5.29 | 0.80× |
+| `asc_sort_with_after_geonameid` | 4.15 | 6.54 | 0.63× |
+| `numeric-term-cardinality-agg-high` | 97.69 | 166 | 0.59× |
 
 ```bash
 make bench-osb-setup                                   # once: opensearch-benchmark venv
