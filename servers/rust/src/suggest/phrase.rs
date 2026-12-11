@@ -78,7 +78,7 @@ fn field_stats(idx: &Index, field: &str, def: &Map<String, Value>) -> FieldStats
     let an = if keyword { None } else { ctx.analyzer(&index_analyzer_name(&ctx, def)).ok().flatten() };
     let src = source_path(idx, field);
     for id in &idx.order {
-        if idx.pending.contains_key(id) {
+        if idx.pending.contains(id) {
             continue;
         }
         let Some(doc) = idx.docs.get(id) else { continue };
@@ -934,7 +934,7 @@ fn collate_matches(idx: &Index, template: &Value, params: &Value, phrase: &str) 
     let Some(qm) = q.as_object() else { return Ok(false) };
     let extra = crate::search::fetch::precompute_doc_values(idx);
     for id in &idx.order {
-        if idx.pending.contains_key(id) {
+        if idx.pending.contains(id) {
             continue;
         }
         let Some(doc) = idx.docs.get(id) else { continue };

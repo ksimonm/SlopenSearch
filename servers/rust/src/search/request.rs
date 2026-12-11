@@ -7,6 +7,7 @@ use crate::errors::ApiError;
 use crate::jsonv::to_f64;
 use crate::model::{Index, Store};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub(crate) fn strip_query_names(v: &Value) -> Value {
@@ -166,15 +167,37 @@ pub(crate) fn apply_rescore(
     Ok(())
 }
 
-pub(crate) fn resolve_terms_lookups(store: &Store, v: &mut Value) -> Result<(), ApiError> {
+fn terms_lookup(value: &Value) -> Option<&Map<String, Value>> {
+    value.as_object().filter(|lookup| lookup.contains_key("index") && lookup.contains_key("id"))
+}
+
+fn has_terms_lookup(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.get("terms").and_then(Value::as_object)
+                .is_some_and(|terms| terms.values().any(|v| terms_lookup(v).is_some()))
+                || map.values().any(has_terms_lookup)
+        }
+        Value::Array(values) => values.iter().any(has_terms_lookup),
+        _ => false,
+    }
+}
+
+pub(crate) fn resolve_terms_lookups(store: &Store, query: &mut Cow<'_, Value>) -> Result<(), ApiError> {
+    if has_terms_lookup(query) {
+        resolve_terms_lookups_in_place(store, query.to_mut())?;
+    }
+    Ok(())
+}
+
+fn resolve_terms_lookups_in_place(store: &Store, v: &mut Value) -> Result<(), ApiError> {
     match v {
         Value::Object(m) => {
             if let Some(terms) = m.get_mut("terms").and_then(|t| t.as_object_mut()) {
                 let keys: Vec<String> = terms.keys().cloned().collect();
                 for field in keys {
-                    let lookup = match terms.get(&field).and_then(|x| x.as_object()) {
-                        Some(o) if o.contains_key("index") && o.contains_key("id") => o.clone(),
-                        _ => continue,
+                    let Some(lookup) = terms.get(&field).and_then(terms_lookup) else {
+                        continue;
                     };
                     let index = lookup
                         .get("index")
@@ -210,12 +233,12 @@ pub(crate) fn resolve_terms_lookups(store: &Store, v: &mut Value) -> Result<(), 
                 }
             }
             for (_, child) in m.iter_mut() {
-                resolve_terms_lookups(store, child)?;
+                resolve_terms_lookups_in_place(store, child)?;
             }
         }
         Value::Array(a) => {
             for child in a.iter_mut() {
-                resolve_terms_lookups(store, child)?;
+                resolve_terms_lookups_in_place(store, child)?;
             }
         }
         _ => {}

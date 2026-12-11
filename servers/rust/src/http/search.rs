@@ -18,6 +18,7 @@ use crate::suggest::eval_suggest;
 use crate::http::Req;
 use axum::response::Response;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -40,11 +41,11 @@ pub fn run_search(
     body: &Value,
     req: &Req,
 ) -> Result<Value, ApiError> {
-    let mut bodym = body.as_object().cloned().unwrap_or_default();
+    let mut bodym = body.as_object().map(Cow::Borrowed).unwrap_or_default();
     // Script contexts resolve stored ids themselves (and report the id in errors);
     // aggregations still need their stored scripts inlined.
-    if !store.scripts.is_empty() {
-        for (k, v) in bodym.iter_mut() {
+    if !store.scripts.is_empty() && (bodym.contains_key("aggs") || bodym.contains_key("aggregations")) {
+        for (k, v) in bodym.to_mut().iter_mut() {
             if k == "aggs" || k == "aggregations" {
                 inline_stored_scripts(store, v);
             }
@@ -69,18 +70,19 @@ pub fn run_search(
             parsed.push(Value::Object(outer));
         }
         if valid && !parsed.is_empty() {
-            let existing = bodym.remove("sort");
+            let existing = bodym.to_mut().remove("sort");
             let mut arr = match existing {
                 Some(Value::Array(a)) => a,
                 Some(other) => vec![other],
                 None => vec![],
             };
             arr.extend(parsed);
-            bodym.insert("sort".to_string(), Value::Array(arr));
+            bodym.to_mut().insert("sort".to_string(), Value::Array(arr));
         }
     }
 
-    let mut query = bodym.get("query").and_then(|q| q.as_object()).cloned();
+    let mut query_value = bodym.get("query").filter(|query| query.is_object())
+        .map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(Value::Object(Map::new())));
     if let Some(qp) = req.param("q") {
         let mut depth = 0i32;
         let mut quoted = false;
@@ -142,22 +144,16 @@ pub fn run_search(
                 }
             }
         }
-        if let Some(m) = qv.as_object() {
-            query = Some(m.clone());
+        if qv.is_object() {
+            query_value = Cow::Owned(qv);
         }
     }
-    let query: Map<String, Value> = match query {
-        Some(m) => {
-            let mut qv = Value::Object(m);
-            resolve_terms_lookups(store, &mut qv)?;
-            qv.as_object().cloned().unwrap_or_default()
-        }
-        None => Map::new(),
-    };
-    crate::search::knn_query::validate_tree(&Value::Object(query.clone()), &req.body)?;
+    resolve_terms_lookups(store, &mut query_value)?;
+    let query = query_value.as_object().unwrap();
+    crate::search::knn_query::validate_tree(&query_value, &req.body)?;
     for n in names {
         if let Some(idx) = store.indices.get(n) {
-            crate::search::eval::validate_query(idx, &query)?;
+            crate::search::eval::validate_query(idx, query)?;
             crate::search::knn_query::check_sort(idx, bodym.get("sort"))?;
         }
     }
@@ -258,7 +254,7 @@ pub fn run_search(
     let topk_body = names.len() == 1
         && bodym.keys().all(|k| matches!(k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout"))
         && req.query.iter().all(|(k, _)| {
-            matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys")
+            matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache")
         });
     // a search sorted by fields (and `_doc`) where only the page is read:
     // select the page from sort columns (see search::sort_topk)
@@ -266,7 +262,7 @@ pub fn run_search(
         && bodym.contains_key("sort")
         && bodym.keys().all(|k| matches!(k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "sort" | "search_after"))
         && req.query.iter().all(|(k, _)| {
-            matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "sort" | "scroll")
+            matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "sort" | "scroll" | "request_cache")
         }) {
         let body_text = String::from_utf8_lossy(&req.body);
         let loc = crate::search::sort::SortLocation { body: &body_text, path: vec!["sort".to_string()] };
@@ -294,22 +290,17 @@ pub fn run_search(
         } else {
             shards += nsh;
         }
-        let mut qm = query.clone();
-        if let Some(f) = search_alias_filter(idx, url_name) {
-            qm = Map::new();
-            qm.insert(
-                "bool".to_string(),
-                json!({"must": [Value::Object(query.clone()), f]}),
-            );
-        }
+        let alias_query = search_alias_filter(idx, url_name)
+            .map(|filter| json!({"bool": {"must": [query_value.as_ref(), filter]}}));
+        let qv = alias_query.as_ref().unwrap_or(&query_value);
+        let qm = qv.as_object().unwrap();
         crate::search::index::trace("query prepared");
         let extra = precompute_doc_values(idx);
         crate::search::index::trace("extra values");
-        let cands = crate::search::index::candidates(idx, &qm, !extra.is_empty());
+        let cands = crate::search::index::candidates(idx, qm, !extra.is_empty());
         crate::search::index::trace("candidates");
         let verify = cands.is_some() && crate::search::index::verify();
         let mut seen: HashSet<&str> = HashSet::new();
-        let qv = Value::Object(qm.clone());
         // the positions to evaluate: the candidates, or every document
         let all_positions;
         let positions: &[usize] = match &cands {
@@ -323,7 +314,7 @@ pub fn run_search(
         // every candidate (a doc number: it has doc values) has a source when
         // both tables hold as many ids (no document lacks doc values here)
         let docs_match = cands.is_some() && idx.docs.len() == idx.doc_values.len();
-        let named_queries = crate::search::request::find_query_name(&qv).is_some();
+        let named_queries = crate::search::request::find_query_name(qv).is_some();
         let topk = topk_body
             && !verify
             && !dup_ids
@@ -348,7 +339,7 @@ pub fn run_search(
                 .zip(results)
                 .filter(|((&i, _), &(ok, _))| {
                     ok && (docs_match || idx.docs.contains_key(&idx.order[i]))
-                        && (idx.pending.is_empty() || !idx.pending.contains_key(&idx.order[i]))
+                        && (idx.pending.is_empty() || !idx.pending.contains(&idx.order[i]))
                 })
                 .map(|((&i, &d), _)| (i, d))
                 .collect();
@@ -378,7 +369,7 @@ pub fn run_search(
             let mut nan = false;
             for (k, &i) in c.positions.iter().enumerate() {
                 let (ok, score) = results[k];
-                if !ok || (!docs_match && !idx.docs.contains_key(&idx.order[i])) || (!idx.pending.is_empty() && idx.pending.contains_key(&idx.order[i])) {
+                if !ok || (!docs_match && !idx.docs.contains_key(&idx.order[i])) || (!idx.pending.is_empty() && idx.pending.contains(&idx.order[i])) {
                     continue;
                 }
                 // hits rank by their float score; `f32r` (the float's shortest decimal) keeps
@@ -426,7 +417,7 @@ pub fn run_search(
                                 }
                                 let id = &idx.order[i];
                                 let doc = idx.docs.get(id)?;
-                                if !idx.pending.is_empty() && idx.pending.contains_key(id) {
+                                if !idx.pending.is_empty() && idx.pending.contains(id) {
                                     return None;
                                 }
                                 Some(MultiHit {
@@ -459,7 +450,7 @@ pub fn run_search(
                 Some(d) => d,
                 None => continue,
             };
-            if !idx.pending.is_empty() && idx.pending.contains_key(id) {
+            if !idx.pending.is_empty() && idx.pending.contains(id) {
                 continue;
             }
             if routing_tokens.is_some() || pref_shard.is_some() {
@@ -480,7 +471,7 @@ pub fn run_search(
             let (ok, score) = match direct {
                 Some(r) if !verify => r,
                 _ => {
-                    let r = eval_doc(idx, id, doc, &extra, &qm)?;
+                    let r = eval_doc(idx, id, doc, &extra, qm)?;
                     if verify && candidate {
                         if let Some(d) = direct {
                             if d != r && (d.0 || r.0) {
@@ -503,7 +494,7 @@ pub fn run_search(
                 };
                 let mut named = Vec::new();
                 if named_queries {
-                    walk_named_queries(&mut named, idx, id, doc, &extra, &qv)?;
+                    walk_named_queries(&mut named, idx, id, doc, &extra, qv)?;
                 }
                 matched.push(MultiHit {
                     idx_name: n,
@@ -882,8 +873,9 @@ pub fn run_search(
             sort_after_gt(&hit_vals, after, &specs)
         });
     }
-    // without hits to return (size 0) the order is not read
-    if specs.is_empty() && !(size <= 0 && collapse_cfg.is_none()) {
+    // The top-k path has already sorted its hits. Without hits to return
+    // (size 0) the order is only needed for collapse.
+    if topk_total.is_none() && specs.is_empty() && !(size <= 0 && collapse_cfg.is_none()) {
         matched.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1037,8 +1029,6 @@ pub fn run_search(
     let omit_source = source_false
         || ((stored_raw.is_some() || has_script_fields) && !source_explicit);
     let omit_id = stored_none;
-    let mut tokens = HashSet::new();
-    collect_tokens(&query, &mut tokens);
     let mut dv_fields = parse_field_specs(bodym.get("docvalue_fields"));
     if let Some(p) = req.param("docvalue_fields") {
         for f in p.split(',') {
@@ -1243,12 +1233,12 @@ pub fn run_search(
         }
         if let Some(hl) = bodym.get("highlight") {
             if source_enabled_search(idx) {
-                if let Some(rendered) = crate::search::highlight::render(hl, &query, &h.doc, idx)? {
+                if let Some(rendered) = crate::search::highlight::render(hl, query, &h.doc, idx)? {
                     entry.insert("highlight".to_string(), rendered);
                 }
             }
         }
-        if let Some(pq) = find_percolate_map(&query) {
+        if let Some(pq) = find_percolate_map(query) {
             let inputs = crate::search::eval_extra::percolate_inputs(idx, pq)?;
             if let Some(inputs) = inputs {
                 let field = pq
@@ -1388,7 +1378,7 @@ pub fn run_search(
             }
         }
         {
-            let groups = build_query_inner_hits(idx, &h.id, &h.doc, &query, None, None, None)?;
+            let groups = build_query_inner_hits(idx, &h.id, &h.doc, query, None, None, None)?;
             if !groups.is_empty() {
                 let mut out = match entry.remove("inner_hits") {
                     Some(Value::Object(m)) => m,
@@ -1456,14 +1446,14 @@ pub fn run_search(
             }),
         );
     }
-    resp.insert(
-        "hits".to_string(),
-        json!({
-            "total": {"value": total, "relation": "eq"},
-            "max_score": match max_score { Some(m) => crate::search::javanum::score_value(m), None => Value::Null },
-            "hits": hits,
-        }),
+    let mut hits_section = Map::new();
+    hits_section.insert("total".to_string(), json!({"value": total, "relation": "eq"}));
+    hits_section.insert(
+        "max_score".to_string(),
+        max_score.map_or(Value::Null, crate::search::javanum::score_value),
     );
+    hits_section.insert("hits".to_string(), Value::Array(hits));
+    resp.insert("hits".to_string(), Value::Object(hits_section));
 
     if let Some(first) = names.first() {
         let idx = &store.indices[first];
@@ -1516,21 +1506,24 @@ pub fn run_search(
                     .unwrap_or(false);
                 let mut agg_scores: HashMap<(String, String), f64> = HashMap::new();
                 if simple {
-                    let ids: Vec<(&Value, &str)> = agg_hits.iter().map(|h| (h.doc, h.id)).collect();
+                    let ids = agg_hits.iter().map(|h| (h.doc, h.id));
                     // SAFETY: the ids belong to the hits (borrowed from the
                     // index), which outlive the aggregation; cleared below
-                    unsafe { crate::aggs::set_doc_ids(&ids) };
-                    let positions: Vec<usize> = order.iter().map(|&i| agg_hits[i].pos as usize).collect();
-                    crate::aggs::set_root_docs(crate::search::index::doc_numbers_at(idx, &positions).map(|(v, nums)| (docs.as_slice(), v, nums)));
+                    unsafe { crate::aggs::set_doc_ids(ids) };
+                    let positions = order.iter().map(|&i| agg_hits[i].pos as usize);
+                    let doc_numbers = crate::search::index::doc_numbers_at(idx, positions);
+                    crate::aggs::set_root_docs(doc_numbers.map(|(v, nums)| (docs.as_slice(), v, nums)));
                 } else {
                     for h in &matched {
                         agg_scores.insert((h.idx_name.to_string(), h.id.to_string()), h.score);
                     }
                 }
-                crate::aggs::set_agg_search_context(agg_scores, tokens.clone());
+                let mut tokens = HashSet::new();
+                collect_tokens(query, &mut tokens);
+                crate::aggs::set_agg_search_context(agg_scores, tokens);
                 let out = eval_aggs_root(aggs, &docs, idx, typed);
                 if simple {
-                    unsafe { crate::aggs::set_doc_ids(&[]) };
+                    unsafe { crate::aggs::set_doc_ids(std::iter::empty()) };
                     crate::aggs::set_root_docs(None);
                 }
                 let out = out?;
@@ -2102,19 +2095,26 @@ fn no_handler_pit() -> Response {
 }
 
 fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value) -> Response {
-    let pitv = body.get("pit").cloned().unwrap_or(Value::Null);
-    let id = pitv
-        .get("id")
+    let id = body
+        .get("pit")
+        .and_then(|pit| pit.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     if !pit_id_ok(&id) {
         return err_response(pit_invalid_id(&id));
     }
-    let Some(state) = store.pits.get(&id).cloned() else {
+    let Some(state) = store.pits.get_mut(&id) else {
         return err_response(pit_missing_context(&id));
     };
-    let orig_body = body.clone();
+    let mut indices = std::mem::take(&mut state.indices);
+    let requested_size = body.get("size").and_then(Value::as_i64).unwrap_or(10).max(0) as usize;
+    let slice = scroll_slice_of(body.get("slice"));
+    let after = body
+        .get("search_after")
+        .and_then(Value::as_array)
+        .and_then(|values| values.last())
+        .and_then(Value::as_i64);
     let mut shard_doc = false;
     if let Some(o) = body.as_object_mut() {
         o.remove("pit");
@@ -2132,40 +2132,25 @@ fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value) -> Response 
             o.insert("size".to_string(), json!(10000));
         }
     }
-    let requested_size = orig_body
-        .get("size")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(10)
-        .max(0) as usize;
-    let slice = scroll_slice_of(&orig_body);
-    let after = orig_body
-        .get("search_after")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.last())
-        .and_then(|v| v.as_i64());
-    let names: Vec<String> = state.indices.keys().cloned().collect();
-    let mut pos_map: HashMap<String, i64> = HashMap::new();
-    let mut p = 0i64;
-    for n in &names {
-        if let Some(idx) = state.indices.get(n) {
-            for doc_id in &idx.order {
-                pos_map.insert(doc_id.clone(), p);
-                p += 1;
+    let names: Vec<String> = indices.keys().cloned().collect();
+    let mut swapped = Vec::new();
+    for (name, snapshot) in &mut indices {
+        if let Some(live) = store.indices.get_mut(name) {
+            if !crate::model::visibility::quiescent(live) || !live.same_content(snapshot) {
+                std::mem::swap(live, snapshot);
+                swapped.push(name.clone());
             }
         }
     }
-    let mut saved: Vec<(String, Index)> = Vec::new();
-    for (n, snap) in state.indices.clone() {
-        if let Some(slot) = store.indices.get_mut(&n) {
-            saved.push((n, std::mem::replace(slot, snap)));
-        }
-    }
-    // the indices as they were when it was opened, at their refreshed versions
+    // Search the original snapshots in place so they keep their derived indexes.
     let result = crate::model::visibility::with_view(store, |store| run_search(store, "", &names, &body, req));
-    for (n, old) in saved {
-        store.indices.insert(n, old);
+    for name in swapped {
+        std::mem::swap(
+            store.indices.get_mut(&name).unwrap(),
+            indices.get_mut(&name).unwrap(),
+        );
     }
-    match result {
+    let response = match result {
         Ok(mut v) => {
             if let Some(hits) = v
                 .get_mut("hits")
@@ -2174,6 +2159,13 @@ fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value) -> Response 
             {
                 filter_slice_hits(hits, slice);
                 if shard_doc {
+                    let pos_map: HashMap<&str, i64> = names
+                        .iter()
+                        .filter_map(|name| indices.get(name))
+                        .flat_map(|idx| idx.order.iter().map(String::as_str))
+                        .enumerate()
+                        .map(|(position, id)| (id, position as i64))
+                        .collect();
                     if let Some(after) = after {
                         hits.retain(|h| {
                             h.get("_id")
@@ -2202,17 +2194,17 @@ fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value) -> Response 
                     }
                 }
             }
-            let mut out = Map::new();
-            out.insert("pit_id".to_string(), json!(id));
-            if let Some(o) = v.as_object() {
-                for (k, val) in o {
-                    out.insert(k.clone(), val.clone());
-                }
-            }
+            let mut out = match v {
+                Value::Object(out) => out,
+                _ => Map::new(),
+            };
+            out.shift_insert(0, "pit_id".to_string(), json!(id));
             json_response(200, Value::Object(out))
         }
         Err(e) => err_response(e),
-    }
+    };
+    store.pits.get_mut(&id).unwrap().indices = indices;
+    response
 }
 
 fn scroll_keepalive_ms(v: &str) -> Option<u64> {
@@ -2268,16 +2260,16 @@ fn scroll_new_id(store: &mut Store) -> String {
     format!("scroll-{}-{}", store.scroll_counter, crate::model::NODE_ID.replace('-', ""))
 }
 
-fn scroll_slice_of(body: &Value) -> Option<(usize, usize)> {
-    body.get("slice").and_then(|s| s.as_object()).and_then(|m| {
+fn scroll_slice_of(slice: Option<&Value>) -> Option<(usize, usize)> {
+    slice.and_then(Value::as_object).and_then(|m| {
         let id = m.get("id").and_then(|v| v.as_u64())? as usize;
         let max = m.get("max").and_then(|v| v.as_u64())? as usize;
         Some((id, max))
     })
 }
 
-fn validate_scroll_slice(body: &Value, has_scroll: bool) -> Result<(), ApiError> {
-    let Some((id, max)) = scroll_slice_of(body) else {
+fn validate_scroll_slice(slice: Option<&Value>, has_scroll: bool) -> Result<(), ApiError> {
+    let Some((id, max)) = scroll_slice_of(slice) else {
         return Ok(());
     };
     if !has_scroll {
@@ -2514,16 +2506,7 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
             }
             state.pos += raw_len;
             store.scrolls.insert(id.clone(), state);
-            let mut out = Map::new();
-            out.insert("_scroll_id".to_string(), json!(id));
-            if let Some(o) = v.as_object() {
-                for (k, val) in o {
-                    if k != "_scroll_id" {
-                        out.insert(k.clone(), val.clone());
-                    }
-                }
-            }
-            json_response(200, Value::Object(out))
+            crate::http::scroll_pages::response(id, v)
         }
         Err(e) => {
             store.scrolls.insert(id, state);
@@ -2603,9 +2586,9 @@ pub fn read_only_search(store: &Store, req: &Req) -> bool {
     if req.param("scroll").is_some() {
         return false;
     }
-    let body = &req.body;
-    let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
-    if has(b"\"pit\"") || has(b"\"derived\"") {
+    if req.body.split_inclusive(|&byte| byte == b'"').skip(1)
+        .any(|part| part == b"pit\"" || part == b"derived\"")
+    {
         return false;
     }
     store.indices.values().all(crate::model::visibility::quiescent)
@@ -2747,7 +2730,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         Ok(n) => n,
         Err(e) => return err_response(e),
     };
-    let raw = String::from_utf8_lossy(&req.body).to_string();
+    let raw = String::from_utf8_lossy(&req.body);
     if raw.trim().is_empty()
         && req.param("source").is_some()
         && req.param("source_content_type").is_none()
@@ -2758,12 +2741,12 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             500,
         ));
     }
-    let eff = if raw.trim().is_empty() {
-        req.param("source").unwrap_or("").to_string()
+    let eff: &str = if raw.trim().is_empty() {
+        req.param("source").unwrap_or("")
     } else {
-        raw
+        &raw
     };
-    if let Some(k) = crate::jsonv::duplicate_object_key(&eff) {
+    if let Some(k) = crate::jsonv::duplicate_object_key(eff) {
         return err_response(ApiError::new(
             "json_parse_exception",
             &format!("Duplicate Object property \"{}\"", k),
@@ -2812,7 +2795,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                 }
             }
         }
-        if let Some(e) = crate::suggest::completion::check_suggest_body(&body, &eff) {
+        if let Some(e) = crate::suggest::completion::check_suggest_body(&body, eff) {
             return err_response(e);
         }
         if let Some(sv) = body.get("suggest") {
@@ -2953,10 +2936,10 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             return err_response(e);
         }
     }
-    let body_value = Value::Object(body.clone());
-    if let Err(e) = validate_scroll_slice(&body_value, scroll_keep.is_some()) {
+    if let Err(e) = validate_scroll_slice(body.get("slice"), scroll_keep.is_some()) {
         return err_response(e);
     }
+    let scroll_body = scroll_keep.map(|_| Value::Object(body.clone()));
     let default_index = names
         .first()
         .cloned()
@@ -3048,14 +3031,14 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                     );
                 }
             }
-            if let Some(_keep) = scroll_keep {
+            if let Some(scroll_body) = scroll_body {
                 let page = req
                     .param("size")
                     .and_then(|v| v.parse::<i64>().ok())
-                    .or_else(|| body_value.get("size").and_then(|v| v.as_i64()))
+                    .or_else(|| scroll_body.get("size").and_then(|v| v.as_i64()))
                     .unwrap_or(10)
                     .max(1) as usize;
-                let slice = scroll_slice_of(&body_value);
+                let slice = scroll_slice_of(scroll_body.get("slice"));
                 let mut raw_len = 0usize;
                 if let Some(hits) = v
                     .get_mut("hits")
@@ -3070,7 +3053,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                 store.scrolls.insert(
                     id.clone(),
                     ScrollState {
-                        body: body_value.clone(),
+                        body: scroll_body,
                         names: names.clone(),
                         url_name: name.to_string(),
                         pos: raw_len,
@@ -3085,16 +3068,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                         window: None,
                     },
                 );
-                let mut out = Map::new();
-                out.insert("_scroll_id".to_string(), json!(id));
-                if let Some(o) = v.as_object() {
-                    for (k, val) in o {
-                        if k != "_scroll_id" {
-                            out.insert(k.clone(), val.clone());
-                        }
-                    }
-                }
-                return json_response(200, Value::Object(out));
+                return crate::http::scroll_pages::response(id, v);
             }
             json_response(200, v)
         }
@@ -3623,7 +3597,7 @@ pub fn handle_rank_eval(store: &mut Store, req: &Req, name: &str) -> Response {
             let extra = precompute_doc_values(idx);
             for doc_id in &idx.order {
                 let Some(doc) = idx.docs.get(doc_id) else { continue };
-                if idx.pending.contains_key(doc_id) {
+                if idx.pending.contains(doc_id) {
                     continue;
                 }
                 let (ok, score) = eval_doc(idx, doc_id, doc, &extra, &query)?;

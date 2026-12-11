@@ -14,6 +14,7 @@
 //! (`value_scalar_string`), for keyword terms, prefixes and exists.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -24,6 +25,7 @@ use crate::model::inverted::{FieldIndex, InvertedIndex};
 use crate::model::Index;
 use crate::search::analyzed::{FieldAnalyzer, Side};
 use crate::search::eval::{minimum_should_match, minimum_should_match_checked, QueryCtx};
+use crate::search::eval_extra::{ScoreColumn, ScoreField};
 
 static NULL: Value = Value::Null;
 
@@ -36,6 +38,10 @@ pub enum Kind {
     Geo,
     /// Numeric aggregation values per document (`fwd`), from the stored source.
     Metric,
+    /// First value read by a numeric scoring function, per document.
+    ScoreNumber,
+    /// First geo point read by a decay function, per document.
+    ScoreGeo,
 }
 
 fn field_key(kind: Kind, field: &str) -> String {
@@ -45,6 +51,8 @@ fn field_key(kind: Kind, field: &str) -> String {
         Kind::Numeric => format!("n\u{1}{}", field),
         Kind::Geo => format!("g\u{1}{}", field),
         Kind::Metric => format!("a\u{1}{}", field),
+        Kind::ScoreNumber => format!("s\u{1}{}", field),
+        Kind::ScoreGeo => format!("sg\u{1}{}", field),
     }
 }
 
@@ -54,6 +62,8 @@ fn parse_key(key: &str) -> (Kind, &str) {
         Some(("n", f)) => (Kind::Numeric, f),
         Some(("g", f)) => (Kind::Geo, f),
         Some(("a", f)) => (Kind::Metric, f),
+        Some(("s", f)) => (Kind::ScoreNumber, f),
+        Some(("sg", f)) => (Kind::ScoreGeo, f),
         Some((_, f)) => (Kind::Exact, f),
         None => (Kind::Exact, key),
     }
@@ -73,7 +83,7 @@ fn signature(idx: &Index, key: &str) -> String {
             let def = mapping_field_def(idx, field).map(|d| Value::Object(d.clone())).unwrap_or(Value::Null);
             format!("{}\u{1}{}\u{1}{}", idx.settings.generation(), resolve_alias_field(idx, field), def)
         }
-        Kind::Exact | Kind::Numeric | Kind::Geo => resolve_alias_field(idx, field),
+        Kind::Exact | Kind::Numeric | Kind::Geo | Kind::ScoreNumber | Kind::ScoreGeo => resolve_alias_field(idx, field),
         Kind::Metric => {
             // the aggregation reading of the source depends on the mapping
             let def = mapping_field_def(idx, field).map(|d| Value::Object(d.clone())).unwrap_or(Value::Null);
@@ -111,7 +121,7 @@ impl<'a> Indexer<'a> {
         let ctx = QueryCtx::new(idx, "", &NULL);
         let analyzer = match kind {
             Kind::Text => Some(ctx.field_analyzer(field, None, Side::Index)),
-            Kind::Exact | Kind::Numeric | Kind::Geo | Kind::Metric => None,
+            Kind::Exact | Kind::Numeric | Kind::Geo | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => None,
         };
         Indexer { kind, path: resolve_alias_field(idx, field), analyzer, ctx }
     }
@@ -150,7 +160,7 @@ impl<'a> Indexer<'a> {
         };
         for v in vals {
             match self.kind {
-                Kind::Numeric | Kind::Geo | Kind::Metric => {}
+                Kind::Numeric | Kind::Geo | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => {}
                 Kind::Text => {
                     let s = match v {
                         Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
@@ -173,25 +183,54 @@ fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
 }
 
+fn fill_forward<T: Send>(
+    docs: &[(u32, String)],
+    read: impl Fn(&String) -> Option<T> + Sync,
+    mut set: impl FnMut(u32, Option<T>),
+) {
+    if docs.len() < 4096 {
+        for (doc, id) in docs {
+            set(*doc, read(id));
+        }
+    } else {
+        use rayon::prelude::*;
+        let values: Vec<_> = docs.par_iter().map(|(_, id)| read(id)).collect();
+        for ((doc, _), value) in docs.iter().zip(values) {
+            set(*doc, value);
+        }
+    }
+}
+
 /// Adds the documents `docs` (ascending doc numbers above every number of
 /// the field, all live) to the field `key`; large batches are analyzed on
 /// several threads, each building the postings of a contiguous chunk.
 fn fill(idx: &Index, key: &str, f: &mut FieldIndex, docs: &[(u32, String)]) {
     let ix = Indexer::new(idx, key);
-    if ix.kind == Kind::Metric {
-        use rayon::prelude::*;
+    if ix.kind == Kind::ScoreGeo {
+        let Some(&(last, _)) = docs.last() else { return };
+        f.geo_fwd.resize(last as usize + 1, None);
         let field = parse_key(key).1;
-        let value = |id: &String| idx.docs.get(id).and_then(|doc| crate::aggs::metric_column_value(idx, doc, field));
-        if docs.len() < 4096 {
-            for (n, id) in docs {
-                f.set_fwd(*n, value(id));
+        let point = |id: &String| {
+            let values = idx.doc_values.get(id)?;
+            QueryCtx::lookup_slice(values, &ix.path, field).first()
+                .map(|value| crate::search::eval_extra::geo_pair(value).unwrap_or((0.0, 0.0)))
+        };
+        fill_forward(docs, point, |doc, point| f.geo_fwd[doc as usize] = point);
+        return;
+    }
+    if matches!(ix.kind, Kind::Metric | Kind::ScoreNumber) {
+        let field = parse_key(key).1;
+        let value = |id: &String| {
+            if ix.kind == Kind::Metric {
+                idx.docs.get(id).and_then(|doc| crate::aggs::metric_column_value(idx, doc, field))
+            } else {
+                let values = idx.doc_values.get(id)?;
+                QueryCtx::lookup_slice(values, &ix.path, field)
+                    .first()
+                    .map(|value| to_f64(value).unwrap_or(0.0))
             }
-        } else {
-            let vals: Vec<Option<f64>> = docs.par_iter().map(|(_, id)| value(id)).collect();
-            for ((n, _), v) in docs.iter().zip(vals) {
-                f.set_fwd(*n, v);
-            }
-        }
+        };
+        fill_forward(docs, value, |doc, value| f.set_fwd(doc, value));
         return;
     }
     let threads = threads();
@@ -462,9 +501,9 @@ enum Plan {
     /// Every document.
     AllDocs,
     /// Documents with any of the terms.
-    Any(String, Vec<String>),
+    Any(String, Arc<[String]>),
     /// Documents with all of the terms.
-    All(String, Vec<String>),
+    All(String, Arc<[String]>),
     /// Documents with a term starting with the prefix.
     Prefix(String, String),
     /// Documents with a value in the field.
@@ -510,6 +549,22 @@ fn plain_field(idx: &Index, field: &str) -> bool {
         && crate::search::eval::nested_ancestor(idx, field).is_none()
 }
 
+fn score_field_key(idx: &Index, field: ScoreField<'_>) -> Option<String> {
+    match field {
+        ScoreField::Number(field) if plain_field(idx, field) => {
+            match ftype_of(idx, field).as_str() {
+                "byte" | "short" | "integer" | "long" | "unsigned_long"
+                | "half_float" | "float" | "double" | "scaled_float" => Some(field_key(Kind::ScoreNumber, field)),
+                _ => None,
+            }
+        }
+        ScoreField::Geo(field) if plain_field(idx, field) && ftype_of(idx, field) == "geo_point" => {
+            Some(field_key(Kind::ScoreGeo, field))
+        }
+        _ => None,
+    }
+}
+
 fn keys_subset(m: &Map<String, Value>, allowed: &[&str]) -> bool {
     m.keys().all(|k| allowed.contains(&k.as_str()))
 }
@@ -547,16 +602,16 @@ fn plan_match(ctx: &QueryCtx, field: &str, raw: &Value) -> Option<Plan> {
     if qtokens.len() > 1 {
         if let Some(spec) = opts.and_then(|m| m.get("minimum_should_match")) {
             return match minimum_should_match_checked(spec, qtokens.len()) {
-                Ok(n) if n >= qtokens.len() => Some(Plan::All(key, qtokens)),
-                Ok(n) if n >= 1 => Some(Plan::Any(key, qtokens)),
+                Ok(n) if n >= qtokens.len() => Some(Plan::All(key, qtokens.into())),
+                Ok(n) if n >= 1 => Some(Plan::Any(key, qtokens.into())),
                 _ => None,
             };
         }
         if operator == "and" {
-            return Some(Plan::All(key, qtokens));
+            return Some(Plan::All(key, qtokens.into()));
         }
     }
-    Some(Plan::Any(key, qtokens))
+    Some(Plan::Any(key, qtokens.into()))
 }
 
 /// The plan of a `match` on a keyword field: `eval_match` compares the
@@ -577,7 +632,7 @@ fn plan_match_keyword(ctx: &QueryCtx, field: &str, raw: &Value) -> Option<Plan> 
         }
     }
     let norm = crate::mapping::fields::normalize_query_value(idx, field, &Value::String(text));
-    Some(Plan::Any(field_key(Kind::Exact, field), vec![value_scalar_string(&norm).unwrap_or_default()]))
+    Some(Plan::Any(field_key(Kind::Exact, field), Arc::from([value_scalar_string(&norm).unwrap_or_default()])))
 }
 
 /// The plan of a `range` on a numeric or date field: the bounds parsed as the
@@ -735,7 +790,7 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
                 return None;
             }
             let terms: Vec<String> = toks.into_iter().map(|(t, _)| t).collect();
-            Some(Plan::All(field_key(Kind::Text, field), terms))
+            Some(Plan::All(field_key(Kind::Text, field), terms.into()))
         }
         "multi_match" => {
             let bm = bm?;
@@ -795,12 +850,12 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
             let nval = crate::mapping::fields::normalize_query_value(idx, field, val);
             match ftype_of(idx, field).as_str() {
                 "keyword" => match value_scalar_string(&nval) {
-                    Some(t) => Some(Plan::Any(field_key(Kind::Exact, field), vec![t])),
+                    Some(t) => Some(Plan::Any(field_key(Kind::Exact, field), Arc::from([t]))),
                     None => Some(Plan::Empty),
                 },
                 "text" => {
                     let t = value_scalar_string(&nval)?;
-                    Some(Plan::Any(field_key(Kind::Text, field), vec![t]))
+                    Some(Plan::Any(field_key(Kind::Text, field), Arc::from([t])))
                 }
                 _ => None,
             }
@@ -841,7 +896,7 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
                 };
                 terms.push(t.unwrap_or_default());
             }
-            Some(Plan::Any(field_key(Kind::Exact, field), terms))
+            Some(Plan::Any(field_key(Kind::Exact, field), terms.into()))
         }
         "prefix" => {
             let bm = bm?;
@@ -1021,7 +1076,7 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
                 // many terms (a large `terms` query): one sort instead of a
                 // merge per term
                 let mut out: Vec<u32> = Vec::new();
-                for t in terms {
+                for t in terms.iter() {
                     if let Some(ps) = f.postings.get(t) {
                         out.extend(ps.iter().map(|e| e.0).filter(|d| inv.live(*d)));
                     }
@@ -1031,7 +1086,7 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
                 return out;
             }
             let mut out = Vec::new();
-            for t in terms {
+            for t in terms.iter() {
                 if let Some(ps) = f.postings.get(t) {
                     out = union(out, &live_docs(inv, ps));
                 }
@@ -1041,7 +1096,7 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
         Plan::All(k, terms) => {
             let f = &inv.fields[k];
             let mut lists: Vec<&Vec<(u32, u32)>> = Vec::new();
-            for t in terms {
+            for t in terms.iter() {
                 match f.postings.get(t) {
                     Some(ps) => lists.push(ps),
                     None => return Vec::new(),
@@ -1169,7 +1224,7 @@ fn order_docs(idx: &Index, inv: &InvertedIndex) -> (std::sync::Arc<Vec<u32>>, bo
 struct DirectMatch {
     key: String,
     def: Map<String, Value>,
-    qtokens: Vec<String>,
+    qtokens: Arc<[String]>,
     required: usize,
     boost: f64,
 }
@@ -1282,13 +1337,18 @@ enum Direct {
     /// Matches the documents with the term (constant score `boost`).
     Term { key: String, term: String, boost: f64 },
     /// Matches the documents with any of the terms (constant score `boost`).
-    Terms { key: String, terms: Vec<String>, boost: f64 },
+    Terms { key: String, terms: Arc<[String]>, boost: f64 },
     /// Every document (constant score `boost`).
     All { boost: f64 },
     Bool(Box<DirectBool>),
     /// `function_score` / `script_score` (`kind`) over a direct inner query: the functions
     /// run per document on the inner result (`QueryCtx::function_score_on`, `script_score_on`).
-    Scored { kind: &'static str, body: Map<String, Value>, inner: Box<Direct> },
+    Scored {
+        kind: &'static str,
+        body: Map<String, Value>,
+        inner: Box<Direct>,
+        plan: Option<crate::search::eval_extra::FsPlan>,
+    },
 }
 
 struct DirectBool {
@@ -1302,7 +1362,7 @@ struct DirectBool {
 }
 
 impl Direct {
-    fn keys(&self, out: &mut Vec<String>) {
+    fn keys(&self, idx: &Index, out: &mut Vec<String>) {
         let mut add = |k: String| {
             if !out.contains(&k) {
                 out.push(k);
@@ -1313,10 +1373,17 @@ impl Direct {
             Direct::Range(r) => add(field_key(Kind::Numeric, &r.field)),
             Direct::Term { key, .. } | Direct::Terms { key, .. } => add(key.clone()),
             Direct::All { .. } => {}
-            Direct::Scored { inner, .. } => inner.keys(out),
+            Direct::Scored { inner, plan, .. } => {
+                if let Some(plan) = plan {
+                    for key in plan.column_fields().filter_map(|field| score_field_key(idx, field)) {
+                        add(key);
+                    }
+                }
+                inner.keys(idx, out);
+            }
             Direct::Bool(b) => {
                 for d in b.must.iter().chain(&b.filter).chain(&b.should).chain(&b.must_not) {
-                    d.keys(out);
+                    d.keys(idx, out);
                 }
             }
         }
@@ -1331,14 +1398,14 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
             Some(dm) => Some(Direct::Match(dm)),
             None => {
                 // a keyword field: membership of the one normalized term
-                let (key, mut terms) = match p {
+                let (key, terms) = match p {
                     Plan::Any(k, t) if t.len() == 1 && k.starts_with('k') => (k, t),
                     _ => return None,
                 };
                 let (_, raw) = single(body.as_object()?)?;
                 let (_, opts) = crate::search::eval::query_text(raw);
                 let boost = opts.and_then(|m| m.get("boost")).and_then(to_f64).unwrap_or(1.0);
-                Some(Direct::Term { key, term: terms.pop()?, boost })
+                Some(Direct::Term { key, term: terms.first()?.clone(), boost })
             }
         },
         "match_all" => {
@@ -1362,16 +1429,17 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
                 None => return None,
             };
             let kind = if kind == "function_score" { "function_score" } else { "script_score" };
-            Some(Direct::Scored { kind, body: bm.clone(), inner: Box::new(inner) })
+            let plan = if kind == "function_score" { crate::search::eval_extra::fs_plan(ctx, bm) } else { None };
+            Some(Direct::Scored { kind, body: bm.clone(), inner: Box::new(inner), plan })
         }
         "term" => {
-            let (key, mut terms) = match p {
+            let (key, terms) = match p {
                 Plan::Any(k, t) if t.len() == 1 => (k, t),
                 _ => return None,
             };
             let (_, raw) = single(body.as_object()?)?;
             let boost = raw.as_object().and_then(|m| m.get("boost")).and_then(to_f64).unwrap_or(1.0);
-            Some(Direct::Term { key, term: terms.pop()?, boost })
+            Some(Direct::Term { key, term: terms.first()?.clone(), boost })
         }
         "bool" => {
             let bm = body.as_object()?;
@@ -1404,7 +1472,7 @@ enum Prepared<'a> {
     Bool { b: &'a DirectBool, must: Vec<Prepared<'a>>, filter: Vec<Prepared<'a>>, should: Vec<Prepared<'a>>, must_not: Vec<Prepared<'a>> },
     /// `plan`: the function_score parsed once (None: the evaluator's `function_score_on`).
     /// `key`: the plan key of a script_score's script (`script_ctx::plan_key`).
-    Scored { kind: &'static str, body: &'a Map<String, Value>, inner: Box<Prepared<'a>>, plan: Option<crate::search::eval_extra::FsPlan>, key: u64 },
+    Scored { kind: &'static str, body: &'a Map<String, Value>, inner: Box<Prepared<'a>>, plan: Option<crate::search::eval_extra::PreparedFsPlan<'a>>, key: u64 },
 }
 
 fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mut Vec<std::rc::Rc<crate::search::eval::RangePrep>>) -> Option<Prepared<'a>> {
@@ -1435,7 +1503,7 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
         Direct::Terms { key, terms, boost } => {
             let f = &inv.fields[key];
             let mut bits = vec![0u64; inv.ids.len().div_ceil(64)];
-            for t in terms {
+            for t in terms.iter() {
                 if let Some(ps) = f.postings.get(t) {
                     for &(d, _) in ps {
                         bits[d as usize / 64] |= 1 << (d % 64);
@@ -1445,11 +1513,18 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
             Prepared::Terms { bits, boost: *boost }
         }
         Direct::All { boost } => Prepared::All { boost: *boost },
-        Direct::Scored { kind, body, inner } => Prepared::Scored {
+        Direct::Scored { kind, body, inner, plan } => Prepared::Scored {
             kind,
             body,
             inner: Box::new(prepare(ctx, inv, inner, preps)?),
-            plan: if *kind == "function_score" { crate::search::eval_extra::fs_plan(ctx, body) } else { None },
+            plan: plan.as_ref().map(|plan| {
+                plan.prepare(|field| match field {
+                    ScoreField::Number(field) => inv.fields.get(&field_key(Kind::ScoreNumber, field))
+                        .map(|f| ScoreColumn::Number(&f.fwd)),
+                    ScoreField::Geo(field) => inv.fields.get(&field_key(Kind::ScoreGeo, field))
+                        .map(|f| ScoreColumn::Geo(&f.geo_fwd)),
+                })
+            }),
             key: crate::search::script_ctx::plan_key(),
         },
         Direct::Bool(b) => {
@@ -1512,7 +1587,7 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
             let dc = crate::search::eval::LazyDoc::new(idx, id);
             let at = crate::search::painless_doc::DocAt { version: inv.version, ids: &inv.ids, doc };
             if let Some(plan) = plan {
-                return plan.score(&dc, id, base, Some(at));
+                return plan.score(&dc, id, base, at);
             }
             match *kind {
                 "function_score" => dc.ctx().function_score_on(body, base).ok()?,
@@ -1581,6 +1656,9 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
 
 /// [`Direct`] results of the documents `docs`, on several threads for large sets.
 fn direct_results(idx: &Index, inv: &InvertedIndex, d: &Direct, docs: &[u32]) -> Option<Vec<(bool, f64)>> {
+    if let Direct::All { boost } = d {
+        return Some(vec![(true, *boost); docs.len()]);
+    }
     let ctx = QueryCtx::new(idx, "", &NULL);
     // range bounds (and `now`) prepared once per request
     let mut owned = Vec::new();
@@ -1591,14 +1669,18 @@ fn direct_results(idx: &Index, inv: &InvertedIndex, d: &Direct, docs: &[u32]) ->
     }
     use rayon::prelude::*;
     let (p, preps) = (&p, &preps);
-    let parts: Option<Vec<Vec<(bool, f64)>>> = docs
-        .par_chunks(4096)
-        .map(|chunk| {
+    let mut results = vec![(false, 0.0); docs.len()];
+    results
+        .par_chunks_mut(4096)
+        .zip(docs.par_chunks(4096))
+        .try_for_each(|(results, docs)| {
             let ctx = QueryCtx::new(idx, "", &NULL);
-            chunk.iter().map(|&doc| direct_result(idx, inv, &ctx, preps, p, doc)).collect()
-        })
-        .collect();
-    Some(parts?.into_iter().flatten().collect())
+            for (result, &doc) in results.iter_mut().zip(docs) {
+                *result = direct_result(idx, inv, &ctx, preps, p, doc)?;
+            }
+            Some(())
+        })?;
+    Some(results)
 }
 
 /// The documents `query` can match, or None when every document has to be
@@ -1626,25 +1708,28 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
     let mut keys = Vec::new();
     p.keys(&mut keys);
     if let Some(g) = &general {
-        g.keys(&mut keys);
+        g.keys(idx, &mut keys);
     }
     with_index(idx, &keys, |inv| {
         if keys.iter().any(|k| inv.fields[k].non_numeric) {
             return None;
         }
-        let docs = run(inv, &p);
-        let mut bits = vec![false; inv.ids.len()];
-        for d in docs {
-            bits[d as usize] = true;
-        }
+        let bits = if matches!(p, Plan::AllDocs) {
+            None
+        } else {
+            let mut bits = vec![false; inv.ids.len()];
+            for doc in run(inv, &p) {
+                bits[doc as usize] = true;
+            }
+            Some(bits)
+        };
         let (order, dup_ids) = order_docs(idx, inv);
-        let positions: Vec<usize> = order
+        let (positions, docs): (Vec<usize>, Vec<u32>) = order
             .iter()
+            .copied()
             .enumerate()
-            .filter(|(_, d)| **d != NO_DOC && bits[**d as usize])
-            .map(|(i, _)| i)
-            .collect();
-        let docs: Vec<u32> = positions.iter().map(|i| order[*i]).collect();
+            .filter(|&(_, doc)| doc != NO_DOC && bits.as_ref().is_none_or(|b| b[doc as usize]))
+            .unzip();
         let mut results = direct.as_ref().map(|dm| match_results(inv, dm, docs.iter().copied()));
         if let Some(g) = &general {
             results = direct_results(idx, inv, g, &docs);
@@ -1678,13 +1763,15 @@ pub fn metric_column(idx: &Index, field: &str) -> Option<(u64, std::sync::Arc<Ve
 
 /// The doc numbers of the documents at index-order `positions` and the index
 /// content version they belong to (None when some position is not indexed).
-pub fn doc_numbers_at(idx: &Index, positions: &[usize]) -> Option<(u64, Vec<u32>)> {
+pub fn doc_numbers_at(idx: &Index, positions: impl Iterator<Item = usize>) -> Option<(u64, Vec<u32>)> {
     if disabled() || idx.uuid.is_empty() {
         return None;
     }
     with_index(idx, &[], |inv| {
         let (order, _) = order_docs(idx, inv);
-        let nums: Option<Vec<u32>> = positions.iter().map(|&i| order.get(i).copied().filter(|d| *d != NO_DOC)).collect();
+        let nums: Option<Vec<u32>> = positions
+            .map(|i| order.get(i).copied().filter(|d| *d != NO_DOC))
+            .collect();
         nums.map(|n| (inv.version, n))
     })
 }

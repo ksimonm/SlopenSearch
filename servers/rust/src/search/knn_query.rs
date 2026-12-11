@@ -488,7 +488,7 @@ impl<'a> QueryCtx<'a> {
         let me = self.idx.order.iter().position(|x| x == &self.id).unwrap_or(0);
         let mut better = 0usize;
         for (pos, id) in self.idx.order.iter().enumerate() {
-            if pos == me || self.idx.pending.contains_key(id) {
+            if pos == me || self.idx.pending.contains(id) {
                 continue;
             }
             let doc = match self.idx.docs.get(id) {

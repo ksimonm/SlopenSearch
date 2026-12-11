@@ -88,18 +88,19 @@ impl Req {
     }
 
     pub fn json_body(&self) -> Result<Map<String, Value>, ApiError> {
-        let mut s = String::from_utf8_lossy(&self.body).to_string();
-        if s.trim().is_empty() {
+        let raw = String::from_utf8_lossy(&self.body);
+        let s: &str = if raw.trim().is_empty() {
             if let Some(src) = self.param("source") {
-                s = src.to_string();
+                src
             } else {
                 return Ok(Map::new());
             }
-        }
-        match serde_json::from_str::<Value>(&s) {
-            Ok(Value::Object(mut m)) => {
-                let mut v = Value::Object(std::mem::take(&mut m));
-                fix_exponent_literals(&s, &mut v);
+        } else {
+            &raw
+        };
+        match serde_json::from_str::<Value>(s) {
+            Ok(mut v @ Value::Object(_)) => {
+                fix_exponent_literals(s, &mut v);
                 match v {
                     Value::Object(m) => Ok(m),
                     _ => Ok(Map::new()),

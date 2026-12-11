@@ -58,7 +58,7 @@ fn parse_distance_km(s: &str) -> Option<f64> {
     }
 }
 
-fn geo_pair(v: &Value) -> Option<(f64, f64)> {
+pub(super) fn geo_pair(v: &Value) -> Option<(f64, f64)> {
     if let Some(m) = v.as_object() {
         let lat = m.get("lat").and_then(to_f64)?;
         let lon = m.get("lon").and_then(to_f64)?;
@@ -4836,6 +4836,29 @@ enum FsFunc {
     One,
 }
 
+impl FsFunc {
+    fn column_field(&self) -> Option<ScoreField<'_>> {
+        match self {
+            Self::Fvf { field, key: Some(key), .. }
+            | Self::Decay { field, key: Some(key), kind: DecayKind::Num { .. }, .. }
+                if field == key => Some(ScoreField::Number(field)),
+            Self::Decay { field, key: Some(key), kind: DecayKind::Geo { .. }, .. }
+                if field == key => Some(ScoreField::Geo(field)),
+            _ => None,
+        }
+    }
+}
+
+pub(super) enum ScoreField<'a> {
+    Number(&'a str),
+    Geo(&'a str),
+}
+
+pub(super) enum ScoreColumn<'a> {
+    Number(&'a [Option<f64>]),
+    Geo(&'a [Option<(f64, f64)>]),
+}
+
 enum DecayKind {
     Geo { olat: f64, olon: f64 },
     Date { def: Map<String, Value>, origin: f64 },
@@ -4952,34 +4975,58 @@ pub fn fs_plan(ctx: &QueryCtx, bm: &Map<String, Value>) -> Option<FsPlan> {
     })
 }
 
-fn plan_values(dv: Option<&Map<String, Value>>, key: &Option<String>, field: &str) -> Vec<Value> {
-    match (dv, key) {
-        (Some(dv), Some(k)) => QueryCtx::lookup(dv, k, field).0,
-        _ => Vec::new(),
-    }
+fn plan_first_value<'a>(
+    dv: Option<&'a Map<String, Value>>,
+    key: Option<&str>,
+    field: &str,
+) -> Option<&'a Value> {
+    QueryCtx::lookup_slice(dv?, key?, field).first()
 }
 
 impl FsPlan {
-    /// The result for a document with doc values `dv` that the query matched with `base`.
-    pub fn score(&self, qc: &LazyDoc, id: &str, base: f64, at: Option<crate::search::painless_doc::DocAt>) -> Option<(bool, f64)> {
-        let base = base * self.outer_boost;
-        let needs = self.funcs.iter().any(|(f, _)| matches!(f, FsFunc::Fvf { .. } | FsFunc::Decay { .. }));
-        let dv = if needs { qc.idx().doc_values.get(id) } else { None };
+    pub(super) fn column_fields(&self) -> impl Iterator<Item = ScoreField<'_>> {
+        self.funcs.iter().filter_map(|(func, _)| func.column_field())
+    }
+
+    pub(super) fn prepare<'a>(
+        &'a self,
+        column: impl Fn(ScoreField<'_>) -> Option<ScoreColumn<'a>>,
+    ) -> PreparedFsPlan<'a> {
+        let columns: Vec<_> = self.funcs.iter()
+            .map(|(func, _)| func.column_field().and_then(&column))
+            .collect();
+        let needs_doc_values = self.funcs.iter().zip(&columns).any(|((func, _), column)| {
+            column.is_none() && matches!(func, FsFunc::Fvf { .. } | FsFunc::Decay { .. })
+        });
+        PreparedFsPlan { plan: self, columns, needs_doc_values }
+    }
+}
+
+pub struct PreparedFsPlan<'a> {
+    plan: &'a FsPlan,
+    columns: Vec<Option<ScoreColumn<'a>>>,
+    needs_doc_values: bool,
+}
+
+impl PreparedFsPlan<'_> {
+    /// The result for a document that the inner query matched with `base`.
+    pub fn score(&self, qc: &LazyDoc, id: &str, base: f64, at: crate::search::painless_doc::DocAt) -> Option<(bool, f64)> {
+        let plan = self.plan;
+        let base = base * plan.outer_boost;
+        let dv = if self.needs_doc_values { qc.idx().doc_values.get(id) } else { None };
         let (mut weighted_sum, mut weight_sum, mut final_score, mut first) = (0.0f64, 0.0f64, 0.0f64, true);
-        for (func, weight) in &self.funcs {
+        for ((func, weight), column) in plan.funcs.iter().zip(&self.columns) {
             let raw = match func {
                 FsFunc::One => 1.0,
-                FsFunc::Script { raw, key } => crate::search::script_ctx::run_planned_score_script(qc, *key, raw, base, true, at).ok()?,
+                FsFunc::Script { raw, key } => crate::search::script_ctx::run_planned_score_script(qc, *key, raw, base, true, Some(at)).ok()?,
                 FsFunc::Fvf { field, key, factor, modifier, missing } => {
-                    let vals = plan_values(dv, key, field);
-                    let mut val = if !vals.is_empty() {
-                        vals.first().and_then(to_f64).unwrap_or(0.0)
-                    } else if let Some(mv) = missing {
-                        *mv
-                    } else {
-                        // the evaluator's missing-value errors
-                        return None;
+                    let value = match column {
+                        Some(ScoreColumn::Number(values)) => values.get(at.doc as usize).copied().flatten(),
+                        _ => plan_first_value(dv, key.as_deref(), field)
+                            .map(|value| to_f64(value).unwrap_or(0.0)),
                     };
+                    // A missing value with no default goes through the evaluator's error path.
+                    let mut val = value.or(*missing)?;
                     val *= factor;
                     match modifier.as_str() {
                         "log" => {
@@ -5001,21 +5048,28 @@ impl FsPlan {
                     val
                 }
                 FsFunc::Decay { name, field, key, kind, decay, offset, scale } => {
-                    let vals = plan_values(dv, key, field);
-                    if vals.is_empty() {
-                        1.0
-                    } else {
-                        let dist = match kind {
+                    let dist = match (kind, column) {
+                        (DecayKind::Geo { olat, olon }, Some(ScoreColumn::Geo(positions))) => {
+                            positions.get(at.doc as usize).copied().flatten()
+                                .map(|(lat, lon)| haversine_km(*olat, *olon, lat, lon))
+                        }
+                        (DecayKind::Num { origin }, Some(ScoreColumn::Number(values))) => {
+                            values.get(at.doc as usize).copied().flatten()
+                                .map(|value| (value - origin).abs())
+                        }
+                        _ => plan_first_value(dv, key.as_deref(), field).map(|value| match kind {
                             DecayKind::Geo { olat, olon } => {
-                                let (lat, lon) = geo_pair(&vals[0]).unwrap_or((0.0, 0.0));
+                                let (lat, lon) = geo_pair(value).unwrap_or((0.0, 0.0));
                                 haversine_km(*olat, *olon, lat, lon)
                             }
                             DecayKind::Date { def, origin } => {
-                                let val = crate::mapping::fields::parse_date_any(def, &value_to_string(&vals[0]).unwrap_or_default()).unwrap_or(0) as f64;
+                                let val = crate::mapping::fields::parse_date_any(def, &value_to_string(value).unwrap_or_default()).unwrap_or(0) as f64;
                                 (val - origin).abs()
                             }
-                            DecayKind::Num { origin } => (vals.first().and_then(to_f64).unwrap_or(0.0) - origin).abs(),
-                        };
+                            DecayKind::Num { origin } => (to_f64(value).unwrap_or(0.0) - origin).abs(),
+                        }),
+                    };
+                    if let Some(dist) = dist {
                         if dist <= *offset || *scale <= 0.0 {
                             1.0
                         } else {
@@ -5026,11 +5080,13 @@ impl FsPlan {
                                 _ => (1.0 - (1.0 - decay) * x).max(0.0),
                             }
                         }
+                    } else {
+                        1.0
                     }
                 }
             };
             let weighted = raw * weight;
-            match self.score_mode.as_str() {
+            match plan.score_mode.as_str() {
                 "first" => {
                     if first {
                         final_score = weighted;
@@ -5061,10 +5117,10 @@ impl FsPlan {
             }
             first = false;
         }
-        if self.score_mode == "avg" && weight_sum > 0.0 {
+        if plan.score_mode == "avg" && weight_sum > 0.0 {
             final_score = weighted_sum / weight_sum;
         }
-        let mut combined = match self.boost_mode.as_str() {
+        let mut combined = match plan.boost_mode.as_str() {
             "replace" => final_score,
             "sum" => base + final_score,
             "avg" => (base + final_score) / 2.0,
@@ -5072,12 +5128,12 @@ impl FsPlan {
             "min" => base.min(final_score),
             _ => base * final_score,
         };
-        if let Some(mb) = self.max_boost {
+        if let Some(mb) = plan.max_boost {
             if combined > mb {
                 combined = mb;
             }
         }
-        if let Some(ms) = self.min_score {
+        if let Some(ms) = plan.min_score {
             if combined < ms {
                 return Some((false, 0.0));
             }

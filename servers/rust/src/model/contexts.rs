@@ -5,7 +5,6 @@ use std::collections::HashMap;
 
 use super::Index;
 
-#[derive(Clone)]
 pub struct PitState {
     pub indices: HashMap<String, Index>,
     pub keep_ms: i64,

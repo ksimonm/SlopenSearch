@@ -997,7 +997,7 @@ fn list_docs(
         };
         let extra = crate::search::fetch::precompute_doc_values(idx);
         for id in &idx.order {
-            if job.kind != Kind::Reindex && idx.pending.contains_key(id) {
+            if job.kind != Kind::Reindex && idx.pending.contains(id) {
                 continue;
             }
             let doc = match idx.docs.get(id) {

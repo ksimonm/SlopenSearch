@@ -516,9 +516,8 @@ fn ip_numeric(s: &str) -> Option<(u128, bool)> {
     }
 }
 
-fn ord_key_of(idx: &Index, field: &str, prefix: &str, raw: &Value) -> OrdKey {
-    let ft = field_kind(idx, field, prefix);
-    match ft.as_str() {
+fn ord_key_of(field_type: &str, raw: &Value) -> OrdKey {
+    match field_type {
         "integer" | "long" | "short" | "byte" | "unsigned_long" | "float" | "double"
         | "half_float" | "scaled_float" => match to_f64(raw) {
             Some(f) => OrdKey::Num(f),
@@ -544,14 +543,11 @@ fn ord_key_of(idx: &Index, field: &str, prefix: &str, raw: &Value) -> OrdKey {
 }
 
 fn term_key_and_string(
-    idx: &Index,
-    field: &str,
-    prefix: &str,
+    field_type: &str,
     raw: &Value,
     format: &str,
 ) -> (Value, Option<String>) {
-    let ft = field_kind(idx, field, prefix);
-    match ft.as_str() {
+    match field_type {
         "integer" | "long" | "short" | "byte" | "unsigned_long" => match raw {
             Value::Number(n) => (Value::Number(n.clone()), None),
             Value::String(s) => match s.parse::<i64>() {
@@ -1574,6 +1570,7 @@ struct TermBucket<'a> {
     ord: OrdKey,
     count: usize,
     docs: Vec<&'a Value>,
+    doc_numbers: Option<Vec<u32>>,
 }
 
 fn check_global_in_sub(name: &str, def: &Map<String, Value>) -> Result<(), ApiError> {
@@ -5410,8 +5407,9 @@ fn terms_agg<'a>(
         }
     }
 
-    let mut buckets: HashMap<String, TermBucket<'a>> = HashMap::new();
-    let mut order_ids: Vec<String> = vec![];
+    let mut buckets: Vec<TermBucket<'a>> = Vec::new();
+    let mut bucket_indices = HashMap::new();
+    let field_type = field_kind(idx, &field, prefix);
     let make_bucket = |raw: &Value| -> TermBucket<'a> {
         let (key, kas) = if value_type == "long" {
             match to_f64(raw) {
@@ -5419,12 +5417,12 @@ fn terms_agg<'a>(
                 None => (raw.clone(), None),
             }
         } else {
-            term_key_and_string(idx, &field, prefix, raw, &format)
+            term_key_and_string(&field_type, raw, &format)
         };
         let ord = if value_type == "long" {
             OrdKey::Num(to_f64(&key).unwrap_or(0.0))
         } else {
-            ord_key_of(idx, &field, prefix, &key)
+            ord_key_of(&field_type, &key)
         };
         TermBucket {
             raw: raw.clone(),
@@ -5433,33 +5431,40 @@ fn terms_agg<'a>(
             ord,
             count: 0,
             docs: vec![],
+            doc_numbers: None,
         }
     };
     let script_src = agg_script_source(t);
     let script_params = agg_script_params(t);
     let script_only = script_src.is_some() && field.is_empty();
     let value_script = script_src.is_some() && !field.is_empty();
+    let sub = sub_aggs(def);
+    let collect_docs = sub.is_some();
+    let include_empty = min_doc_count == 0 && is_mapped_field(idx, &field, prefix);
     // the values of the documents from the terms column of the field (the
     // same `doc_field_values`, cached per index content), with the doc
     // numbers of each bucket for its sub-aggregations
     let joined = agg_join_field(idx).is_some_and(|jf| field == jf || field.starts_with(&format!("{}#", jf)));
     let fast = if script_src.is_none() && missing.is_none() && value_type.is_empty() && prefix.is_empty() && !field.is_empty() && !joined {
-        terms_column::bucket_docs(idx, docs, &field)
+        terms_column::bucket_docs(idx, docs, &field, collect_docs)
     } else {
         None
     };
     let fast_done = fast.is_some();
-    let mut bucket_nums: HashMap<String, Vec<u32>> = HashMap::new();
     let mut fast_version = 0u64;
     if let Some(fb) = fast {
         fast_version = fb.version;
+        buckets.reserve(fb.groups.len());
         for g in fb.groups {
-            let b = make_bucket(&g.raw);
-            let mut b = TermBucket { count: g.docs.len(), ..b };
-            b.docs = g.docs;
-            order_ids.push(g.id.clone());
-            bucket_nums.insert(g.id.clone(), g.nums);
-            buckets.insert(g.id, b);
+            if include_empty {
+                bucket_indices.insert(g.id, buckets.len());
+            }
+            buckets.push(TermBucket {
+                count: g.count,
+                docs: g.docs,
+                doc_numbers: collect_docs.then_some(g.nums),
+                ..make_bucket(&g.raw)
+            });
         }
     }
     for d in docs.iter().filter(|_| !fast_done) {
@@ -5547,51 +5552,51 @@ fn terms_agg<'a>(
         };
         for v in effective {
             let id = value_to_string(&v).unwrap_or_default();
-            if !buckets.contains_key(&id) {
-                let b = make_bucket(&v);
-                order_ids.push(id.clone());
-                buckets.insert(id.clone(), b);
-            }
-            let e = buckets.get_mut(&id).unwrap();
+            let bucket = *bucket_indices.entry(id).or_insert_with(|| {
+                let i = buckets.len();
+                buckets.push(make_bucket(&v));
+                i
+            });
+            let e = &mut buckets[bucket];
             e.count += 1;
-            e.docs.push(*d);
+            if collect_docs {
+                e.docs.push(*d);
+            }
         }
     }
-    if min_doc_count == 0 && is_mapped_field(idx, &field, prefix) {
+    if include_empty {
         for d in all_live_docs(idx) {
             for v in doc_field_values(idx, &d, &field, prefix) {
                 let id = value_to_string(&v).unwrap_or_default();
-                if !buckets.contains_key(&id) {
-                    let b = make_bucket(&v);
-                    order_ids.push(id.clone());
-                    buckets.insert(id, b);
-                }
+                bucket_indices.entry(id).or_insert_with(|| {
+                    let i = buckets.len();
+                    buckets.push(make_bucket(&v));
+                    i
+                });
             }
         }
     }
+    drop(bucket_indices);
     let orders = parse_order_clause(t.get("order"))?;
-    let mut metric_vals: HashMap<(String, String), Option<f64>> = HashMap::new();
+    let mut metric_vals = Vec::with_capacity(orders.len());
     for (path, _) in &orders {
-        if path != "_key" && path != "_count" {
-            for id in &order_ids {
-                let b = &buckets[id];
-                let refs: Vec<&Value> = b.docs.clone();
-                let v = resolve_order_value(path, def, &refs, idx, prefix, typed)?;
-                metric_vals.insert((id.clone(), path.clone()), v);
-            }
-        }
+        let values = match path.as_str() {
+            "_key" | "_count" => Vec::new(),
+            _ => buckets.iter()
+                .map(|b| resolve_order_value(path, def, &b.docs, idx, prefix, typed))
+                .collect::<Result<_, _>>()?,
+        };
+        metric_vals.push(values);
     }
-    order_ids.sort_by(|a, b| {
-        let ba = &buckets[a];
-        let bb = &buckets[b];
-        for (path, desc) in &orders {
+    let mut ordered: Vec<usize> = (0..buckets.len()).collect();
+    ordered.sort_by(|&a, &b| {
+        let (ba, bb) = (&buckets[a], &buckets[b]);
+        for ((path, desc), values) in orders.iter().zip(&metric_vals) {
             let c = match path.as_str() {
                 "_key" => ba.ord.cmp(&bb.ord),
                 "_count" => ba.count.cmp(&bb.count),
                 _ => {
-                    let va = metric_vals.get(&(a.clone(), path.clone())).copied().flatten();
-                    let vb = metric_vals.get(&(b.clone(), path.clone())).copied().flatten();
-                    match (va, vb) {
+                    match (values[a], values[b]) {
                         (None, None) => Ordering::Equal,
                         (None, Some(_)) => Ordering::Less,
                         (Some(_), None) => Ordering::Greater,
@@ -5613,8 +5618,8 @@ fn terms_agg<'a>(
     let mut sum_other = 0usize;
     let mut out_buckets = vec![];
     let mut kept = 0usize;
-    for id in &order_ids {
-        let b = &buckets[id];
+    for i in ordered {
+        let b = &mut buckets[i];
         if !value_matches_include_exclude(&b.raw, &b.key, include.as_ref(), exclude.as_ref()) {
             continue;
         }
@@ -5635,11 +5640,10 @@ fn terms_agg<'a>(
         if show_err {
             bm.insert("doc_count_error_upper_bound".to_string(), json!(0));
         }
-        if let Some(sub) = sub_aggs(def) {
-            let refs: Vec<&Value> = b.docs.clone();
-            let out = match bucket_nums.remove(id) {
-                Some(nums) => with_bucket_docs(&refs, fast_version, nums, || eval_aggs_typed(&sub, &refs, idx, prefix, typed)),
-                None => eval_aggs_typed(&sub, &refs, idx, prefix, typed),
+        if let Some(sub) = &sub {
+            let out = match b.doc_numbers.take() {
+                Some(nums) => with_bucket_docs(&b.docs, fast_version, nums, || eval_aggs_typed(sub, &b.docs, idx, prefix, typed)),
+                None => eval_aggs_typed(sub, &b.docs, idx, prefix, typed),
             };
             if let Value::Object(m) = out? {
                 for (sk, sv) in m {
@@ -5650,7 +5654,7 @@ fn terms_agg<'a>(
         out_buckets.push(Value::Object(bm));
     }
     finish_bucket_pipelines(def, &mut out_buckets, "terms", idx, prefix, typed)?;
-    if keyed {
+    let result_buckets = if keyed {
         let mut obj = Map::new();
         for b in out_buckets {
             let k = b
@@ -5662,17 +5666,15 @@ fn terms_agg<'a>(
                 });
             obj.insert(k, b);
         }
-        return Ok(json!({
-            "doc_count_error_upper_bound": 0,
-            "sum_other_doc_count": sum_other,
-            "buckets": obj,
-        }));
-    }
-    Ok(json!({
-        "doc_count_error_upper_bound": 0,
-        "sum_other_doc_count": sum_other,
-        "buckets": out_buckets,
-    }))
+        Value::Object(obj)
+    } else {
+        Value::Array(out_buckets)
+    };
+    let mut result = Map::new();
+    result.insert("doc_count_error_upper_bound".to_string(), json!(0));
+    result.insert("sum_other_doc_count".to_string(), json!(sum_other));
+    result.insert("buckets".to_string(), result_buckets);
+    Ok(Value::Object(result))
 }
 
 fn resolve_order_value(
@@ -5903,7 +5905,7 @@ fn multi_terms_agg(
             let ft = field_kind(idx, &field, prefix);
             let mut choices: Vec<(Value, String)> = vec![];
             for v in vals {
-                let (mut k, kas) = term_key_and_string(idx, &field, prefix, &v, "");
+                let (mut k, kas) = term_key_and_string(&ft, &v, "");
                 let kas = kas.unwrap_or_else(|| key_string(&k));
                 if ft == "date" || ft == "date_nanos" {
                     k = Value::String(kas.clone());
@@ -6037,6 +6039,7 @@ fn rare_terms_agg(
     }
     let include = t.get("include").cloned();
     let exclude = t.get("exclude").cloned();
+    let field_type = field_kind(idx, &field, prefix);
 
     struct Bucket {
         key: Value,
@@ -6046,7 +6049,7 @@ fn rare_terms_agg(
     let mut buckets: HashMap<String, Bucket> = HashMap::new();
     for d in docs {
         for v in doc_field_values(idx, d, &field, prefix) {
-            let (key, _kas) = term_key_and_string(idx, &field, prefix, &v, "");
+            let (key, _kas) = term_key_and_string(&field_type, &v, "");
             let id = key_string(&key);
             let e = buckets.entry(id).or_insert_with(|| Bucket {
                 key: key.clone(),
@@ -8101,8 +8104,9 @@ fn composite_agg(
                     vals.push((CompVal::Str(ks.clone()), Value::String(ks)));
                 }
             } else if s.kind == 0 {
+                let field_type = field_kind(idx, &s.field, prefix);
                 for v in doc_field_values(idx, d, &s.field, prefix) {
-                    let (k, _) = term_key_and_string(idx, &s.field, prefix, &v, "");
+                    let (k, _) = term_key_and_string(&field_type, &v, "");
                     let (cv, kj) = match &k {
                         Value::Number(n) => (
                             CompVal::Num(n.as_f64().unwrap_or(0.0)),
@@ -8747,17 +8751,19 @@ thread_local! {
 }
 
 /// Names the ids of the stored sources `docs` (see [`simple_agg_tree`]);
-/// an empty list clears the table.
+/// an empty iterator clears the table.
 ///
 /// # Safety
 ///
 /// The table keeps the addresses of the id strings: they must stay alive
-/// and unchanged until the table is cleared (`set_doc_ids(&[])`).
-pub unsafe fn set_doc_ids(docs: &[(&Value, &str)]) {
+/// and unchanged until the table is cleared.
+pub unsafe fn set_doc_ids<'a>(docs: impl Iterator<Item = (&'a Value, &'a str)>) {
     AGG_DOC_IDS.with(|m| {
         let mut m = m.borrow_mut();
         m.by_addr = None;
-        m.entries = docs.iter().map(|(d, id)| (*d as *const Value as usize, id.as_ptr() as usize, id.len())).collect();
+        m.entries = docs
+            .map(|(doc, id)| (doc as *const Value as usize, id.as_ptr() as usize, id.len()))
+            .collect();
     });
 }
 

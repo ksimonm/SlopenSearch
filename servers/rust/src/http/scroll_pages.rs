@@ -34,6 +34,16 @@ pub fn window_size(page: usize) -> usize {
     page.saturating_mul(pages)
 }
 
+pub fn response(id: String, payload: Value) -> axum::response::Response {
+    let mut out = match payload {
+        Value::Object(out) => out,
+        _ => serde_json::Map::new(),
+    };
+    out.shift_remove("_scroll_id");
+    out.shift_insert(0, "_scroll_id".to_string(), Value::String(id));
+    crate::errors::json_response(200, Value::Object(out))
+}
+
 /// A cached window of hits: the response of the search with `from` = `start`
 /// and `size` = `size`.
 #[derive(Clone)]

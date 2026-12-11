@@ -1,5 +1,6 @@
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::settings::{find_setting, setting_int, settings_value_string};
 
@@ -34,7 +35,8 @@ pub struct Index {
     pub closed: bool,
     pub aliases: Tracked<Map<String, Value>>,
     pub mapping_version: i64,
-    pub pending: shared::Shared<HashMap<String, Value>>,
+    /// IDs of writes that have yet to become searchable.
+    pub pending: shared::Shared<HashSet<String>>,
     pub routing: shared::Shared<HashMap<String, String>>,
     pub seg_gen: i64,
     pub deletes: i64,
@@ -47,7 +49,8 @@ pub struct Index {
     pub doc_ignored: shared::Shared<HashMap<String, Vec<String>>>,
     pub versions: shared::Shared<HashMap<String, i64>>,
     pub seq_nos: SeqNos,
-    pub raw_sources: shared::Shared<HashMap<String, Vec<u8>>>,
+    /// Exact source bytes shared by the live index and its point-in-time views.
+    pub raw_sources: shared::Shared<HashMap<String, Arc<Vec<u8>>>>,
     /// Last refreshed versions of updated documents, request cache.
     pub searcher: visibility::SearcherState,
     /// Inverted index over `doc_values` (derived, never persisted).
@@ -91,7 +94,7 @@ impl Index {
             closed: false,
             aliases: Map::new().into(),
             mapping_version: 0,
-            pending: HashMap::new().into(),
+            pending: Default::default(),
             routing: HashMap::new().into(),
             seg_gen: 0,
             deletes: 0,
@@ -148,7 +151,9 @@ impl Index {
 
     pub fn ensure_field_types(&mut self) {
         let mut fresh = HashMap::new();
-        build_field_types(&self.mappings, "", &mut fresh);
+        if let Some(mappings) = self.mappings.as_object() {
+            build_field_types(mappings, "", &mut fresh);
+        }
         *self.field_types = fresh;
     }
 }
@@ -251,7 +256,7 @@ pub fn random_uuid() -> String {
     )
 }
 
-fn build_field_types(mappings: &Value, prefix: &str, out: &mut HashMap<String, String>) {
+fn build_field_types(mappings: &Map<String, Value>, prefix: &str, out: &mut HashMap<String, String>) {
     let props = match mappings.get("properties").and_then(|p| p.as_object()) {
         Some(p) => p,
         None => return,
@@ -276,6 +281,6 @@ fn build_field_types(mappings: &Value, prefix: &str, out: &mut HashMap<String, S
                 }
             }
         }
-        build_field_types(&Value::Object(def.clone()), &path, out);
+        build_field_types(def, &path, out);
     }
 }

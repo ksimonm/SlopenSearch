@@ -97,6 +97,7 @@ fn column(idx: &Index, field: &str, version: u64) -> Option<Arc<Column>> {
 pub(super) struct Group<'a> {
     pub id: String,
     pub raw: Value,
+    pub count: usize,
     pub docs: Vec<&'a Value>,
     pub nums: Vec<u32>,
 }
@@ -109,7 +110,12 @@ pub(super) struct FastBuckets<'a> {
 
 /// The buckets of the documents `docs` for `field`, when their doc numbers
 /// are known (root documents or a registered bucket).
-pub(super) fn bucket_docs<'a>(idx: &Index, docs: &[&'a Value], field: &str) -> Option<FastBuckets<'a>> {
+pub(super) fn bucket_docs<'a>(
+    idx: &Index,
+    docs: &[&'a Value],
+    field: &str,
+    collect_docs: bool,
+) -> Option<FastBuckets<'a>> {
     let (version, nums) = super::docs_numbers(docs)?;
     let col = column(idx, field, version)?;
     let mut slot: Vec<u32> = vec![u32::MAX; col.ids.len()];
@@ -121,11 +127,20 @@ pub(super) fn bucket_docs<'a>(idx: &Index, docs: &[&'a Value], field: &str) -> O
             let g = col.group[tid as usize] as usize;
             if slot[g] == u32::MAX {
                 slot[g] = groups.len() as u32;
-                groups.push(Group { id: col.ids[g].clone(), raw: col.raw[tid as usize].clone(), docs: Vec::new(), nums: Vec::new() });
+                groups.push(Group {
+                    id: col.ids[g].clone(),
+                    raw: col.raw[tid as usize].clone(),
+                    count: 0,
+                    docs: Vec::new(),
+                    nums: Vec::new(),
+                });
             }
             let b = &mut groups[slot[g] as usize];
-            b.docs.push(*d);
-            b.nums.push(n as u32);
+            b.count += 1;
+            if collect_docs {
+                b.docs.push(*d);
+                b.nums.push(n as u32);
+            }
         }
     }
     Some(FastBuckets { version, groups })

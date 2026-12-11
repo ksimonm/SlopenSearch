@@ -20,14 +20,15 @@ use serde_json::{Map, Value};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// The last refreshed version of a document that has a newer, unrefreshed one.
 #[derive(Clone, Default)]
 struct Stale {
-    doc: Option<Value>,
-    dv: Option<Map<String, Value>>,
+    doc: Option<Arc<Value>>,
+    dv: Option<Arc<Map<String, Value>>>,
     ignored: Option<Vec<String>>,
-    raw: Option<Vec<u8>>,
+    raw: Option<Arc<Vec<u8>>>,
     version: Option<i64>,
     seq: Option<i64>,
     routing: Option<String>,
@@ -119,22 +120,22 @@ pub fn refresh(idx: &mut Index) {
 /// Whether searches see the remembered version of `id`: the document was
 /// rewritten (pending) or deleted since the last refresh.
 fn stale_visible(idx: &Index, id: &str) -> bool {
-    idx.searcher.stale.contains_key(id) && (idx.pending.contains_key(id) || !idx.docs.contains_key(id))
+    idx.searcher.stale.contains_key(id) && (idx.pending.contains(id) || !idx.docs.contains_key(id))
 }
 
 /// Call before a write replaces or deletes the document `id` (before its doc
 /// values, version and seqNo change): remembers the version searches see
 /// until the next refresh.
 pub fn before_write(idx: &mut Index, id: &str) {
-    if idx.pending.contains_key(id) || stale_visible(idx, id) {
+    if idx.pending.contains(id) || stale_visible(idx, id) {
         // Already unrefreshed: the remembered version (if any) stays.
         return;
     }
-    match idx.docs.get(id) {
+    match idx.docs.get_shared(id) {
         Some(doc) => {
             let st = Stale {
-                doc: Some(doc.clone()),
-                dv: idx.doc_values.get(id).cloned(),
+                doc: Some(doc),
+                dv: idx.doc_values.get_shared(id),
                 ignored: idx.doc_ignored.get(id).cloned(),
                 raw: idx.raw_sources.get(id).cloned(),
                 version: idx.versions.get(id).copied(),
@@ -158,16 +159,8 @@ fn swap_slot<V>(map: &mut HashMap<String, V>, id: &str, slot: &mut Option<V>) {
 }
 
 fn swap_doc(idx: &mut Index, id: &str, st: &mut Stale) {
-    let cur = idx.docs.remove(id);
-    if let Some(v) = st.doc.take() {
-        idx.docs.insert(id.to_string(), v);
-    }
-    st.doc = cur;
-    let cur = idx.doc_values.remove(id);
-    if let Some(v) = st.dv.take() {
-        idx.doc_values.insert(id.to_string(), v);
-    }
-    st.dv = cur;
+    idx.docs.swap(id, &mut st.doc);
+    idx.doc_values.swap(id, &mut st.dv);
     swap_slot(&mut idx.doc_ignored, id, &mut st.ignored);
     swap_slot(&mut idx.raw_sources, id, &mut st.raw);
     swap_slot(&mut idx.versions, id, &mut st.version);
@@ -177,7 +170,7 @@ fn swap_doc(idx: &mut Index, id: &str, st: &mut Stale) {
 
 /// The swapped-in documents of a search, restored by [`leave`].
 pub struct View {
-    swapped: Vec<(String, String, Stale, Option<Value>)>,
+    swapped: Vec<(String, String, Stale, bool)>,
 }
 
 /// Makes the last refreshed versions of unrefreshed documents searchable.
@@ -192,14 +185,14 @@ pub fn enter(store: &mut Store, names: &[String]) -> View {
             .searcher
             .stale
             .keys()
-            .filter(|id| idx.pending.contains_key(*id) || !idx.docs.contains_key(*id))
+            .filter(|id| idx.pending.contains(*id) || !idx.docs.contains_key(*id))
             .cloned()
             .collect();
         for id in ids {
             let mut st = idx.searcher.stale.remove(&id).unwrap_or_default();
             swap_doc(idx, &id, &mut st);
-            let p = idx.pending.remove(&id);
-            swapped.push((n.clone(), id, st, p));
+            let was_pending = idx.pending.remove(&id);
+            swapped.push((n.clone(), id, st, was_pending));
         }
     }
     View { swapped }
@@ -207,11 +200,11 @@ pub fn enter(store: &mut Store, names: &[String]) -> View {
 
 /// Restores the current versions after [`enter`].
 pub fn leave(store: &mut Store, view: View) {
-    for (n, id, mut st, p) in view.swapped {
+    for (n, id, mut st, was_pending) in view.swapped {
         let Some(idx) = store.indices.get_mut(&n) else { continue };
         swap_doc(idx, &id, &mut st);
-        if let Some(p) = p {
-            idx.pending.insert(id.clone(), p);
+        if was_pending {
+            idx.pending.insert(id.clone());
         }
         idx.searcher.stale.insert(id, st);
     }

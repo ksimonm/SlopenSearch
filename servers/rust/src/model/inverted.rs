@@ -14,9 +14,8 @@
 
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 
 /// Documents whose doc values changed since the inverted index caught up.
@@ -31,8 +30,7 @@ pub struct Dirty {
 /// inverted index). Reads go through `Deref`; every mutation goes through the
 /// methods below.
 pub struct TrackedMap<V> {
-    /// Copy-on-write (see `model::shared`): clones share the table.
-    map: crate::model::shared::Shared<HashMap<String, V>>,
+    map: crate::model::shared::Shared<HashMap<String, Arc<V>>>,
     dirty: Mutex<Dirty>,
     flag: AtomicBool,
 }
@@ -48,7 +46,7 @@ impl<V> Default for TrackedMap<V> {
     }
 }
 
-impl<V: Clone> Clone for TrackedMap<V> {
+impl<V> Clone for TrackedMap<V> {
     fn clone(&self) -> Self {
         TrackedMap {
             map: self.map.clone(),
@@ -58,21 +56,44 @@ impl<V: Clone> Clone for TrackedMap<V> {
     }
 }
 
-impl<V> Deref for TrackedMap<V> {
-    type Target = HashMap<String, V>;
-    fn deref(&self) -> &HashMap<String, V> {
-        &self.map
-    }
-}
-
 impl<V> TrackedMap<V> {
     /// Whether both share the same table (no write since one was cloned from the other).
     pub fn same(&self, other: &TrackedMap<V>) -> bool {
         self.map.same(&other.map)
     }
-}
 
-impl<V: Clone> TrackedMap<V> {
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&V> {
+        self.map.get(id).map(Arc::as_ref)
+    }
+
+    pub fn get_shared(&self, id: &str) -> Option<Arc<V>> {
+        self.map.get(id).cloned()
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.map.contains_key(id)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.map.keys()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(Arc::as_ref)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.map.iter().map(|(id, value)| (id, value.as_ref()))
+    }
+
     fn mark(&mut self, id: &str) {
         let d = self.dirty.get_mut().unwrap_or_else(|e| e.into_inner());
         if !d.all {
@@ -81,17 +102,28 @@ impl<V: Clone> TrackedMap<V> {
         *self.flag.get_mut() = true;
     }
 
-    pub fn insert(&mut self, id: String, value: V) -> Option<V> {
+    pub fn insert(&mut self, id: String, value: V) {
         self.mark(&id);
-        self.map.insert(id, value)
+        self.map.insert(id, Arc::new(value));
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<V> {
+    pub fn remove(&mut self, id: &str) -> Option<Arc<V>> {
         let old = self.map.remove(id);
         if old.is_some() {
             self.mark(id);
         }
         old
+    }
+
+    /// Exchanges the current version with a saved version of one document.
+    pub fn swap(&mut self, id: &str, slot: &mut Option<Arc<V>>) {
+        *slot = match slot.take() {
+            Some(value) => {
+                self.mark(id);
+                self.map.insert(id.to_string(), value)
+            }
+            None => self.remove(id),
+        };
     }
 
     pub fn clear(&mut self) {
@@ -136,6 +168,8 @@ pub struct FieldIndex {
     /// Metric columns: the aggregation value per doc number (None: none,
     /// several, or not computed; the aggregation reads the document).
     pub fwd: std::sync::Arc<Vec<Option<f64>>>,
+    /// First geo point per doc number, when a score plan uses it.
+    pub geo_fwd: Vec<Option<(f64, f64)>>,
 }
 
 impl FieldIndex {
@@ -303,6 +337,9 @@ impl FieldIndex {
 
     fn kill(&mut self, doc: u32) {
         let d = doc as usize;
+        if let Some(point) = self.geo_fwd.get_mut(d) {
+            *point = None;
+        }
         if self.fwd.get(d).is_some_and(|v| v.is_some()) {
             std::sync::Arc::make_mut(&mut self.fwd)[d] = None;
         }

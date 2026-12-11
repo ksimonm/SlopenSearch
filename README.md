@@ -55,23 +55,52 @@ Share of the suite passing (2026-11-15, `make go-score` / `make rust-score`):
 | Persistence (opt-in `test_95`) | 100% | 100% |
 | **Total** | **100%** | **100%** |
 
-Both servers pass the whole suite (7,089 tests). The multi-node and cross-DC suites (`test_96`, `test_97`) are not implemented:
-both servers are single-node (see [ROADMAP.md](ROADMAP.md)).
+Both servers passed all 7,089 tests covered by the 2026-11-15 score run. On 2026-12-11,
+Rust passed 7,180 single-node REST tests in both normal and `SLOP_VERIFY_INDEX=true`
+modes, plus 29 crash recovery tests and five Rust unit tests.
+Multi-node and cross-DC support (`test_96` and `test_97`) are planned in the
+[roadmap](ROADMAP.md).
 Both servers store their state on disk by default (`SLOP_DATA_DIR`, default `./data`; in Docker a named volume per server) and survive restarts and crashes; `SLOP_IN_MEMORY=true` keeps everything in memory instead (see [servers/go/README.md](servers/go/README.md#persistence) and [servers/rust/README.md](servers/rust/README.md)).
 
 ## Performance
 
-The suite says *whether* a server answers like OpenSearch; the benchmarks say *how well*.
-Every run is recorded in [`bench/history.jsonl`](bench/history.jsonl) as ratios against the
-reference (`> 1` = better than OpenSearch), so each commit can be compared with the last.
+Standard benchmark results are recorded in [`bench/history.jsonl`](bench/history.jsonl)
+as ratios against the OpenSearch reference (`> 1` means better than OpenSearch).
+
+### Native Rust comparison, 2026-12-11
+
+Local release builds were compared against `f2b11e8` on 460,000 documents from
+the `geonames` corpus, with four CPUs assigned to the server. The table shows median
+times after warmup. Search and aggregation results matched between builds.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Bulk append, 5,000 documents per request | 592 ms | 347 ms |
+| `field_value_function_score` | 141 ms | 7.6 ms |
+| `decay_geo_gauss_function_score` | 213 ms | 14.8 ms |
+| `numeric-term-cardinality-agg-high` | 2,363 ms | 593 ms |
+| `scroll`, 25 pages of 1,000 hits | 1,214 ms | 548 ms |
+
+The first scoring request builds the relevant columns. On this corpus, the first
+`field_value_function_score` request took 146 ms before and 296 ms after. A separate
+`country_agg_uncached` repeat measured 69 ms before and 72 ms after.
+
+On 115,000 documents, the median time for a repeated ID lookup in an open PIT after
+a live document update fell from 243 ms to 0.63 ms. Two 10-minute mixed-load runs with
+concurrent writes, searches and PITs completed 1,525 and 3,067 bulk requests respectively.
+Peak server RSS fell from 14.5 GiB to 2.4 GiB. Recovery after a crash on 230,000 documents
+took 16.2 seconds before and 9.8 seconds after.
+
+### Container comparison, November 2026
 
 Rust on the opensearch-benchmark **geonames** workload, `sample` preset (1% of the corpus,
 113k documents, 10 iterations per operation, 1 client), 4 CPUs and 8 GB per container,
-median service time in ms (OpenSearch: reference run of 2026-11-15, same configuration).
-`401b8ff` is main before the 2026-11-19 scripting work, "now" is `f5aef2e`; bold = at least as fast as OpenSearch.
-Single runs on a desktop host: differences under ~30% on the millisecond operations are noise.
+median service time in ms. The OpenSearch reference ran on 2026-11-15 with the same
+configuration. `401b8ff` predates the November 19 scripting optimizations in `f5aef2e`.
+Bold marks results at least as fast as OpenSearch. Differences under approximately 30%
+on millisecond operations may reflect desktop measurement noise.
 
-| Operation | OpenSearch | Rust, 401b8ff | Rust, now | now vs OpenSearch |
+| Operation | OpenSearch | Rust, 401b8ff | Rust, f5aef2e | f5aef2e vs OpenSearch |
 |---|---:|---:|---:|---:|
 | `index-append` | 1,681 | 6,226 | 4,145 | 0.41× |
 | `index-stats` | 11.6 | 1.4 | 1.9 | **6.16×** |
@@ -100,13 +129,6 @@ Single runs on a desktop host: differences under ~30% on the millisecond operati
 | `asc_sort_geonameid` | 5.0 | 6.7 | 6.1 | 0.83× |
 | `asc_sort_with_after_geonameid` | 7.4 | 6.3 | 6.0 | **1.24×** |
 | `numeric-term-cardinality-agg-high` | 268 | 762 | 587 | 0.46× |
-
-Where Rust is still behind: the indexing path, scroll, size-0 aggregations over every document,
-cardinality, the large `terms` queries and the non-script `function_score` functions
-(field_value_factor, decay), which still read each document's values from the JSON doc values.
-Painless and expression scores run in a compiled tier over columns (`servers/rust/src/painless/fast.rs`)
-and are within ~1.6× of OpenSearch or faster. The Go server does not have the index-backed engine
-yet and is slower across the board.
 
 ```bash
 make bench-osb-setup                                   # once: opensearch-benchmark venv

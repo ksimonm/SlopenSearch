@@ -310,7 +310,7 @@ pub fn create_index_internal(
         closed: false,
         aliases: aliases.into(),
         mapping_version: 0,
-        pending: std::collections::HashMap::new().into(),
+        pending: Default::default(),
         routing: std::collections::HashMap::new().into(),
         seg_gen: 0,
         deletes: 0,

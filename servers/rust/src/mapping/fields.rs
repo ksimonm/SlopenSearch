@@ -12,11 +12,14 @@ use crate::calendar::days_from_civil;
 // Index-time field value extraction (port of servers/go/fields.go).
 // ---------------------------------------------------------------------------
 
-pub struct IndexCtx {
+static EMPTY_DOCUMENT: std::sync::LazyLock<Map<String, Value>> =
+    std::sync::LazyLock::new(Map::new);
+
+pub struct IndexCtx<'doc> {
     pub index_coerce: bool,
     pub index_ignore_mal: bool,
     pub doc_id: String,
-    pub doc: Map<String, Value>,
+    doc: &'doc Map<String, Value>,
     dyn_setting: String,
     ignored: Vec<String>,
     ignored_set: HashSet<String>,
@@ -52,13 +55,13 @@ pub fn preview_value(v: &Value) -> String {
     }
 }
 
-impl IndexCtx {
-    pub fn new(idx: &Index, doc_id: &str) -> Self {
+impl<'doc> IndexCtx<'doc> {
+    fn new(idx: &Index, doc_id: &str, doc: &'doc Map<String, Value>) -> Self {
         let mut c = IndexCtx {
             index_coerce: true,
             index_ignore_mal: false,
             doc_id: doc_id.to_string(),
-            doc: Map::new(),
+            doc,
             dyn_setting: match idx.mappings.get("dynamic") {
                 Some(Value::String(s)) => s.clone(),
                 Some(Value::Bool(b)) => b.to_string(),
@@ -145,7 +148,7 @@ impl IndexCtx {
             index_coerce: true,
             index_ignore_mal: false,
             doc_id: String::new(),
-            doc: Map::new(),
+            doc: &EMPTY_DOCUMENT,
             dyn_setting: "true".to_string(),
             ignored: Vec::new(),
             ignored_set: HashSet::new(),
@@ -211,7 +214,7 @@ fn num_f64(f: f64) -> Value {
     Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null)
 }
 
-impl IndexCtx {
+impl IndexCtx<'_> {
     pub(crate) fn parse_int_value(
         &self,
         name: &str,
@@ -1285,7 +1288,7 @@ pub(crate) fn float32_from_half(h: u16) -> f32 {
 // Field indexing
 // ---------------------------------------------------------------------------
 
-impl IndexCtx {
+impl IndexCtx<'_> {
     fn index_raw_field(
         &mut self,
         path: &str,
@@ -1396,12 +1399,11 @@ impl IndexCtx {
         if let Some(b) = def.get("ignore_malformed").and_then(|v| v.as_bool()) {
             ignore_malformed = b;
         }
-        let null_value = def.get("null_value").cloned();
-        let def_snapshot = def.clone();
+        let null_value = def.get("null_value");
         for v in &values {
             if v.is_null() {
-                if let Some(nv) = &null_value {
-                    let cv = self.coerce(path, &def_snapshot, &typ, nv)?;
+                if let Some(nv) = null_value {
+                    let cv = self.coerce(path, def, &typ, nv)?;
                     if !cv.is_null() {
                         out.push(cv);
                     }
@@ -1411,11 +1413,11 @@ impl IndexCtx {
             if typ == "object" || typ == "nested" {
                 continue;
             }
-            match self.coerce(path, &def_snapshot, &typ, v) {
+            match self.coerce(path, def, &typ, v) {
                 Ok(nv) => {
                     if !nv.is_null() {
                         if matches!(typ.as_str(), "keyword" | "constant_keyword" | "wildcard") {
-                            if let Some(limit) = def_snapshot
+                            if let Some(limit) = def
                                 .get("ignore_above")
                                 .and_then(|x| x.as_i64())
                             {
@@ -1439,10 +1441,6 @@ impl IndexCtx {
                     return Err(e);
                 }
             }
-        }
-        if !out.is_empty() || null_value.is_some() {
-            let entry = self.values.entry(path.to_string()).or_default();
-            entry.extend(out.iter().cloned());
         }
         if typ == "text" {
             let mut prefixes: Vec<Value> = Vec::new();
@@ -1538,7 +1536,7 @@ impl IndexCtx {
         if let Some(fields) = def.get("fields").and_then(|f| f.as_object()) {
             for (fname, fraw) in fields {
                 let fdef = match fraw.as_object() {
-                    Some(d) => d.clone(),
+                    Some(d) => d,
                     None => continue,
                 };
                 let sub = format!("{}.{}", path, fname);
@@ -1552,7 +1550,7 @@ impl IndexCtx {
                     if v.is_null() {
                         continue;
                     }
-                    let nv = self.coerce(&sub, &fdef, &sub_typ, v)?;
+                    let nv = self.coerce(&sub, fdef, &sub_typ, v)?;
                     if !nv.is_null() {
                         if matches!(sub_typ.as_str(), "keyword" | "constant_keyword" | "wildcard") {
                             if let Some(limit) = fdef.get("ignore_above").and_then(|x| x.as_i64()) {
@@ -1571,6 +1569,9 @@ impl IndexCtx {
                     entry.extend(sub_vals);
                 }
             }
+        }
+        if !out.is_empty() || null_value.is_some() {
+            self.values.entry(path.to_string()).or_default().extend(out);
         }
         Ok(())
     }
@@ -1666,7 +1667,7 @@ impl IndexCtx {
             | "ip_range" => self.parse_range_value(path, typ, def, v),
             "geo_point" => self.parse_geo_point(path, def, v),
             "geo_shape" => self.parse_geo_shape(path, v),
-            "completion" => crate::mapping::completion::parse_completion(path, def, v, &self.doc),
+            "completion" => crate::mapping::completion::parse_completion(path, def, v, self.doc),
             "rank_feature" => self.parse_rank_feature(path, v),
             "rank_features" => self.parse_rank_features(path, v),
             "constant_keyword_default" => Ok(Value::Null),
@@ -1763,8 +1764,8 @@ impl IndexCtx {
         src: &Map<String, Value>,
     ) -> Result<(), ApiError> {
         for (raw_k, v) in src {
-            let k_owned = raw_k.trim_end_matches('.').to_string();
-            let k = if k_owned.is_empty() { raw_k.as_str() } else { k_owned.as_str() };
+            let stripped = raw_k.trim_end_matches('.');
+            let k = if stripped.is_empty() { raw_k.as_str() } else { stripped };
             if matches!(
                 k,
                 "_id" | "_index" | "_source" | "_routing" | "_field_names" | "_ignored"
@@ -1830,8 +1831,6 @@ impl IndexCtx {
                 .map(|v| v.len())
                 .unwrap_or(0);
             self.index_raw_field(&child_path, &mut def, v)?;
-            let all_vals = self.values.get(&child_path).cloned().unwrap_or_default();
-            let fresh: Vec<Value> = all_vals.iter().skip(pre_len).cloned().collect();
             if !k.contains('.') && def.get("properties").is_some() {
                 props.insert(k.to_string(), Value::Object(def.clone()));
             }
@@ -1842,6 +1841,15 @@ impl IndexCtx {
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect(),
                 _ => vec![],
+            };
+            let fresh = if copy_targets.is_empty() {
+                Vec::new()
+            } else {
+                self.values
+                    .get(&child_path)
+                    .and_then(|values| values.get(pre_len..))
+                    .unwrap_or_default()
+                    .to_vec()
             };
             if let Some(slot) = props.get_mut(k).and_then(|d| d.as_object_mut()) {
                 *slot = def;
@@ -2508,7 +2516,7 @@ pub fn normalize_query_value(idx: &Index, field: &str, v: &Value) -> Value {
     }
 }
 
-impl IndexCtx {
+impl IndexCtx<'_> {
     fn apply_norm(&self, name: &str, s: &str) -> String {
         if name == "lowercase" {
             return simple_lower(s);
@@ -3210,7 +3218,7 @@ fn compare_values_for_type(typ: &str, a: &Value, b: &Value) -> i32 {
 // Entry points on Index
 // ---------------------------------------------------------------------------
 
-impl IndexCtx {
+impl IndexCtx<'_> {
     pub fn build_doc_values(&mut self, idx: &mut Index) -> Result<(), ApiError> {
         if !idx.mappings.is_object() {
             *idx.mappings = Value::Object(Map::new());
@@ -3222,10 +3230,9 @@ impl IndexCtx {
         if obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
             return Ok(());
         }
-        let doc = self.doc.clone();
+        let doc = self.doc;
         let props = obj.get_mut("properties").unwrap().as_object_mut().unwrap();
-        self.index_object_map("", props, &doc)?;
-        let props_clone = props.clone();
+        self.index_object_map("", props, doc)?;
         let targets: Vec<String> = self.copy_targets.iter().cloned().collect();
         for t in targets {
             let def = crate::mapping::mapping_field_def(idx, &t).cloned().unwrap_or_default();
@@ -3241,7 +3248,8 @@ impl IndexCtx {
             }
             self.values.insert(t, out);
         }
-        self.fill_constants(&props_clone, &doc);
+        let props = idx.mappings["properties"].as_object().unwrap();
+        self.fill_constants(props, doc);
         if !self.ignored.is_empty() {
             let list: Vec<Value> = self
                 .ignored
@@ -3258,29 +3266,31 @@ impl IndexCtx {
     }
 }
 
-fn invalid_doc_field_name(v: &Value) -> Option<String> {
-    match v {
-        Value::Object(m) => {
-            for (k, child) in m {
-                if k.is_empty() {
-                    return Some("field name cannot be an empty string".to_string());
-                }
-                if k == "." {
-                    return Some("field name cannot contain only the character [.]".to_string());
-                }
-                if k.starts_with('.') || k.contains("..") {
-                    return Some(format!(
-                        "object field starting or ending with a [.] makes object resolution ambiguous: [{}]",
-                        k
-                    ));
-                }
-                if let Some(r) = invalid_doc_field_name(child) {
-                    return Some(r);
-                }
-            }
-            None
+fn invalid_doc_field_name(fields: &Map<String, Value>) -> Option<String> {
+    for (name, child) in fields {
+        if name.is_empty() {
+            return Some("field name cannot be an empty string".to_string());
         }
-        Value::Array(a) => a.iter().find_map(invalid_doc_field_name),
+        if name == "." {
+            return Some("field name cannot contain only the character [.]".to_string());
+        }
+        if name.starts_with('.') || name.contains("..") {
+            return Some(format!(
+                "object field starting or ending with a [.] makes object resolution ambiguous: [{}]",
+                name
+            ));
+        }
+        if let Some(reason) = invalid_nested_field_name(child) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn invalid_nested_field_name(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(fields) => invalid_doc_field_name(fields),
+        Value::Array(values) => values.iter().find_map(invalid_nested_field_name),
         _ => None,
     }
 }
@@ -3350,7 +3360,24 @@ pub fn compute_doc_values(
     id: &str,
     doc: &mut Map<String, Value>,
 ) -> Result<(), ApiError> {
-    if let Some(reason) = invalid_doc_field_name(&Value::Object(doc.clone())) {
+    let knn_index = store_doc_values(idx, id, doc)?;
+    update_source(idx, doc, knn_index);
+    Ok(())
+}
+
+fn update_source(idx: &Index, doc: &mut Map<String, Value>, knn_index: bool) {
+    if knn_index {
+        crate::mapping::knn_index::derive_source(&idx.mappings, doc);
+    }
+    doc.remove("_ignored");
+}
+
+fn store_doc_values(
+    idx: &mut Index,
+    id: &str,
+    doc: &Map<String, Value>,
+) -> Result<bool, ApiError> {
+    if let Some(reason) = invalid_doc_field_name(doc) {
         return Err(mapper_err(
             "mapper_parsing_exception",
             &reason,
@@ -3364,26 +3391,25 @@ pub fn compute_doc_values(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    let mut c = IndexCtx::new(idx, id);
-    c.doc = doc.clone();
+    let mut c = IndexCtx::new(idx, id, doc);
     c.build_doc_values(idx)?;
-    if c.knn_index {
-        crate::mapping::knn_index::derive_source(&idx.mappings, doc);
+    if !derived_defs.is_empty() {
+        add_derived_values(&derived_defs, &Value::Object(doc.clone()), &mut c.values);
     }
-    add_derived_values(&derived_defs, &Value::Object(c.doc.clone()), &mut c.values);
-    let values: Map<String, Value> = c
-        .values
-        .iter()
-        .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
-        .collect();
+    let IndexCtx { values, ignored, knn_index, .. } = c;
+    let values = values.into_iter().map(|(field, mut values)| {
+        // Indexing grows these vectors one value at a time. Keep only their
+        // used capacity when they become the long-lived doc values.
+        values.shrink_to_fit();
+        (field, Value::Array(values))
+    }).collect();
     idx.doc_values.insert(id.to_string(), values);
-    if !c.ignored.is_empty() {
-        idx.doc_ignored.insert(id.to_string(), c.ignored.clone());
+    if !ignored.is_empty() {
+        idx.doc_ignored.insert(id.to_string(), ignored);
     } else {
         idx.doc_ignored.remove(id);
     }
-    doc.remove("_ignored");
-    Ok(())
+    Ok(knn_index)
 }
 
 pub fn doc_values_for(
@@ -3398,11 +3424,12 @@ pub fn doc_values_for(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    let mut c = IndexCtx::new(&tmp, id);
-    c.doc = doc.clone();
+    let mut c = IndexCtx::new(&tmp, id, doc);
     c.build_doc_values(&mut tmp)?;
-    add_derived_values(&derived_defs, &Value::Object(c.doc.clone()), &mut c.values);
-    Ok((c.values.clone(), c.ignored.clone()))
+    if !derived_defs.is_empty() {
+        add_derived_values(&derived_defs, &Value::Object(doc.clone()), &mut c.values);
+    }
+    Ok((c.values, c.ignored))
 }
 
 pub fn remove_doc_values(idx: &mut Index, id: &str) {
@@ -3437,18 +3464,21 @@ pub fn apply_request_derived(idx: &mut Index, defs: &Value) -> Result<(), ApiErr
 pub fn recompute_all_doc_values(idx: &mut Index) {
     idx.doc_values.clear();
     idx.doc_ignored.clear();
-    let order: Vec<String> = idx.order.to_vec();
-    for id in order {
-        let mut doc = match idx.docs.get(&id) {
-            Some(d) => d.clone(),
-            None => continue,
+    let order = idx.order.clone();
+    for id in &order {
+        let Some(source) = idx.docs.get_shared(id) else {
+            continue;
         };
-        let mut doc_map = match doc.as_object_mut() {
-            Some(m) => m.clone(),
-            None => continue,
+        let Some(doc) = source.as_object() else {
+            continue;
         };
-        let _ = compute_doc_values(idx, &id, &mut doc_map);
-        idx.docs.insert(id, Value::Object(doc_map));
+        if let Ok(knn_index) = store_doc_values(idx, id, doc) {
+            if knn_index || doc.contains_key("_ignored") {
+                let mut doc = doc.clone();
+                update_source(idx, &mut doc, knn_index);
+                idx.docs.insert(id.clone(), Value::Object(doc));
+            }
+        }
     }
 }
 

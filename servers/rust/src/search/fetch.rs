@@ -38,7 +38,7 @@ pub fn precompute_doc_values(idx: &Index) -> HashMap<String, Map<String, Value>>
         return extra;
     }
     for id in &idx.order {
-        if idx.doc_values.contains_key(id) || idx.pending.contains_key(id) {
+        if idx.doc_values.contains_key(id) || idx.pending.contains(id) {
             continue;
         }
         let doc = match idx.docs.get(id) {

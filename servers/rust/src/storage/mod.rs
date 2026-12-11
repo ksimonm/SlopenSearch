@@ -34,11 +34,12 @@
 //! index is written out again, which is always correct.
 
 use crate::model::{DataStreamInfo, Index, Store};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{json, Map, Value};
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -178,17 +179,14 @@ fn recover(dir: &Path) -> Result<Store, String> {
     let snap_path = dir.join(SNAPSHOT);
     if snap_path.exists() {
         let bytes = fs::read(&snap_path).map_err(|e| e.to_string())?;
-        let snap: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {}", SNAPSHOT, e))?;
+        let mut snap: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {}", SNAPSHOT, e))?;
+        drop(bytes);
         gen = snap.get("gen").and_then(|v| v.as_u64()).unwrap_or(0);
         if let Some(g) = snap.get("global") {
             apply_global(&mut store, g);
         }
-        for ix in snap.get("indices").and_then(|v| v.as_array()).into_iter().flatten() {
+        for ix in snap.get_mut("indices").and_then(Value::as_array_mut).into_iter().flatten() {
             apply_index(&mut store, ix);
-            let name = ix.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            for d in ix.get("docs").and_then(|v| v.as_array()).into_iter().flatten() {
-                apply_doc(&mut store, &name, d, false);
-            }
         }
     }
     let journal_path = dir.join(journal_name(gen));
@@ -198,8 +196,8 @@ fn recover(dir: &Path) -> Result<Store, String> {
             let line = &bytes[start..start + off];
             start += off + 1;
             match serde_json::from_slice::<Value>(line) {
-                Ok(v) => {
-                    for rec in v.get("recs").and_then(|r| r.as_array()).into_iter().flatten() {
+                Ok(mut v) => {
+                    for rec in v.get_mut("recs").and_then(Value::as_array_mut).into_iter().flatten() {
                         apply_record(&mut store, rec);
                     }
                 }
@@ -354,7 +352,8 @@ impl Persister {
             let t = match self.indices.get_mut(&name) {
                 Some(t) if t.uuid == idx.uuid => t,
                 _ => {
-                    recs.push(full_index(idx, true).to_string());
+                    let record = IndexRecord { idx, tagged: true };
+                    recs.push(serde_json::to_string(&record).expect("index record serializes to JSON"));
                     self.indices.insert(name, persisted(idx));
                     continue;
                 }
@@ -400,13 +399,15 @@ impl Persister {
                         .collect();
                     changed.sort_by_key(|(_, s)| *s);
                     for (id, _) in changed {
-                        recs.push(doc_record(idx, id, true).to_string());
+                        let record = DocRecord { idx, id, tagged: true };
+                        recs.push(serde_json::to_string(&record).expect("document record serializes to JSON"));
                     }
                 }
             }
             let counters = counters(idx);
             if full {
-                recs.push(full_index(idx, true).to_string());
+                let record = IndexRecord { idx, tagged: true };
+                recs.push(serde_json::to_string(&record).expect("index record serializes to JSON"));
                 self.indices.insert(name, persisted(idx));
             } else if t.counters != counters {
                 recs.push(json!({"t": "counters", "name": name, "v": counters.to_vec()}).to_string());
@@ -419,20 +420,27 @@ impl Persister {
     fn write_snapshot(&mut self, store: &mut Store) -> Result<(), String> {
         let mut names: Vec<&String> = store.indices.keys().collect();
         names.sort();
-        let indices: Vec<Value> = names.iter().map(|n| full_index(&store.indices[*n], false)).collect();
+        let indices: Vec<_> = names
+            .into_iter()
+            .map(|name| IndexRecord { idx: &store.indices[name], tagged: false })
+            .collect();
         let scalars = global_scalars(store);
         let rest = global_rest(store);
-        let snap = format!(
-            "{{\"gen\":{},\"global\":{},\"indices\":{}}}",
-            self.gen,
-            global_string(scalars, &rest),
-            Value::Array(indices)
-        );
         let tmp = self.dir.join(format!("{}.tmp", SNAPSHOT));
         {
-            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(snap.as_bytes()).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
+            let file = File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut writer = BufWriter::new(file);
+            write!(
+                writer,
+                "{{\"gen\":{},\"global\":{},\"indices\":",
+                self.gen,
+                global_string(scalars, &rest),
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut writer, &indices).map_err(|e| e.to_string())?;
+            writer.write_all(b"}").map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            writer.get_ref().sync_all().map_err(|e| e.to_string())?;
         }
         fs::rename(&tmp, self.dir.join(SNAPSHOT)).map_err(|e| e.to_string())?;
         sync_dir(&self.dir);
@@ -547,56 +555,69 @@ fn counters(idx: &Index) -> [i64; 4] {
 }
 
 /// Current state of one document id: the document, or its delete tombstone.
-fn doc_record(idx: &Index, id: &str, tagged: bool) -> Value {
-    let mut r = Map::new();
-    if tagged {
-        r.insert("t".into(), json!("doc"));
-        r.insert("i".into(), json!(idx.name));
-    }
-    r.insert("id".into(), json!(id));
-    if let Some(v) = idx.versions.get(id) {
-        r.insert("v".into(), json!(v));
-    }
-    if let Some(s) = idx.seq_nos.get(id) {
-        r.insert("s".into(), json!(s));
-    }
-    match idx.docs.get(id) {
-        Some(doc) => {
-            r.insert("src".into(), doc.clone());
-            if let Some(raw) = idx.raw_sources.get(id) {
-                match std::str::from_utf8(raw) {
-                    Ok(s) => r.insert("raw".into(), json!(s)),
-                    Err(_) => r.insert("raw64".into(), json!(base64::prelude::BASE64_STANDARD.encode(raw))),
-                };
-            }
-            if let Some(rt) = idx.routing.get(id) {
-                r.insert("r".into(), json!(rt));
-            }
-        }
-        None => {
-            r.insert("del".into(), json!(true));
-        }
-    }
-    Value::Object(r)
+struct DocRecord<'a> {
+    idx: &'a Index,
+    id: &'a str,
+    tagged: bool,
 }
 
-fn full_index(idx: &Index, tagged: bool) -> Value {
-    let mut ids: HashSet<&String> = idx.versions.keys().collect();
-    ids.extend(idx.docs.keys());
-    let mut ids: Vec<&String> = ids.into_iter().collect();
-    ids.sort_by_key(|id| idx.seq_nos.get(*id).copied().unwrap_or(-1));
-    let docs: Vec<Value> = ids.iter().map(|id| doc_record(idx, id, false)).collect();
-    let mut r = json!({
-        "name": idx.name,
-        "meta": index_meta(idx),
-        "counters": counters(idx).to_vec(),
-        "order": idx.order,
-        "docs": docs,
-    });
-    if tagged {
-        r.as_object_mut().unwrap().insert("t".into(), json!("index"));
+impl Serialize for DocRecord<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut record = serializer.serialize_map(None)?;
+        if self.tagged {
+            record.serialize_entry("t", "doc")?;
+            record.serialize_entry("i", &self.idx.name)?;
+        }
+        record.serialize_entry("id", self.id)?;
+        if let Some(version) = self.idx.versions.get(self.id) {
+            record.serialize_entry("v", version)?;
+        }
+        if let Some(seq_no) = self.idx.seq_nos.get(self.id) {
+            record.serialize_entry("s", seq_no)?;
+        }
+        if let Some(doc) = self.idx.docs.get(self.id) {
+            record.serialize_entry("src", doc)?;
+            if let Some(raw) = self.idx.raw_sources.get(self.id) {
+                match std::str::from_utf8(raw.as_slice()) {
+                    Ok(source) => record.serialize_entry("raw", source)?,
+                    Err(_) => record.serialize_entry("raw64", &base64::prelude::BASE64_STANDARD.encode(raw.as_slice()))?,
+                }
+            }
+            if let Some(routing) = self.idx.routing.get(self.id) {
+                record.serialize_entry("r", routing)?;
+            }
+        } else {
+            record.serialize_entry("del", &true)?;
+        }
+        record.end()
     }
-    r
+}
+
+struct IndexRecord<'a> {
+    idx: &'a Index,
+    tagged: bool,
+}
+
+impl Serialize for IndexRecord<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let idx = self.idx;
+        let mut ids: HashSet<_> = idx.versions.keys().collect();
+        ids.extend(idx.docs.keys());
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_by_key(|id| idx.seq_nos.get(*id).copied().unwrap_or(-1));
+        let docs: Vec<_> = ids.into_iter().map(|id| DocRecord { idx, id, tagged: false }).collect();
+
+        let mut record = serializer.serialize_map(Some(if self.tagged { 6 } else { 5 }))?;
+        record.serialize_entry("name", &idx.name)?;
+        record.serialize_entry("meta", &index_meta(idx))?;
+        record.serialize_entry("counters", &counters(idx))?;
+        record.serialize_entry("order", &idx.order)?;
+        record.serialize_entry("docs", &docs)?;
+        if self.tagged {
+            record.serialize_entry("t", "index")?;
+        }
+        record.end()
+    }
 }
 
 // ---- replay ------------------------------------------------------------------------
@@ -619,7 +640,7 @@ fn obj_hash(v: &Value, k: &str) -> HashMap<String, Map<String, Value>> {
         .collect()
 }
 
-fn apply_record(store: &mut Store, rec: &Value) {
+fn apply_record(store: &mut Store, rec: &mut Value) {
     match rec.get("t").and_then(|t| t.as_str()).unwrap_or("") {
         "global" => {
             if let Some(g) = rec.get("v") {
@@ -631,10 +652,6 @@ fn apply_record(store: &mut Store, rec: &Value) {
         }
         "index" => {
             apply_index(store, rec);
-            let name = str_of(rec, "name");
-            for d in rec.get("docs").and_then(|v| v.as_array()).into_iter().flatten() {
-                apply_doc(store, &name, d, false);
-            }
         }
         "meta" => {
             if let (Some(idx), Some(meta)) = (store.indices.get_mut(&str_of(rec, "name")), rec.get("meta")) {
@@ -710,7 +727,7 @@ fn apply_counters(idx: &mut Index, v: Option<&Value>) {
 }
 
 /// A full index record: replaces any index of that name.
-fn apply_index(store: &mut Store, rec: &Value) {
+fn apply_index(store: &mut Store, rec: &mut Value) {
     let name = str_of(rec, "name");
     let mut idx = Index::skeleton(&name);
     if let Some(m) = rec.get("meta") {
@@ -722,10 +739,13 @@ fn apply_index(store: &mut Store, rec: &Value) {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    store.indices.insert(name, idx);
+    store.indices.insert(name.clone(), idx);
+    for doc in rec.get_mut("docs").and_then(Value::as_array_mut).into_iter().flatten() {
+        apply_doc(store, &name, doc, false);
+    }
 }
 
-fn apply_doc(store: &mut Store, index: &str, d: &Value, track_order: bool) {
+fn apply_doc(store: &mut Store, index: &str, d: &mut Value, track_order: bool) {
     let idx = match store.indices.get_mut(index) {
         Some(i) => i,
         None => return,
@@ -755,11 +775,12 @@ fn apply_doc(store: &mut Store, index: &str, d: &Value, track_order: bool) {
     if track_order && !idx.docs.contains_key(&id) {
         idx.order.push(id.clone());
     }
-    idx.docs.insert(id.clone(), d.get("src").cloned().unwrap_or_else(|| Value::Object(Map::new())));
-    if let Some(raw) = d.get("raw").and_then(|v| v.as_str()) {
-        idx.raw_sources.insert(id.clone(), raw.as_bytes().to_vec());
+    let source = d.get_mut("src").map(Value::take).unwrap_or_else(|| Value::Object(Map::new()));
+    idx.docs.insert(id.clone(), source);
+    if let Some(Value::String(raw)) = d.get_mut("raw").map(Value::take) {
+        idx.raw_sources.insert(id.clone(), raw.into_bytes().into());
     } else if let Some(raw) = d.get("raw64").and_then(|v| v.as_str()).and_then(|s| base64::prelude::BASE64_STANDARD.decode(s).ok()) {
-        idx.raw_sources.insert(id.clone(), raw);
+        idx.raw_sources.insert(id.clone(), raw.into());
     } else {
         idx.raw_sources.remove(&id);
     }

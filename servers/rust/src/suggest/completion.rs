@@ -489,7 +489,7 @@ pub fn completion_suggest(
             }
         };
         for (di, id) in idx.order.iter().enumerate() {
-            if idx.pending.contains_key(id) {
+            if idx.pending.contains(id) {
                 continue;
             }
             let Some(doc) = idx.docs.get(id) else { continue };

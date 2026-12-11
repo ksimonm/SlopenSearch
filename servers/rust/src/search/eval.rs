@@ -117,19 +117,23 @@ impl<'a> QueryCtx<'a> {
     }
 
     pub fn lookup(dv: &Map<String, Value>, resolved: &str, field: &str) -> (Vec<Value>, bool) {
-        if let Some(vals) = dv.get(resolved) {
-            let vals = array_values(vals);
-            let found = !vals.is_empty();
-            return (vals, found);
-        }
-        if resolved != field {
-            if let Some(vals) = dv.get(field) {
-                let vals = array_values(vals);
-                let found = !vals.is_empty();
-                return (vals, found);
+        let values = Self::lookup_slice(dv, resolved, field);
+        (values.to_vec(), !values.is_empty())
+    }
+
+    pub fn lookup_slice<'v>(dv: &'v Map<String, Value>, resolved: &str, field: &str) -> &'v [Value] {
+        let value = dv.get(resolved).or_else(|| {
+            if resolved != field {
+                dv.get(field)
+            } else {
+                None
             }
+        });
+        match value {
+            Some(Value::Array(values)) => values,
+            Some(value) => std::slice::from_ref(value),
+            None => &[],
         }
-        (Vec::new(), false)
     }
 
     pub fn has_field(&self, field: &str) -> bool {

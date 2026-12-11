@@ -86,6 +86,17 @@ pub fn field_value<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
 /// documents indexed with `1E+2` echo back verbatim. Re-apply the original
 /// spelling for numbers whose exponent was normalized.
 pub(crate) fn fix_exponent_literals(s: &str, v: &mut Value) {
+    fn has_exponent_number(v: &Value) -> bool {
+        match v {
+            Value::Number(n) => n.as_str().contains(['e', 'E']),
+            Value::Array(values) => values.iter().any(has_exponent_number),
+            Value::Object(values) => values.values().any(has_exponent_number),
+            _ => false,
+        }
+    }
+    if !has_exponent_number(v) {
+        return;
+    }
     let bytes = s.as_bytes();
     let mut map: HashMap<String, String> = HashMap::new();
     let mut i = 0;
@@ -163,36 +174,32 @@ pub(crate) fn fix_exponent_literals(s: &str, v: &mut Value) {
 }
 
 pub fn duplicate_object_key(s: &str) -> Option<String> {
+    use std::borrow::Cow;
     use std::collections::HashSet;
     let b = s.as_bytes();
     let mut i = 0usize;
-    let mut stack: Vec<HashSet<String>> = vec![];
-    let mut in_str = false;
+    let mut stack: Vec<HashSet<Cow<'_, str>>> = vec![];
+    let mut string_start = None;
     let mut esc = false;
-    let mut cur = String::new();
-    let mut last_str: Option<String> = None;
+    let mut last_str = None;
     let mut expect_key = false;
     while i < b.len() {
         let c = b[i];
-        if in_str {
+        if let Some(start) = string_start {
             if esc {
-                cur.push(c as char);
                 esc = false;
             } else if c == b'\\' {
                 esc = true;
             } else if c == b'"' {
-                in_str = false;
-                last_str = Some(std::mem::take(&mut cur));
-            } else {
-                cur.push(c as char);
+                string_start = None;
+                last_str = Some(&s[start..i]);
             }
             i += 1;
             continue;
         }
         match c {
             b'"' => {
-                in_str = true;
-                cur.clear();
+                string_start = Some(i + 1);
             }
             b'{' => {
                 stack.push(HashSet::new());
@@ -210,10 +217,25 @@ pub fn duplicate_object_key(s: &str) -> Option<String> {
             }
             b':' => {
                 if expect_key {
-                    if let Some(k) = last_str.clone() {
+                    if let Some(raw) = last_str {
                         if let Some(top) = stack.last_mut() {
-                            if !top.insert(k.clone()) {
-                                return Some(k);
+                            let key = if raw.is_ascii() && !raw.contains('\\') {
+                                Cow::Borrowed(raw)
+                            } else {
+                                let mut key = String::new();
+                                let mut escaped = false;
+                                for byte in raw.bytes() {
+                                    if escaped || byte != b'\\' {
+                                        key.push(byte as char);
+                                        escaped = false;
+                                    } else {
+                                        escaped = true;
+                                    }
+                                }
+                                Cow::Owned(key)
+                            };
+                            if !top.insert(key.clone()) {
+                                return Some(key.into_owned());
                             }
                         }
                     }
