@@ -1535,6 +1535,9 @@ fn value_matches_include_exclude(
     include: Option<&Value>,
     exclude: Option<&Value>,
 ) -> bool {
+    if include.is_none() && exclude.is_none() {
+        return true;
+    }
     let s = value_to_string(raw).unwrap_or_default();
     let ks = value_to_string(key).unwrap_or_default();
     let check = |spec: &Value| -> bool {
@@ -5436,14 +5439,14 @@ fn terms_agg<'a>(
     let mut buckets: Vec<TermBucket<'a>> = Vec::new();
     let mut bucket_indices = HashMap::new();
     let field_type = field_kind(idx, &field, prefix);
-    let make_bucket = |raw: &Value| -> TermBucket<'a> {
+    let make_bucket = |raw: Value| -> TermBucket<'a> {
         let (key, kas) = if value_type == "long" {
-            match to_f64(raw) {
+            match to_f64(&raw) {
                 Some(f) => (json!(f as i64), None),
                 None => (raw.clone(), None),
             }
         } else {
-            term_key_and_string(&field_type, raw, &format)
+            term_key_and_string(&field_type, &raw, &format)
         };
         let ord = if value_type == "long" {
             OrdKey::Num(to_f64(&key).unwrap_or(0.0))
@@ -5451,7 +5454,7 @@ fn terms_agg<'a>(
             ord_key_of(&field_type, &key)
         };
         TermBucket {
-            raw: raw.clone(),
+            raw,
             key,
             key_as_string: kas,
             ord,
@@ -5472,7 +5475,7 @@ fn terms_agg<'a>(
     // numbers of each bucket for its sub-aggregations
     let joined = agg_join_field(idx).is_some_and(|jf| field == jf || field.starts_with(&format!("{}#", jf)));
     let fast = if script_src.is_none() && missing.is_none() && value_type.is_empty() && prefix.is_empty() && !field.is_empty() && !joined {
-        terms_column::bucket_docs(idx, docs, &field, collect_docs)
+        terms_column::bucket_docs(idx, docs, &field, collect_docs, include_empty)
     } else {
         None
     };
@@ -5482,14 +5485,14 @@ fn terms_agg<'a>(
         fast_version = fb.version;
         buckets.reserve(fb.groups.len());
         for g in fb.groups {
-            if include_empty {
-                bucket_indices.insert(g.id, buckets.len());
+            if let Some(id) = g.id {
+                bucket_indices.insert(id, buckets.len());
             }
             buckets.push(TermBucket {
                 count: g.count,
                 docs: g.docs,
                 doc_numbers: collect_docs.then_some(g.nums),
-                ..make_bucket(&g.raw)
+                ..make_bucket(g.raw)
             });
         }
     }
@@ -5580,7 +5583,7 @@ fn terms_agg<'a>(
             let id = value_to_string(&v).unwrap_or_default();
             let bucket = *bucket_indices.entry(id).or_insert_with(|| {
                 let i = buckets.len();
-                buckets.push(make_bucket(&v));
+                buckets.push(make_bucket(v));
                 i
             });
             let e = &mut buckets[bucket];
@@ -5596,7 +5599,7 @@ fn terms_agg<'a>(
                 let id = value_to_string(&v).unwrap_or_default();
                 bucket_indices.entry(id).or_insert_with(|| {
                     let i = buckets.len();
-                    buckets.push(make_bucket(&v));
+                    buckets.push(make_bucket(v));
                     i
                 });
             }
@@ -5614,8 +5617,7 @@ fn terms_agg<'a>(
         };
         metric_vals.push(values);
     }
-    let mut ordered: Vec<usize> = (0..buckets.len()).collect();
-    ordered.sort_by(|&a, &b| {
+    let compare_buckets = |&a: &usize, &b: &usize| {
         let (ba, bb) = (&buckets[a], &buckets[b]);
         for ((path, desc), values) in orders.iter().zip(&metric_vals) {
             let c = match path.as_str() {
@@ -5640,8 +5642,27 @@ fn terms_agg<'a>(
         bb.count
             .cmp(&ba.count)
             .then_with(|| ba.ord.cmp(&bb.ord))
-    });
+    };
+    let mut ordered: Vec<usize> = (0..buckets.len()).collect();
     let mut sum_other = 0usize;
+    if size < ordered.len()
+        && orders.is_empty()
+        && include.is_none()
+        && exclude.is_none()
+        && buckets.iter().all(|b| !matches!(b.ord, OrdKey::Num(n) if n.is_nan()))
+    {
+        // Select the leading eligible buckets and preserve the stable sort's tie order.
+        let compare = |a: &usize, b: &usize| compare_buckets(a, b).then_with(|| a.cmp(b));
+        ordered.retain(|&i| buckets[i].count as i64 >= min_doc_count);
+        if size < ordered.len() {
+            ordered.select_nth_unstable_by(size, compare);
+            sum_other = ordered[size..].iter().map(|&i| buckets[i].count).sum();
+            ordered.truncate(size);
+        }
+        ordered.sort_unstable_by(compare);
+    } else {
+        ordered.sort_by(compare_buckets);
+    }
     let mut out_buckets = vec![];
     let mut kept = 0usize;
     for i in ordered {
@@ -5658,9 +5679,9 @@ fn terms_agg<'a>(
         }
         kept += 1;
         let mut bm = Map::new();
-        bm.insert("key".to_string(), b.key.clone());
-        if let Some(kas) = &b.key_as_string {
-            bm.insert("key_as_string".to_string(), json!(kas));
+        bm.insert("key".to_string(), std::mem::take(&mut b.key));
+        if let Some(kas) = b.key_as_string.take() {
+            bm.insert("key_as_string".to_string(), Value::String(kas));
         }
         bm.insert("doc_count".to_string(), json!(b.count));
         if show_err {

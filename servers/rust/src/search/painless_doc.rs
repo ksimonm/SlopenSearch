@@ -16,8 +16,30 @@ const TEXT_FIELDDATA_REASON: &str = "Text fields are not optimised for operation
 
 fn json_f64(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.to_string().parse().ok(),
+        Value::Number(n) => n.as_str().parse().ok(),
         Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => Some(s == "true"),
+        _ => None,
+    }
+}
+
+fn geo_point(v: &Value) -> Option<(f64, f64)> {
+    match v {
+        Value::Object(m) => Some((
+            m.get("lat").and_then(json_f64).unwrap_or(0.0),
+            m.get("lon").and_then(json_f64).unwrap_or(0.0),
+        )),
+        Value::Array(a) if a.len() == 2 => Some((
+            json_f64(&a[1]).unwrap_or(0.0),
+            json_f64(&a[0]).unwrap_or(0.0),
+        )),
         _ => None,
     }
 }
@@ -82,16 +104,8 @@ fn doc_values_for(idx: &Index, id: &str, vals: &Map<String, Value>, field: &str,
             return doc_values_for(idx, id, vals, target, off);
         }
     }
-    let raw = match &info.values_key {
-        None => Vec::new(),
-        Some(key) => match vals.get(key) {
-            Some(v) => crate::search::eval::array_values(v),
-            None => match (key != field).then(|| vals.get(field)).flatten() {
-                Some(v) => crate::search::eval::array_values(v),
-                None => Vec::new(),
-            },
-        },
-    };
+    let raw = info.values_key.as_deref()
+        .map_or(&[][..], |key| QueryCtx::lookup_slice(vals, key, field));
     match ft {
         "text" | "match_only_text" | "search_as_you_type" => {
             if def.get("fielddata").and_then(|v| v.as_bool()) != Some(true) {
@@ -107,7 +121,7 @@ fn doc_values_for(idx: &Index, id: &str, vals: &Map<String, Value>, field: &str,
                 ]));
             }
             let mut terms: Vec<String> = Vec::new();
-            for v in &raw {
+            for v in raw {
                 let s = match v {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
@@ -132,14 +146,7 @@ fn doc_values_for(idx: &Index, id: &str, vals: &Map<String, Value>, field: &str,
             dv("Doubles", out.into_iter().map(PV::Double).collect())
         }
         "boolean" => {
-            let mut out: Vec<bool> = raw
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Bool(b) => Some(*b),
-                    Value::String(s) => Some(s == "true"),
-                    _ => None,
-                })
-                .collect();
+            let mut out: Vec<bool> = raw.iter().filter_map(json_bool).collect();
             out.sort();
             dv("Booleans", out.into_iter().map(PV::Bool).collect())
         }
@@ -162,16 +169,8 @@ fn doc_values_for(idx: &Index, id: &str, vals: &Map<String, Value>, field: &str,
         "geo_point" => {
             let out = raw
                 .iter()
-                .filter_map(|v| match v {
-                    Value::Object(m) => Some(PV::GeoPoint(
-                        m.get("lat").and_then(json_f64).unwrap_or(0.0),
-                        m.get("lon").and_then(json_f64).unwrap_or(0.0),
-                    )),
-                    Value::Array(a) if a.len() == 2 => {
-                        Some(PV::GeoPoint(json_f64(&a[1]).unwrap_or(0.0), json_f64(&a[0]).unwrap_or(0.0)))
-                    }
-                    _ => None,
-                })
+                .filter_map(geo_point)
+                .map(|(lat, lon)| PV::GeoPoint(lat, lon))
                 .collect();
             dv("GeoPoints", out)
         }
@@ -376,7 +375,7 @@ pub struct DocAt<'a> {
 }
 
 /// The doc values of one field for every document number, as `doc['field']` gives them
-/// (built with `doc_values_for`), for the compiled tier of painless (painless::fast).
+/// for the compiled tier of painless (painless::fast).
 pub struct DocColumn {
     pub kind: &'static str,
     offs: Vec<u32>,
@@ -397,52 +396,71 @@ fn build_column(skel: &Index, idx: &Index, ids: &[Option<String>], field: &str) 
     if field.starts_with('_') {
         return None;
     }
-    let empty = Map::new();
-    let mut kind: Option<&'static str> = None;
+    let field = resolve_alias_field(skel, field);
+    let info = field_info(skel, &field)?;
+    let (kind, convert): (&str, fn(&Value) -> Option<CV>) = match info.ft.as_str() {
+        "integer" | "long" | "short" | "byte" | "unsigned_long" | "token_count" => {
+            ("Longs", |v| json_f64(v).map(|n| CV::L(n as i64)))
+        }
+        "float" | "double" | "half_float" | "scaled_float" => ("Doubles", |v| json_f64(v).map(CV::D)),
+        "boolean" => ("Booleans", |v| json_bool(v).map(CV::B)),
+        "geo_point" => ("GeoPoints", |v| geo_point(v).map(|(lat, lon)| CV::G(lat, lon))),
+        _ => return None,
+    };
+    let key = info.values_key.as_deref();
+    // Rayon workers may already be waiting for this column. Use a scoped
+    // thread for the second half of a large column so it can run independently.
+    if ids.len() >= 32_768 && rayon::current_num_threads() > 1 {
+        let (left, right) = ids.split_at(ids.len() / 2);
+        return std::thread::scope(|scope| {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || {
+                column_chunk(idx, right, &field, key, kind, convert)
+            }) else {
+                return column_chunk(idx, ids, &field, key, kind, convert);
+            };
+            let mut first = column_chunk(idx, left, &field, key, kind, convert)?;
+            let second = worker.join().expect("doc values column worker")?;
+            let offset = u32::try_from(first.vals.len()).ok()?;
+            offset.checked_add(*second.offs.last()?)?;
+            first.offs.extend(second.offs.into_iter().skip(1).map(|n| offset + n));
+            first.vals.extend(second.vals);
+            Some(first)
+        });
+    }
+    column_chunk(idx, ids, &field, key, kind, convert)
+}
+
+fn column_chunk(
+    idx: &Index,
+    ids: &[Option<String>],
+    field: &str,
+    key: Option<&str>,
+    kind: &'static str,
+    convert: fn(&Value) -> Option<crate::painless::fast::CV>,
+) -> Option<DocColumn> {
+    use crate::painless::fast::CV;
     let mut offs = Vec::with_capacity(ids.len() + 1);
     let mut vals = Vec::with_capacity(ids.len());
     offs.push(0u32);
     for id in ids {
-        if let Some(id) = id {
-            let dv = idx.doc_values.get(id).unwrap_or(&empty);
-            let PV::DocValues(d) = doc_values_for(skel, id, dv, field, 0).ok()? else { return None };
-            let k = match d.kind.as_str() {
-                "Longs" => "Longs",
-                "Doubles" => "Doubles",
-                "GeoPoints" => "GeoPoints",
-                "Booleans" => "Booleans",
-                _ => return None,
-            };
-            if kind.is_some_and(|x| x != k) {
-                return None;
-            }
-            kind = Some(k);
-            for v in &d.vals {
-                vals.push(match v {
-                    PV::Long(x) => CV::L(*x),
-                    PV::Double(x) => CV::D(*x),
-                    PV::GeoPoint(a, o) => CV::G(*a, *o),
-                    PV::Bool(b) => CV::B(*b),
-                    _ => return None,
-                });
+        if let (Some(id), Some(key)) = (id, key) {
+            if let Some(dv) = idx.doc_values.get(id) {
+                let start = vals.len();
+                let raw = QueryCtx::lookup_slice(dv, key, field);
+                vals.extend(raw.iter().filter_map(convert));
+                // The evaluator sorts scalar values and keeps geo points in source order.
+                if kind != "GeoPoints" && vals.len() - start > 1 {
+                    vals[start..].sort_by(|a, b| match (a, b) {
+                        (CV::L(a), CV::L(b)) => a.cmp(b),
+                        (CV::D(a), CV::D(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                        (CV::B(a), CV::B(b)) => a.cmp(b),
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                }
             }
         }
         offs.push(u32::try_from(vals.len()).ok()?);
     }
-    // no live document has the field: its kind from the mapping (an empty lookup)
-    let kind = match kind {
-        Some(k) => k,
-        None => {
-            let PV::DocValues(d) = doc_values_for(skel, "", &empty, field, 0).ok()? else { return None };
-            match d.kind.as_str() {
-                "Longs" => "Longs",
-                "Doubles" => "Doubles",
-                "GeoPoints" => "GeoPoints",
-                "Booleans" => "Booleans",
-                _ => return None,
-            }
-        }
-    };
     Some(DocColumn { kind, offs, vals })
 }
 

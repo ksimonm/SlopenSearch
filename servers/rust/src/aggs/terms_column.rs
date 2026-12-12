@@ -92,10 +92,10 @@ fn column(idx: &Index, field: &str, version: u64) -> Option<Arc<Column>> {
     })?
 }
 
-/// One bucket: its key string, the raw value it was created from, and its
-/// documents (with their doc numbers), in document order.
+/// One bucket: its raw value, optional key string for merging empty buckets,
+/// and any collected documents (with their doc numbers) in document order.
 pub(super) struct Group<'a> {
-    pub id: String,
+    pub id: Option<String>,
     pub raw: Value,
     pub count: usize,
     pub docs: Vec<&'a Value>,
@@ -115,6 +115,7 @@ pub(super) fn bucket_docs<'a>(
     docs: &[&'a Value],
     field: &str,
     collect_docs: bool,
+    include_empty: bool,
 ) -> Option<FastBuckets<'a>> {
     let (version, nums) = super::docs_numbers(docs)?;
     let col = column(idx, field, version)?;
@@ -128,7 +129,7 @@ pub(super) fn bucket_docs<'a>(
             if slot[g] == u32::MAX {
                 slot[g] = groups.len() as u32;
                 groups.push(Group {
-                    id: col.ids[g].clone(),
+                    id: include_empty.then(|| col.ids[g].clone()),
                     raw: col.raw[tid as usize].clone(),
                     count: 0,
                     docs: Vec::new(),

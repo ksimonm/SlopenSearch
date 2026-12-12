@@ -381,7 +381,10 @@ impl Fast {
         slots.clear();
         slots.resize(self.slots, PV::Null);
         let mut r = Run { inp: &inp, cols, score, slots };
-        let (_, v) = r.block(&self.body, true).ok()?;
+        let v = match self.body.as_slice() {
+            [S::Expr(expr, false) | S::Return(expr)] => r.eval(expr).ok()?,
+            _ => r.block(&self.body, true).ok()?.1,
+        };
         match self.ret {
             "double" if is_number(&v) => Some(f64_of(&v)),
             _ => None,

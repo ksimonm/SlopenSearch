@@ -55,9 +55,11 @@ Share of the suite passing (2026-11-15, `make go-score` / `make rust-score`):
 | Persistence (opt-in `test_95`) | 100% | 100% |
 | **Total** | **100%** | **100%** |
 
-Both servers passed all 7,089 tests covered by the 2026-11-15 score run. On 2026-12-11,
+Both servers passed all 7,089 tests covered by the 2026-11-15 score run. On 2026-12-12,
 Rust passed 7,180 single-node REST tests in both normal and `SLOP_VERIFY_INDEX=true`
 modes, plus 29 crash recovery tests and five Rust unit tests.
+Go passed 7,171 single-node REST tests and 29 crash recovery tests. The nine
+failures in `test_65_engine_found.py` also occurred on the Go bulk baseline.
 Multi-node and cross-DC support (`test_96` and `test_97`) are planned in the
 [roadmap](ROADMAP.md).
 Both servers store their state on disk by default (`SLOP_DATA_DIR`, default `./data`; in Docker a named volume per server) and survive restarts and crashes; `SLOP_IN_MEMORY=true` keeps everything in memory instead (see [servers/go/README.md](servers/go/README.md#persistence) and [servers/rust/README.md](servers/rust/README.md)).
@@ -66,6 +68,83 @@ Both servers store their state on disk by default (`SLOP_DATA_DIR`, default `./d
 
 Standard benchmark results are recorded in [`bench/history.jsonl`](bench/history.jsonl)
 as ratios against the OpenSearch reference (`> 1` means better than OpenSearch).
+
+### Rust and Go bulk indexing, 2026-12-12
+
+Rust borrows scalar field mappings and source values during indexing and moves
+bulk items into the response. Go parses the request before acquiring the store
+lock and passes each decoded document to ingest directly.
+
+Native benchmarks used 120,000 `geonames` documents, eight clients, 5,000
+documents per request, and four pinned server CPUs. Each run used a fresh data
+directory and durable writes. The table shows medians across four alternating
+runs per build.
+
+| Server | Bulk p50 before → after | Bulk p95 before → after | Documents/s before → after |
+|---|---:|---:|---:|
+| Rust | 2,624 → 2,182 ms | 3,137 → 2,696 ms | 14,452 → 17,229 |
+| Go | 1,917 → 1,613 ms | 2,733 → 1,903 ms | 20,868 → 24,439 |
+
+Median peak server RSS was 1.84 → 1.79 GiB for Rust and 0.90 → 0.97 GiB for Go.
+
+### Rust first script score, 2026-12-12
+
+Painless builds typed columns directly from doc values. Large columns are
+built in two parts in parallel and joined in document order.
+
+Each build answered four first requests per operation on fresh in-memory
+indexes with 120,000 `geonames` documents and four pinned server CPUs. The
+median time includes building the relevant column. The responses matched after
+removing `took`.
+
+| Operation | First request before | First request after |
+|---|---:|---:|
+| `field_value_script_score` | 181.3 ms | 90.6 ms |
+| `decay_geo_gauss_script_score` | 214.3 ms | 108.7 ms |
+
+Median peak server RSS was 1.64 GiB for both builds. With 140 alternating
+warm requests per build for each operation, the median changed from 16.22 to
+15.80 ms for field-value scoring and from 23.96 to 24.53 ms for geo scoring.
+
+### Rust script scoring, 2026-12-12
+
+Rust prepares `script_score` options once per index query plan and runs single
+expressions directly in the compiled Painless executor. Painless also reads
+indexed field values without copying them first.
+
+OpenSearch Benchmark ran both Rust builds on 120,000 `geonames` documents with
+4 CPUs and 8 GiB of memory per container. Search tasks used one client, five
+warmup iterations and 20 measured iterations. Times are median service times.
+
+| Operation | Before | After | Reduction |
+|---|---:|---:|---:|
+| `field_value_script_score` | 11.13 ms | 8.46 ms | 24.0% |
+| `decay_geo_gauss_script_score` | 14.88 ms | 11.71 ms | 21.3% |
+
+An alternating run with in-memory containers on the same four pinned CPUs
+measured reductions of 29.3% and 24.1%, respectively, over 40 requests per build
+for each query. Responses matched after removing `took`, and peak server RSS was
+about 1.59 GiB for both builds. See the [first-request comparison](#rust-first-script-score-2026-12-12)
+for column construction timings.
+
+### Rust terms aggregation, 2026-12-12
+
+For a `terms` aggregation with the default order and no `include` or `exclude`
+filter, Rust selects the buckets needed for the response and sorts that subset.
+The response keeps the same bucket order and `sum_other_doc_count`.
+
+Two container comparisons against `a6f061b` used 120,000 `geonames` documents,
+4 CPUs and an 8 GiB memory limit per server. The benchmarks measured
+`numeric-term-cardinality-agg-high`, a `terms` aggregation requesting 50,000 buckets.
+
+| Measurement | Before | After | Reduction |
+|---|---:|---:|---:|
+| OpenSearch Benchmark median service time (5 warmup, 20 measured iterations) | 189.5 ms | 141.4 ms | 25.4% |
+| Alternating requests to both Rust builds on the same pinned CPUs (20 per build) | 200.6 ms | 153.9 ms | 23.3% |
+
+In the alternating run, server CPU time per request fell from 220 ms to 175 ms,
+peak RSS was about 1.66 GiB for both builds, and the aggregation responses matched
+after removing `took`.
 
 ### Native Rust comparison, 2026-12-11
 
@@ -91,47 +170,51 @@ concurrent writes, searches and PITs completed 1,525 and 3,067 bulk requests res
 Peak server RSS fell from 14.5 GiB to 2.4 GiB. Recovery after a crash on 230,000 documents
 took 16.2 seconds before and 9.8 seconds after.
 
-### Container comparison, 2026-12-11
+### Container comparison, 2026-12-12
 
-OpenSearch 3.9.0 and Rust (`a6f061b`) ran the same OpenSearch Benchmark
-**geonames** `sample` workload (`ingest_percentage=1`, 120,000 indexed documents).
-Each container had 4 CPUs and 8 GiB of memory. Indexing used 8 clients. Search
-tasks used 1 client with 2 warmup iterations and 10 measured iterations.
-The OpenSearch reference ran earlier that day with the same settings.
-The table shows median service time in milliseconds. A ratio of 2× means Rust
-took half the time. Bold marks operations where Rust matched or beat OpenSearch.
-Small differences on millisecond operations may reflect desktop measurement noise.
-Earlier results are in the [benchmark history](bench/history.jsonl).
+OpenSearch 3.9.0, Rust, and Go ran the same OpenSearch Benchmark `geonames`
+`sample` workload with 120,000 indexed documents. Each container used the same
+four pinned CPUs and an 8 GiB memory limit. Indexing used eight clients. Search
+tasks used one client with two warmup and ten measured iterations. Scroll used
+one warmup and three measured iterations. The three large-terms tasks used one
+warmup and two measured iterations. The per-task time limit was 220 seconds.
 
-| Operation | OpenSearch 3.9.0 | Rust, a6f061b | Rust vs OpenSearch |
-|---|---:|---:|---:|
-| `index-append` | 2,289 | 2,605 | 0.88× |
-| `index-stats` | 3.83 | 3.55 | **1.08×** |
-| `node-stats` | 4.61 | 3.89 | **1.18×** |
-| `match-all` | 6.64 | 0.98 | **6.78×** |
-| `term` | 6.51 | 0.6 | **10.92×** |
-| `phrase` | 3.68 | 0.61 | **6.00×** |
-| `country_agg_uncached` | 10.6 | 13.59 | 0.78× |
-| `country_agg_cached` | 5.04 | 0.89 | **5.65×** |
-| `scroll` | 253 | 511 | 0.50× |
-| `expression` | 10.01 | 7.04 | **1.42×** |
-| `painless_static` | 11.09 | 15.12 | 0.73× |
-| `painless_dynamic` | 7.93 | 11.45 | 0.69× |
-| `decay_geo_gauss_function_score` | 7.96 | 5.23 | **1.52×** |
-| `decay_geo_gauss_script_score` | 8.02 | 13.82 | 0.58× |
-| `field_value_function_score` | 5.53 | 4.12 | **1.34×** |
-| `field_value_script_score` | 6.24 | 11.39 | 0.55× |
-| `large_terms` | 60.26 | 25.13 | **2.40×** |
-| `large_filtered_terms` | 59.42 | 23.74 | **2.50×** |
-| `large_prohibited_terms` | 58.8 | 22.41 | **2.62×** |
-| `desc_sort_population` | 6.19 | 5.3 | **1.17×** |
-| `asc_sort_population` | 4.27 | 5.07 | 0.84× |
-| `asc_sort_with_after_population` | 4.87 | 4.22 | **1.15×** |
-| `desc_sort_geonameid` | 6.85 | 4.8 | **1.43×** |
-| `desc_sort_with_after_geonameid` | 5.89 | 5.14 | **1.15×** |
-| `asc_sort_geonameid` | 4.24 | 5.29 | 0.80× |
-| `asc_sort_with_after_geonameid` | 4.15 | 6.54 | 0.63× |
-| `numeric-term-cardinality-agg-high` | 97.69 | 166 | 0.59× |
+The table shows median service time in milliseconds. Ratios above 1× favor
+SlopenSearch. Ratios are shown for operations that completed without errors.
+Earlier runs are in the [benchmark history](bench/history.jsonl).
+
+| Operation | OpenSearch 3.9.0 | Rust | Go | Rust vs OpenSearch | Go vs OpenSearch |
+|---|---:|---:|---:|---:|---:|
+| `index-append` | 1,002 | 2,817 | 1,757 | 0.36× | 0.57× |
+| `index-stats` | 2.73 | 3.07 | 0.73 | 0.89× | **3.75×** |
+| `node-stats` | 4.20 | 8.60 | 2.21 | 0.49× | **1.90×** |
+| `match-all` | 4.57 | 0.78 | 51.73 | **5.85×** | 0.09× |
+| `term` | 4.66 | 0.72 | 200 | **6.44×** | 0.02× |
+| `phrase` | 4.67 | 0.64 | 986 | **7.27×** | <0.01× |
+| `country_agg_uncached` | 8.85 | 13.62 | 1,444 | 0.65× | 0.01× |
+| `country_agg_cached` | 3.79 | 0.75 | 0.68 | **5.08×** | **5.56×** |
+| `scroll` | 277 | 835 | 44,355 | 0.33× | 0.01× |
+| `expression` | 9.32 | 7.34 | 768 | **1.27×** | 0.01× |
+| `painless_static` | 12.88 | 16.36 | 1,142 | 0.79× | 0.01× |
+| `painless_dynamic` | 8.93 | 12.78 | 1,780 | 0.70× | 0.01× |
+| `decay_geo_gauss_function_score` | 9.31 | 5.77 | 424 | **1.61×** | 0.02× |
+| `decay_geo_gauss_script_score` | 12.68 | 12.96 | 814 | 0.98× | 0.02× |
+| `field_value_function_score` | 6.21 | 3.76 | 181 | **1.65×** | 0.03× |
+| `field_value_script_score` | 11.11 | 7.88 | 688 | **1.41×** | 0.02× |
+| `large_terms` | 437 | 31.49 | timeout | **13.87×** | — |
+| `large_filtered_terms` | 64.73 | 34.97 | timeout | **1.85×** | — |
+| `large_prohibited_terms` | 70.21 | 33.71 | 12,704 | **2.08×** | 0.01× |
+| `desc_sort_population` | 8.88 | 6.18 | 337 | **1.44×** | 0.03× |
+| `asc_sort_population` | 3.92 | 6.03 | 361 | 0.65× | 0.01× |
+| `asc_sort_with_after_population` | 5.55 | 5.61 | 163 | 0.99× | 0.03× |
+| `desc_sort_geonameid` | 7.34 | 6.42 | 649 | **1.14×** | 0.01× |
+| `desc_sort_with_after_geonameid` | 4.63 | 6.42 | 539 | 0.72× | 0.01× |
+| `asc_sort_geonameid` | 4.77 | 5.93 | 281 | 0.80× | 0.02× |
+| `asc_sort_with_after_geonameid` | 5.55 | 5.95 | 312 | 0.93× | 0.02× |
+| `numeric-term-cardinality-agg-high` | 225 | 166 | 1,470 | **1.35×** | 0.15× |
+
+Measured indexing throughput was 29,144 docs/s for OpenSearch, 26,717 for Rust,
+and 14,160 for Go.
 
 ```bash
 make bench-osb-setup                                   # once: opensearch-benchmark venv

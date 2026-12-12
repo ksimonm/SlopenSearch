@@ -5,6 +5,7 @@ use crate::jsonv::{to_f64, value_to_string};
 use crate::model::Index;
 use crate::settings::{find_setting, settings_value_string};
 use serde_json::{json, Map, Number, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use crate::calendar::days_from_civil;
 
@@ -1292,21 +1293,10 @@ impl IndexCtx<'_> {
     fn index_raw_field(
         &mut self,
         path: &str,
-        def: &mut Map<String, Value>,
+        def: &Map<String, Value>,
+        typ: &str,
         raw: &Value,
     ) -> Result<(), ApiError> {
-        let typ = def
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("object")
-            .to_string();
-        let _has_props = def
-            .get("properties")
-            .map(|p| p.is_object())
-            .unwrap_or(false);
-        if typ == "object" || typ == "nested" {
-            return self.index_object(path, def, raw);
-        }
         if typ == "knn_vector" {
             return match crate::mapping::knn_index::parse_doc_vector(path, def, raw, self.knn_index) {
                 Ok(vals) => {
@@ -1316,7 +1306,7 @@ impl IndexCtx<'_> {
                     Ok(())
                 }
                 Err(ve) => {
-                    let mut e = self.field_value_error(path, &typ, &Value::String(ve.preview), &ve.typ, &ve.reason);
+                    let mut e = self.field_value_error(path, typ, &Value::String(ve.preview), &ve.typ, &ve.reason);
                     if ve.nested {
                         if let Some(c) = e.caused_by.as_mut() {
                             c.caused_by = Some(Box::new(ApiError::new(&ve.typ, &ve.reason, 400)));
@@ -1335,7 +1325,7 @@ impl IndexCtx<'_> {
             if !raw.is_object() {
                 return Err(self.field_value_error(
                     path,
-                    &typ,
+                    typ,
                     raw,
                     "illegal_argument_exception",
                     "malformed",
@@ -1365,7 +1355,7 @@ impl IndexCtx<'_> {
                     if got != expected {
                         return Err(self.field_value_error(
                             path,
-                            &typ,
+                            typ,
                             raw,
                             "illegal_argument_exception",
                             &format!(
@@ -1380,7 +1370,7 @@ impl IndexCtx<'_> {
         if typ == "rank_feature" && raw.is_array() {
             return Err(self.field_value_error(
                 path,
-                &typ,
+                typ,
                 raw,
                 "illegal_argument_exception",
                 &format!(
@@ -1389,10 +1379,12 @@ impl IndexCtx<'_> {
                 ),
             ));
         }
-        let values = if typ == "geo_point" {
-            flatten_geo_points(raw)
+        let values = if !raw.is_array() {
+            Cow::Borrowed(std::slice::from_ref(raw))
+        } else if typ == "geo_point" {
+            Cow::Owned(flatten_geo_points(raw))
         } else {
-            flatten_scalars(raw)
+            Cow::Owned(flatten_scalars(raw))
         };
         let mut out: Vec<Value> = Vec::new();
         let mut ignore_malformed = self.index_ignore_mal;
@@ -1400,23 +1392,20 @@ impl IndexCtx<'_> {
             ignore_malformed = b;
         }
         let null_value = def.get("null_value");
-        for v in &values {
+        for v in values.iter() {
             if v.is_null() {
                 if let Some(nv) = null_value {
-                    let cv = self.coerce(path, def, &typ, nv)?;
+                    let cv = self.coerce(path, def, typ, nv)?;
                     if !cv.is_null() {
                         out.push(cv);
                     }
                 }
                 continue;
             }
-            if typ == "object" || typ == "nested" {
-                continue;
-            }
-            match self.coerce(path, def, &typ, v) {
+            match self.coerce(path, def, typ, v) {
                 Ok(nv) => {
                     if !nv.is_null() {
-                        if matches!(typ.as_str(), "keyword" | "constant_keyword" | "wildcard") {
+                        if matches!(typ, "keyword" | "constant_keyword" | "wildcard") {
                             if let Some(limit) = def
                                 .get("ignore_above")
                                 .and_then(|x| x.as_i64())
@@ -1546,7 +1535,7 @@ impl IndexCtx<'_> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                for v in &values {
+                for v in values.iter() {
                     if v.is_null() {
                         continue;
                     }
@@ -1817,22 +1806,20 @@ impl IndexCtx<'_> {
                 }
             }
             let mut def = if k.contains('.') {
-                dotted_prop(props, k).cloned().unwrap_or_default()
+                Cow::Owned(dotted_prop(props, k).cloned().unwrap_or_default())
             } else {
-                props
-                    .get(k)
-                    .and_then(|d| d.as_object())
-                    .cloned()
-                    .unwrap()
+                Cow::Borrowed(props.get(k).and_then(Value::as_object).unwrap())
             };
             let pre_len = self
                 .values
                 .get(&child_path)
                 .map(|v| v.len())
                 .unwrap_or(0);
-            self.index_raw_field(&child_path, &mut def, v)?;
-            if !k.contains('.') && def.get("properties").is_some() {
-                props.insert(k.to_string(), Value::Object(def.clone()));
+            let typ = def.get("type").and_then(Value::as_str).unwrap_or("object");
+            if matches!(typ, "object" | "nested") {
+                self.index_object(&child_path, def.to_mut(), v)?;
+            } else {
+                self.index_raw_field(&child_path, &def, typ, v)?;
             }
             let copy_targets: Vec<String> = match def.get("copy_to") {
                 Some(Value::String(t)) => vec![t.clone()],
@@ -1851,8 +1838,10 @@ impl IndexCtx<'_> {
                     .unwrap_or_default()
                     .to_vec()
             };
-            if let Some(slot) = props.get_mut(k).and_then(|d| d.as_object_mut()) {
-                *slot = def;
+            if let Cow::Owned(def) = def {
+                if let Some(slot) = props.get_mut(k).and_then(Value::as_object_mut) {
+                    *slot = def;
+                }
             }
             for t in copy_targets {
                 if !props.contains_key(&t) {

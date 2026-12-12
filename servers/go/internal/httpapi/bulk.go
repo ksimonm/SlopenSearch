@@ -39,8 +39,6 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		writeError(w, apierr.BadRequest("failed to read bulk body"))
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(raw) == 0 {
 		writeError(w, &apierr.Error{Type: "parse_exception", Status: 400, Reason: "request body is required"})
 		return
@@ -206,6 +204,8 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		}
 	}
 	items := make([]any, 0, len(actions))
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, a := range actions {
 		item, isErr := s.runBulkAction(a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
 		if isErr {
@@ -495,7 +495,11 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 	if pipeline != "" {
 		params["pipeline"] = pipeline
 	}
-	src, apiErr := s.ingest.Apply(idx, deepCopyMap(a.source), params)
+	source := a.source
+	if source == nil {
+		source = map[string]any{}
+	}
+	src, apiErr := s.ingest.Apply(idx, source, params)
 	if apiErr != nil {
 		if apiErr.Type == "drop_processor_exception" {
 			return map[string]any{a.op: map[string]any{"_index": idx.Name, "_id": id, "_version": -3,

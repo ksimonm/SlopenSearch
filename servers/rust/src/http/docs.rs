@@ -2495,14 +2495,13 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 ))
             }
         };
-        let Some((op, meta_val)) = action.iter().next() else {
+        let Some((op, meta_val)) = action.into_iter().next() else {
             return err_response(ApiError::new(
                 "illegal_argument_exception",
                 &format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [null]", action_line_no),
                 400,
             ));
         };
-        let op = op.clone();
         if !matches!(op.as_str(), "create" | "delete" | "index" | "update") {
             return err_response(ApiError::new(
                 "illegal_argument_exception",
@@ -2510,7 +2509,10 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 400,
             ));
         }
-        let meta: Option<Map<String, Value>> = meta_val.as_object().cloned();
+        let meta = match meta_val {
+            Value::Object(fields) => Some(fields),
+            _ => None,
+        };
         if let Some(m) = &meta {
             let allowed: &[&str] = if op == "update" {
                 &["_index", "_id", "routing", "retry_on_conflict", "_source", "if_seq_no", "if_primary_term", "version", "version_type", "require_alias"]
@@ -2664,17 +2666,19 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             continue;
         }
 
-        let mut doc_line = String::new();
-        if i < lines.len() {
-            doc_line = lines[i].trim().to_string();
+        let doc_line = if i < lines.len() {
+            let line = lines[i].trim();
             i += 1;
-        }
+            line
+        } else {
+            ""
+        };
         let mut source: Option<Map<String, Value>> = None;
         // A source failing on a Jackson non-standard token fails its item once
         // the target index and pipeline are known.
         let mut nonstd_source: Option<&str> = None;
         if !doc_line.is_empty() {
-            match serde_json::from_str::<Value>(&doc_line) {
+            match serde_json::from_str::<Value>(doc_line) {
                 Ok(Value::Object(m)) => source = Some(m),
                 Err(_) if crate::mapping::nonstd_json::find(lines[i - 1].as_bytes()).is_some() => nonstd_source = Some(lines[i - 1]),
                 _ => {
@@ -3148,19 +3152,22 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
         idx.docs.insert(doc_id.clone(), source);
         let status = if exists { 200 } else { 201 };
         let result = if exists { "updated" } else { "created" };
-        let mut item = Map::new();
+        let mut item = Map::with_capacity(if refresh { 9 } else { 8 });
         item.insert("_index".to_string(), json!(idx.name));
-        item.insert("_id".to_string(), json!(doc_id));
+        item.insert("_id".to_string(), Value::String(doc_id));
         item.insert("_version".to_string(), json!(planned));
         item.insert("result".to_string(), json!(result));
-        item.insert("_shards".to_string(), json!({"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0}));
+        let shards = idx.num_shards();
+        item.insert("_shards".to_string(), json!({"total": shards, "successful": shards, "failed": 0}));
         item.insert("_seq_no".to_string(), json!(seq));
         item.insert("_primary_term".to_string(), json!(1));
         if refresh {
             item.insert("forced_refresh".to_string(), json!(true));
         }
         item.insert("status".to_string(), json!(status));
-        items.push(json!({op: item}));
+        let mut result = Map::with_capacity(1);
+        result.insert(op, Value::Object(item));
+        items.push(Value::Object(result));
     }
     if pending_requests == 0 {
         return err_response(ApiError::new(
@@ -3174,13 +3181,14 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             crate::model::visibility::refresh(idx);
         }
     }
-    let mut resp = json!({"took": 1, "errors": has_errors, "items": items});
+    let mut resp = Map::with_capacity(4);
+    resp.insert("took".to_string(), json!(1));
+    resp.insert("errors".to_string(), Value::Bool(has_errors));
+    resp.insert("items".to_string(), Value::Array(items));
     if ingest_ran {
-        if let Some(m) = resp.as_object_mut() {
-            m.insert("ingest_took".to_string(), json!(0));
-        }
+        resp.insert("ingest_took".to_string(), json!(0));
     }
-    json_response(200, resp)
+    json_response(200, Value::Object(resp))
 }
 
 // -------------------------------------------------------------- termvectors

@@ -1342,7 +1342,7 @@ enum Direct {
     All { boost: f64 },
     Bool(Box<DirectBool>),
     /// `function_score` / `script_score` (`kind`) over a direct inner query: the functions
-    /// run per document on the inner result (`QueryCtx::function_score_on`, `script_score_on`).
+    /// run per document on the inner result.
     Scored {
         kind: &'static str,
         body: Map<String, Value>,
@@ -1470,9 +1470,13 @@ enum Prepared<'a> {
     Terms { bits: Vec<u64>, boost: f64 },
     All { boost: f64 },
     Bool { b: &'a DirectBool, must: Vec<Prepared<'a>>, filter: Vec<Prepared<'a>>, should: Vec<Prepared<'a>>, must_not: Vec<Prepared<'a>> },
-    /// `plan`: the function_score parsed once (None: the evaluator's `function_score_on`).
-    /// `key`: the plan key of a script_score's script (`script_ctx::plan_key`).
-    Scored { kind: &'static str, body: &'a Map<String, Value>, inner: Box<Prepared<'a>>, plan: Option<crate::search::eval_extra::PreparedFsPlan<'a>>, key: u64 },
+    Scored { score: PreparedScore<'a>, inner: Box<Prepared<'a>> },
+}
+
+enum PreparedScore<'a> {
+    Function(crate::search::eval_extra::PreparedFsPlan<'a>),
+    UnplannedFunction(&'a Map<String, Value>),
+    Script { query: crate::search::script_ctx::ScriptScore<'a>, key: u64 },
 }
 
 fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mut Vec<std::rc::Rc<crate::search::eval::RangePrep>>) -> Option<Prepared<'a>> {
@@ -1513,20 +1517,25 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
             Prepared::Terms { bits, boost: *boost }
         }
         Direct::All { boost } => Prepared::All { boost: *boost },
-        Direct::Scored { kind, body, inner, plan } => Prepared::Scored {
-            kind,
-            body,
-            inner: Box::new(prepare(ctx, inv, inner, preps)?),
-            plan: plan.as_ref().map(|plan| {
-                plan.prepare(|field| match field {
+        Direct::Scored { kind, body, inner, plan } => {
+            let inner = Box::new(prepare(ctx, inv, inner, preps)?);
+            let score = if let Some(plan) = plan {
+                PreparedScore::Function(plan.prepare(|field| match field {
                     ScoreField::Number(field) => inv.fields.get(&field_key(Kind::ScoreNumber, field))
                         .map(|f| ScoreColumn::Number(&f.fwd)),
                     ScoreField::Geo(field) => inv.fields.get(&field_key(Kind::ScoreGeo, field))
                         .map(|f| ScoreColumn::Geo(&f.geo_fwd)),
-                })
-            }),
-            key: crate::search::script_ctx::plan_key(),
-        },
+                }))
+            } else if *kind == "function_score" {
+                PreparedScore::UnplannedFunction(body)
+            } else {
+                PreparedScore::Script {
+                    query: crate::search::script_ctx::ScriptScore::new(body),
+                    key: crate::search::script_ctx::plan_key(),
+                }
+            };
+            Prepared::Scored { score, inner }
+        }
         Direct::Bool(b) => {
             let mut all = |v: &'a [Direct]| -> Option<Vec<Prepared<'a>>> { v.iter().map(|d| prepare(ctx, inv, d, preps)).collect() };
             let must = all(&b.must)?;
@@ -1577,7 +1586,7 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
             }
         }
         Prepared::All { boost } => (true, *boost),
-        Prepared::Scored { kind, body, inner, plan, key } => {
+        Prepared::Scored { score, inner } => {
             let (m, base) = direct_result(idx, inv, ctx, preps, inner, doc)?;
             if !m {
                 return Some((false, 0.0));
@@ -1586,12 +1595,10 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
             let id = inv.ids.get(doc as usize)?.as_deref()?;
             let dc = crate::search::eval::LazyDoc::new(idx, id);
             let at = crate::search::painless_doc::DocAt { version: inv.version, ids: &inv.ids, doc };
-            if let Some(plan) = plan {
-                return plan.score(&dc, id, base, at);
-            }
-            match *kind {
-                "function_score" => dc.ctx().function_score_on(body, base).ok()?,
-                _ => crate::search::script_ctx::script_score_keyed(&dc, body, base, Some((*key, at))).ok()?,
+            match score {
+                PreparedScore::Function(plan) => return plan.score(&dc, id, base, at),
+                PreparedScore::UnplannedFunction(body) => dc.ctx().function_score_on(body, base).ok()?,
+                PreparedScore::Script { query, key } => query.score(&dc, base, Some((*key, at))).ok()?,
             }
         }
         Prepared::Terms { bits, boost } => {

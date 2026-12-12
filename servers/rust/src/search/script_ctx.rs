@@ -8,7 +8,7 @@
 
 use crate::scripting::{check_lang, parse_spec, ScriptSpec};
 use crate::errors::ApiError;
-use crate::search::eval::QueryCtx;
+use crate::search::eval::{LazyDoc, QueryCtx};
 use crate::search::expressions;
 use crate::model::{Index, NODE_ID};
 use serde_json::{json, Map, Value};
@@ -694,39 +694,47 @@ pub fn script_score_query(qc: &QueryCtx, body: &Value) -> Result<(bool, f64), Ap
     if !matched {
         return Ok((false, 0.0));
     }
-    script_score_on(qc, bm, base)
+    ScriptScore::new(bm).score(&LazyDoc::Ready(qc), base, None)
 }
 
-/// `script_score` on a document its query matched with score `base`.
-pub fn script_score_on(qc: &QueryCtx, bm: &Map<String, Value>, base: f64) -> Result<(bool, f64), ApiError> {
-    script_score_keyed(&crate::search::eval::LazyDoc::Ready(qc), bm, base, None)
+/// The script and score options shared by every document the inner query matches.
+pub(super) struct ScriptScore<'a> {
+    script: Option<&'a Value>,
+    knn: bool,
+    min_score: Option<f64>,
+    boost: f64,
 }
 
-/// `script_score_on` with the script compiled once per plan `key` (see `plan_key`).
-pub fn script_score_keyed(
-    doc: &crate::search::eval::LazyDoc,
-    bm: &Map<String, Value>,
-    base: f64,
-    key: Option<(u64, crate::search::painless_doc::DocAt)>,
-) -> Result<(bool, f64), ApiError> {
-    let raw = match bm.get("script") {
-        Some(r) => r,
-        None => return Ok((true, 1.0)),
-    };
-    let s = if raw.get("lang").and_then(|l| l.as_str()) == Some("knn") {
-        crate::search::knn_query::knn_score_script(doc.ctx(), raw)?
-    } else if let Some((key, at)) = key {
-        run_planned_score_script(doc, key, raw, base, false, Some(at))?
-    } else {
-        run_score_script(doc.ctx(), raw, base, false)?
-    };
-    if let Some(min) = bm.get("min_score").and_then(|v| v.as_f64()) {
-        if s < min {
-            return Ok((false, 0.0));
+impl<'a> ScriptScore<'a> {
+    pub(super) fn new(body: &'a Map<String, Value>) -> Self {
+        let script = body.get("script");
+        Self {
+            script,
+            knn: script.and_then(|s| s.get("lang")).and_then(Value::as_str) == Some("knn"),
+            min_score: body.get("min_score").and_then(Value::as_f64),
+            boost: body.get("boost").and_then(Value::as_f64).unwrap_or(1.0),
         }
     }
-    let boost = bm.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0);
-    Ok((true, s * boost))
+
+    pub(super) fn score(
+        &self,
+        doc: &LazyDoc,
+        base: f64,
+        plan: Option<(u64, crate::search::painless_doc::DocAt)>,
+    ) -> Result<(bool, f64), ApiError> {
+        let Some(script) = self.script else { return Ok((true, 1.0)) };
+        let score = if self.knn {
+            crate::search::knn_query::knn_score_script(doc.ctx(), script)?
+        } else if let Some((key, at)) = plan {
+            run_planned_score_script(doc, key, script, base, false, Some(at))?
+        } else {
+            run_score_script(doc.ctx(), script, base, false)?
+        };
+        if self.min_score.is_some_and(|min| score < min) {
+            return Ok((false, 0.0));
+        }
+        Ok((true, score * self.boost))
+    }
 }
 
 /// The functions the score context binds (ScoreScriptUtils): saturation,
