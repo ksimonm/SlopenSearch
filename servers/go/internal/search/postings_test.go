@@ -171,3 +171,27 @@ func TestTextMatchAndMultiMatchAndBoolCandidates(t *testing.T) {
 		t.Fatalf("bool match+term+range: got %+v", res)
 	}
 }
+
+func TestDirectMatchFallsBackWhenTextStatsUnavailable(t *testing.T) {
+	idx := model.NewIndex("docs")
+	idx.Mappings["properties"] = map[string]any{"body": map[string]any{"type": "text"}}
+	idx.Order = []string{"match"}
+	doc := map[string]any{"body": "brown fox"}
+	idx.SetDoc("match", doc)
+	query := map[string]any{"match": map[string]any{"body": "fox"}}
+
+	if direct, ok := PrepareDirectMatch(idx, query); ok {
+		t.Fatalf("unavailable text statistics must use the evaluator, got %+v", direct)
+	}
+	matched, _, err := NewQueryCtxForDoc(idx, "match", doc).Eval(query)
+	if err != nil || !matched {
+		t.Fatalf("fallback match = %t, error = %v", matched, err)
+	}
+
+	idx.SetDoc("match", map[string]any{})
+	idx.DocValues = map[string]model.DocFieldValues{"match": {}}
+	idx.ResetPostings()
+	if direct, ok := PrepareDirectMatch(idx, query); !ok || !direct.Empty {
+		t.Fatalf("a field with no indexed values must be an empty match, got %+v, supported = %t", direct, ok)
+	}
+}
