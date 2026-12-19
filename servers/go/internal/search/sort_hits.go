@@ -3,6 +3,7 @@ package search
 import (
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 
@@ -12,76 +13,155 @@ import (
 	"slopensearch/internal/painless"
 )
 
-// ValidateSortSpecs checks sort field mappers and modes against indices.
+// ValidateSortSpecs checks the sort against each index's mappings, as each
+// shard builds it, and fails when any index fails it.
 func ValidateSortSpecs(specs []SortSpec, indices []*model.Index) *apierr.Error {
-	for _, sp := range specs {
-		if sp.Field == "_score" || sp.Field == "_doc" || sp.Field == "_id" || sp.Field == "_index" || sp.Field == "_script" || sp.Field == "_shard_doc" {
-			continue
-		}
-		for _, idx := range indices {
-			if sp.Field == "_geo_distance" {
-				def, ok := mapping.FieldDef(idx, sp.GeoField)
-				t, _ := def["type"].(string)
-				if (!ok || t != "geo_point") && !sp.GeoIgnore {
-					reason := "failed to find mapper for [" + sp.GeoField + "] for geo distance based sort"
-					return &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-						Reason: reason, Phase: "query",
-						RootCause: &apierr.Error{Type: "query_shard_exception", Reason: reason}}
-				}
-				continue
-			}
-			if sp.NestedPath != "" {
-				def, ok := mapping.FieldDef(idx, sp.NestedPath)
-				t, _ := def["type"].(string)
-				if !ok || t != "nested" {
-					reason := "[nested] failed to find nested object under path [" + sp.NestedPath + "]"
-					return &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-						Reason: reason, Phase: "query",
-						RootCause: &apierr.Error{Type: "query_shard_exception", Reason: reason}}
-				}
-			}
-			if sp.Mode == "avg" || sp.Mode == "sum" || sp.Mode == "median" {
-				if def, ok := mapping.FieldDef(idx, sp.Field); ok {
-					t, _ := def["type"].(string)
-					if !mapping.IsNumericType(t) && t != "date" {
-						reason := "we only support AVG, MEDIAN and SUM on number based fields"
-						return &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-							Reason: reason, Phase: "query",
-							RootCause: &apierr.Error{Type: "query_shard_exception", Reason: reason}}
-					}
-				}
-			}
-			if def, ok := mapping.FieldDef(idx, sp.Field); ok {
-				t, _ := def["type"].(string)
-				fd, _ := def["fielddata"].(bool)
-				if (t == "text" || t == "match_only_text") && !fd {
-					reason := "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + sp.Field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-					return &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-						Reason: "all shards failed", Phase: "query",
-						RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason},
-						CausedBy:  &apierr.Error{Type: "illegal_argument_exception", Reason: reason}}
-				}
-				if t == "geo_shape" {
-					reason := "can't sort on geo_shape field without using specific sorting feature, like geo_distance"
-					return &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-						Reason: "all shards failed", Phase: "query",
-						RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason},
-						CausedBy:  &apierr.Error{Type: "illegal_argument_exception", Reason: reason}}
-				}
-				if t == "rank_feature" || t == "rank_features" {
-					reason := "[rank_feature] fields do not support sorting, scripting or aggregating"
-					return &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-						Reason: "all shards failed", Phase: "query",
-						RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason},
-						CausedBy:  &apierr.Error{Type: "illegal_argument_exception", Reason: reason}}
-				}
-			}
-			if err := CheckDocValuesLoadable(idx, sp.Field); err != nil {
-				return err
+	failed, err := SortFailures(specs, indices)
+	if err != nil {
+		return err
+	}
+	if len(failed) > 0 {
+		return NewShardFailures(specs, indices, failed, nil).Error(indices)
+	}
+	return nil
+}
+
+// SortFailures gives, for each index the sort fails on, the first sort in
+// order that fails there. A sort that fails the request itself (on a
+// knn_vector field) is returned as the error.
+func SortFailures(specs []SortSpec, indices []*model.Index) ([]IndexFailure, *apierr.Error) {
+	var failed []IndexFailure
+	for _, idx := range indices {
+		for _, sp := range specs {
+			if err := CheckKnnSort(idx, sp.Field); err != nil {
+				return nil, err
 			}
 		}
 	}
+	for _, idx := range indices {
+		for _, sp := range specs {
+			if cause := sortShardFailure(sp, idx); cause != nil {
+				failed = append(failed, IndexFailure{Index: idx, Cause: cause})
+				break
+			}
+		}
+	}
+	return failed, nil
+}
+
+// sortShardFailure is the exception building the sort on idx fails with, nil
+// when it builds.
+func sortShardFailure(sp SortSpec, idx *model.Index) *apierr.Error {
+	switch sp.Field {
+	case "_score", "_doc", "_id", "_index", "_script", "_shard_doc":
+		return nil
+	case "_geo_distance":
+		def, ok := mapping.FieldDef(idx, sp.GeoField)
+		if t, _ := def["type"].(string); (!ok || t != "geo_point") && !sp.GeoIgnore {
+			return &apierr.Error{Type: "illegal_argument_exception",
+				Reason: "failed to find mapper for [" + sp.GeoField + "] for geo distance based sort"}
+		}
+		return nil
+	}
+	def, ok := mapping.FieldDef(idx, sp.Field)
+	if !ok && !SortFieldMapped(idx, sp.Field) {
+		if sp.Unmapped != "" {
+			return nil
+		}
+		return &apierr.Error{Type: "query_shard_exception",
+			Reason: "No mapping found for [" + sp.Field + "] in order to sort on"}
+	}
+	if sp.NestedPath != "" {
+		if reason, _ := NestedPathFailure(idx, sp.NestedPath); reason != "" {
+			return &apierr.Error{Type: "query_shard_exception", Reason: reason}
+		}
+	}
+	if !ok {
+		return nil
+	}
+	t, _ := def["type"].(string)
+	if sp.Mode == "avg" || sp.Mode == "sum" || sp.Mode == "median" {
+		// the types with numeric field data
+		if !mapping.IsNumericType(t) && t != "date_nanos" && t != "unsigned_long" && t != "boolean" {
+			return &apierr.Error{Type: "query_shard_exception",
+				Reason: "we only support AVG, MEDIAN and SUM on number based fields"}
+		}
+	}
+	reason := ""
+	switch t {
+	case "text", "match_only_text":
+		if fd, _ := def["fielddata"].(bool); !fd {
+			reason = "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + sp.Field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+		}
+	case "geo_shape":
+		reason = "can't sort on geo_shape field without using specific sorting feature, like geo_distance"
+	case "rank_feature", "rank_features":
+		reason = "[rank_feature] fields do not support sorting, scripting or aggregating"
+	}
+	if reason != "" {
+		return &apierr.Error{Type: "illegal_argument_exception", Reason: reason}
+	}
+	if err := CheckDocValuesLoadable(idx, sp.Field); err != nil {
+		return err.CausedBy
+	}
 	return nil
+}
+
+// ShardFailures are the indices whose shards a search fails on before it
+// searches them: on its sort, or else on the rest of the request.
+type ShardFailures struct {
+	// All lists the failures as the search reports them: the query phase's
+	// then the can_match phase's, or with no can_match phase in index order
+	All []IndexFailure
+	// Sort are the sort's failures; CanMatch, whether a can_match phase finds
+	// them before the query phase runs (more than one shard, a field sort
+	// first)
+	Sort     []IndexFailure
+	CanMatch bool
+}
+
+// NewShardFailures gives the failures of a search sorted by specs over
+// indices: sort, the indices its sort fails on, and other, the indices that
+// fail the rest of the request (none of them in sort).
+func NewShardFailures(specs []SortSpec, indices []*model.Index, sort, other []IndexFailure) ShardFailures {
+	shards := 0
+	for _, idx := range indices {
+		shards += idx.NumShards()
+	}
+	f := ShardFailures{Sort: sort}
+	if shards > 1 && len(specs) > 0 {
+		switch specs[0].Field {
+		case "_score", "_geo_distance", "_script":
+		default:
+			f.CanMatch = true
+		}
+	}
+	if f.CanMatch {
+		f.All = append(append([]IndexFailure{}, other...), sort...)
+		return f
+	}
+	for _, idx := range indices {
+		for _, x := range [][]IndexFailure{sort, other} {
+			if i := slices.IndexFunc(x, func(x IndexFailure) bool { return x.Index == idx }); i >= 0 {
+				f.All = append(f.All, x[i])
+			}
+		}
+	}
+	return f
+}
+
+// Error is the error of the search when it cannot go on without the failed
+// indices: every index failed, or allow_partial_search_results is false. A
+// can_match phase that finds a failure fails the search on its own.
+func (f ShardFailures) Error(indices []*model.Index) *apierr.Error {
+	if f.CanMatch && len(f.Sort) > 0 && len(f.All) < len(indices) {
+		return IndexFailuresError(indices, f.Sort, "can_match")
+	}
+	phase := "query"
+	if f.CanMatch && len(f.Sort) == len(f.All) {
+		phase = "can_match"
+	}
+	return IndexFailuresError(indices, f.All, phase)
 }
 
 // CanStreamTopSort reports whether specs can be collected incrementally in a
