@@ -145,6 +145,18 @@ func rootAggValue(source map[string]any, indexed model.DocFieldValues, field str
 	return v, ok
 }
 
+// fielddataTerms gives a text field's fielddata: the analyzed terms of its
+// values.
+func fielddataTerms(idx *model.Index, analyzer string, vals []any) []any {
+	toks := []any{}
+	index := mapping.AnalysisIndex(idx)
+	for _, v := range vals {
+		s, _ := jsonv.ScalarString(v)
+		toks = appendFielddataTerms(toks, index, analyzer, s)
+	}
+	return toks
+}
+
 func appendFielddataTerms(out []any, idx *analysis.Index, analyzer, value string) []any {
 	for _, tok := range analysis.Tokens(idx, analyzer, value) {
 		out = append(out, tok.Term)
@@ -200,6 +212,10 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 }
 
 func visitProjectedTerms(raw any, ignoreAbove int, limited bool, visit func(any)) bool {
+	if raw == nil {
+		// a null is no value
+		return false
+	}
 	if list, ok := raw.([]any); ok {
 		seen := false
 		for _, v := range list {

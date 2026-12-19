@@ -68,27 +68,25 @@ func globalSubError(name string, sub map[string]any) *apierr.Error {
 }
 
 func missingAgg(field string, docs []map[string]any, idx *model.Index, pathPrefix string, sub map[string]any, typed bool) (any, *apierr.Error) {
-	resolved := resolveField(field, pathPrefix)
-	nestedParent := false
-	parts := strings.Split(resolved, ".")
-	for i := 1; i < len(parts); i++ {
-		parent := strings.Join(parts[:i], ".")
-		def, ok := mapping.FieldDef(idx, parent)
-		if ok {
-			if t, _ := def["type"].(string); t == "nested" {
-				nestedParent = true
-				break
-			}
-		}
+	if reason := fieldFielddataFailure(field, idx, true); reason != "" {
+		return nil, search.ShardError(idx, &apierr.Error{Type: "illegal_argument_exception", Reason: reason})
 	}
+	resolved := resolveField(field, pathPrefix)
+	parts := strings.Split(resolved, ".")
+	// over several indices each document's own index decides
+	fields := map[*model.Index]missingField{}
 	var bucket []map[string]any
 	for _, d := range docs {
-		if nestedParent {
-			bucket = append(bucket, d)
-			continue
+		own := idx
+		if ix, ok := d["__slop_index"].(*model.Index); ok && ix != nil {
+			own = ix
 		}
-		v, ok := mapping.FieldValue(d, resolved)
-		if !ok || isEmptyAggValue(v) {
+		f, seen := fields[own]
+		if !seen {
+			f = missingFieldIn(own, field, parts)
+			fields[own] = f
+		}
+		if f.noValues || !aggDocHasValues(d, own, f, resolved) {
 			bucket = append(bucket, d)
 		}
 	}
@@ -103,6 +101,60 @@ func missingAgg(field string, docs []map[string]any, idx *model.Index, pathPrefi
 		}
 	}
 	return out, nil
+}
+
+// missingField is how one index holds the field of a missing aggregation.
+type missingField struct {
+	name     string // the field, aliases resolved
+	noValues bool   // an object, or below a nested object: no values of its own
+	text     bool   // text: its values are fielddata, the analyzed terms
+	analyzer string
+}
+
+func missingFieldIn(idx *model.Index, field string, parts []string) missingField {
+	f := missingField{name: mapping.ResolveAliasField(idx, field)}
+	if def, ok := mapping.FieldDef(idx, field); ok {
+		t, _ := def["type"].(string)
+		_, props := def["properties"]
+		f.noValues = props || t == "object" || t == "nested"
+		f.text = search.TextLikeTypes[t]
+		f.analyzer, _ = def["analyzer"].(string)
+	}
+	// outside its nested context, a field below a nested object has none
+	for i := 1; i < len(parts) && !f.noValues; i++ {
+		def, ok := mapping.FieldDef(idx, strings.Join(parts[:i], "."))
+		if t, _ := def["type"].(string); ok && t == "nested" {
+			f.noValues = true
+		}
+	}
+	return f
+}
+
+// aggDocHasValues reports whether an aggregation document of idx has a value
+// for field f (resolved: the field relative to its nested context). A root
+// document is judged by its indexed values, which already hold dotted names,
+// arrays of objects and no nulls; a nested object by its source.
+func aggDocHasValues(d map[string]any, idx *model.Index, f missingField, resolved string) bool {
+	if f.name == "_id" {
+		return true
+	}
+	if id, _ := d["__slop_id"].(string); id != "" {
+		if _, nested := d["__slop_nested_ctx"]; !nested {
+			if dv, indexed := idx.DocValues[id]; indexed {
+				if f.text {
+					vals, _ := dv.Get(f.name)
+					return len(fielddataTerms(idx, f.analyzer, vals)) > 0
+				}
+				var buf [1]any
+				vals, _ := dv.GetInto(f.name, &buf)
+				return len(vals) > 0
+			}
+		}
+	}
+	v, _ := mapping.FieldValue(d, resolved)
+	var flat []any
+	flattenMetricRaw(v, &flat)
+	return len(flat) > 0
 }
 
 func isEmptyAggValue(v any) bool {

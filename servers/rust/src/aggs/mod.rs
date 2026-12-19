@@ -1219,11 +1219,25 @@ fn eval_one(
     }
     if let Some(t) = def.get("missing").and_then(|v| v.as_object()) {
         let field = map_str(t, "field");
-        let bucket: Vec<&Value> = docs
-            .iter()
-            .filter(|d| doc_field_values(idx, d, &field, prefix).is_empty())
-            .copied()
-            .collect();
+        if let Some(reason) = field_fielddata_failure(&field, idx, true) {
+            let o = json!({"type": "illegal_argument_exception", "reason": reason});
+            let top = json!({"type": "illegal_argument_exception", "reason": reason, "caused_by": o});
+            return Err(crate::search::script_ctx::shard_failure(&idx.name, 400, o.clone(), o, top, "query"));
+        }
+        // an object has no values of its own; over several indices each
+        // document's own index decides
+        let object = maps_as_object(idx, &field);
+        let bucket: Vec<&Value> = AGG_OBJECT_FIELDS.with(|own| {
+            let own = own.borrow();
+            docs.iter()
+                .filter(|d| {
+                    let in_own = d.get("_index").and_then(Value::as_str).and_then(|n| own.get(n));
+                    in_own.map_or(object, |fields| fields.contains(&field))
+                        || doc_field_values(idx, d, &field, prefix).is_empty()
+                })
+                .copied()
+                .collect()
+        });
         let mut res = Map::new();
         res.insert("doc_count".to_string(), json!(bucket.len()));
         if let Some(sub) = sub_aggs(def) {
@@ -2725,6 +2739,55 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
     pub static AGG_HL_TOKENS: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+}
+
+thread_local! {
+    /// Over several indices, the fields of the missing aggregations that each
+    /// index maps as an object, by index name.
+    static AGG_OBJECT_FIELDS: std::cell::RefCell<HashMap<String, HashSet<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Whether `idx` maps `field` as an object, which has no values of its own.
+fn maps_as_object(idx: &Index, field: &str) -> bool {
+    crate::mapping::mapping_field_def(idx, field).is_some_and(|d| {
+        d.contains_key("properties") || matches!(d.get("type").and_then(Value::as_str), Some("object" | "nested"))
+    })
+}
+
+/// Sets, for a search of `aggs` over `indices`, the fields of its missing
+/// aggregations that each index maps as an object; one index sets none.
+pub fn set_agg_indices(aggs: &Map<String, Value>, indices: &[&Index]) {
+    fn missing_fields(v: &Value, out: &mut HashSet<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    match v.get("field").and_then(Value::as_str) {
+                        Some(f) if k == "missing" => {
+                            out.insert(f.to_string());
+                        }
+                        _ => missing_fields(v, out),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| missing_fields(v, out)),
+            _ => {}
+        }
+    }
+    let mut by_index = HashMap::new();
+    if indices.len() > 1 {
+        let mut fields = HashSet::new();
+        for v in aggs.values() {
+            missing_fields(v, &mut fields);
+        }
+        if !fields.is_empty() {
+            for idx in indices {
+                let objects = fields.iter().filter(|f| maps_as_object(idx, f)).cloned().collect();
+                by_index.insert(idx.name.clone(), objects);
+            }
+        }
+    }
+    AGG_OBJECT_FIELDS.with(|m| *m.borrow_mut() = by_index);
 }
 
 pub fn set_agg_search_context(scores: HashMap<(String, String), f64>, tokens: HashSet<String>) {
@@ -9178,8 +9241,8 @@ pub fn fielddata_failure_reason(aggs: &Map<String, Value>, idx: &Index, include_
                     }
                     continue;
                 }
-                // significant_text reads the text itself; missing checks existence
-                "meta" | "significant_text" | "missing" => continue,
+                // significant_text reads the text itself
+                "meta" | "significant_text" => continue,
                 "multi_terms" => {
                     if let Some(terms) = b.get("terms").and_then(Value::as_array) {
                         for item in terms {
@@ -9238,13 +9301,17 @@ fn field_fielddata_failure(field: &str, idx: &Index, include_text: bool) -> Opti
     None
 }
 
-/// Whether an aggregation tree reads each hit's own index: a `top_hits`, or
-/// anything on the `_index` field.
+/// Whether an aggregation tree reads each hit's own index: a `top_hits`, a
+/// `missing` aggregation, or anything on the `_index` field.
 pub fn agg_tree_reads_index(v: &Value) -> bool {
     match v {
         Value::Object(m) => m
             .iter()
-            .any(|(k, v)| k == "top_hits" || v.as_str() == Some("_index") || agg_tree_reads_index(v)),
+            .any(|(k, v)| {
+                // the missing aggregation reads each hit's own index's mapping
+                k == "top_hits" || (k == "missing" && v.get("field").is_some()) || v.as_str() == Some("_index")
+                    || agg_tree_reads_index(v)
+            }),
         Value::Array(a) => a.iter().any(agg_tree_reads_index),
         _ => false,
     }
