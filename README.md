@@ -56,6 +56,31 @@ Andy Wick (`@awick`) contributed these fixes to both servers.
 
 ## Performance
 
+### Memory around 32 GiB
+
+![Two charts showing Java reference storage growing from 4 MB to 8 MB per million references between 31 and 32 GiB of heap, and anonymous memory reaching 39.9 GiB in Go, 34.1 GiB in Rust, and 2.5 GiB in OpenSearch during a large document load.](docs/ram-32-gib.svg)
+
+OpenSearch 3.9.0's bundled HotSpot switched off compressed object references at a 32 GiB heap
+with its default 8-byte alignment. The node also started with a 36 GiB heap and used 37.1 GiB
+of anonymous memory with heap pre-touch enabled under a 48 GiB container limit. With the same
+JVM settings and a 32 GiB container limit, Docker recorded an OOM kill during startup.
+
+The load test fed each server 34 GiB of compressible, unindexed `_source` payload under the
+same 48 GiB limit, using four CPUs and no swap. Go and Rust ran in memory. OpenSearch stored
+the documents on disk, and the chart's anonymous-memory metric excludes the file cache.
+All three acknowledged 34,816 writes. Go refreshed the index, and its subsequent count request
+exceeded the 45-second client timeout. Rust and OpenSearch returned the full count.
+
+### Search capacity under memory limits
+
+![Highest verified checkpoint by container memory limit. OpenSearch reached 500,000 documents under 1 GiB, Go first reached that checkpoint under 2 GiB, and Rust first reached it under 8 GiB.](docs/ram-memory-limits.svg)
+
+The benchmark used a 500,000-document synthetic corpus, persistence enabled, four pinned
+CPUs, and no swap. Go was OOM-killed under 1 GiB, and Rust's memory breaker returned HTTP 429
+under 1, 2, and 4 GiB. Bars show the last checkpoint with a verified document count and all
+three search probes. A 500,000-document bar reaches the test ceiling. The [memory baseline and disk-backed search plan](docs/disk-backed-search.md#hard-limits-from-1-to-64-gib)
+records the query and memory measurements.
+
 ### GeoNames 120k vs OpenSearch 3.9.0
 
 Reference OpenSearch 3.9.0 (OSB `geonames` `sample`, 120,000 docs, 4 pinned CPUs, 12 GiB JVM heap)

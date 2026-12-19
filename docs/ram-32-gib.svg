@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 928 512" width="928" height="512" role="img" aria-labelledby="title desc">
+<title id="title">What changes at 32 GiB</title>
+<desc id="desc">HotSpot stores a million object references in about four megabytes at a 31 GiB heap and eight at 32 GiB. With 34 GiB of document payload and a 48 GiB container limit, Go and Rust both crossed 32 GiB of anonymous memory. OpenSearch stayed near 2.5 GiB of anonymous memory with its on-disk storage.</desc>
+<defs><linearGradient id="background" x1="0%" y1="0%" x2="100%" y2="100%"><stop stop-color="#f4f8ff"/><stop offset="1" stop-color="#f2f7f6"/></linearGradient></defs>
+<rect x="0.5" y="0.5" width="927" height="511" rx="18" fill="url(#background)" stroke="#dce5ef"/>
+<g font-family="DejaVu Sans, Arial, sans-serif">
+<text x="34.0" y="43.0" fill="#172438" font-size="28" font-weight="700" text-anchor="start">What changes at 32 GiB</text>
+<text x="35.0" y="68.0" fill="#172438" font-size="14" font-weight="400" text-anchor="start">OpenSearch 3.9.0 with Temurin HotSpot 25  /  SlopenSearch Go and Rust</text>
+<rect x="32" y="93" width="279" height="380" rx="12" fill="white" stroke="#dde6ef"/>
+<rect x="326" y="93" width="570" height="380" rx="12" fill="white" stroke="#dde6ef"/>
+<text x="53.0" y="126.0" fill="#172438" font-size="17" font-weight="700" text-anchor="start">Java reference size</text>
+<text x="53.0" y="147.0" fill="#4b6075" font-size="13" font-weight="400" text-anchor="start">One million references, MB</text>
+<text x="347.0" y="126.0" fill="#172438" font-size="17" font-weight="700" text-anchor="start">Resident anonymous memory</text>
+<text x="347.0" y="147.0" fill="#4b6075" font-size="13" font-weight="400" text-anchor="start">cgroup anonymous memory, GiB</text>
+<text x="53.0" y="184.0" fill="#324a60" font-size="13" font-weight="700" text-anchor="start">31 GiB heap · compressed</text>
+<rect x="53" y="197" width="232" height="34" rx="5" fill="#edf2f8"/>
+<rect x="53" y="197" width="103.0" height="34" rx="5" fill="#2857cc"/>
+<text x="65.0" y="220.0" fill="#ffffff" font-size="14" font-weight="700" text-anchor="start">4.0 MB</text>
+<text x="53.0" y="266.0" fill="#324a60" font-size="13" font-weight="700" text-anchor="start">32 GiB heap · uncompressed</text>
+<rect x="53" y="279" width="232" height="34" rx="5" fill="#edf2f8"/>
+<rect x="53" y="279" width="206.0" height="34" rx="5" fill="#b94c30"/>
+<text x="65.0" y="302.0" fill="#ffffff" font-size="14" font-weight="700" text-anchor="start">8.0 MB</text>
+<line x1="53.0" y1="352.0" x2="287.0" y2="352.0" stroke="#e1eaf2"/>
+<text x="53.0" y="379.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="start">Default 8-byte object alignment.</text>
+<text x="53.0" y="400.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="start">Turning compression off at 31 GiB</text>
+<text x="53.0" y="419.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="start">also gave an 8.0 MB array.</text>
+<line x1="393.0" y1="396.0" x2="778.0" y2="396.0" stroke="#e2e9f0"/>
+<text x="381.0" y="400.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="end">0</text>
+<line x1="393.0" y1="355.1" x2="778.0" y2="355.1" stroke="#e2e9f0"/>
+<text x="381.0" y="359.1" fill="#4b6075" font-size="12" font-weight="400" text-anchor="end">8</text>
+<line x1="393.0" y1="314.2" x2="778.0" y2="314.2" stroke="#e2e9f0"/>
+<text x="381.0" y="318.2" fill="#4b6075" font-size="12" font-weight="400" text-anchor="end">16</text>
+<line x1="393.0" y1="273.3" x2="778.0" y2="273.3" stroke="#e2e9f0"/>
+<text x="381.0" y="277.3" fill="#4b6075" font-size="12" font-weight="400" text-anchor="end">24</text>
+<line x1="393.0" y1="232.4" x2="778.0" y2="232.4" stroke="#90a4b9" stroke-dasharray="5 4"/>
+<text x="381.0" y="236.4" fill="#4b6075" font-size="12" font-weight="700" text-anchor="end">32</text>
+<line x1="393.0" y1="191.5" x2="778.0" y2="191.5" stroke="#e2e9f0"/>
+<text x="381.0" y="195.5" fill="#4b6075" font-size="12" font-weight="400" text-anchor="end">40</text>
+<line x1="393.0" y1="396.0" x2="393.0" y2="401.0" stroke="#9aaebe"/>
+<text x="393.0" y="416.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="middle">0</text>
+<line x1="483.6" y1="396.0" x2="483.6" y2="401.0" stroke="#9aaebe"/>
+<text x="483.6" y="416.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="middle">8</text>
+<line x1="574.2" y1="396.0" x2="574.2" y2="401.0" stroke="#9aaebe"/>
+<text x="574.2" y="416.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="middle">16</text>
+<line x1="664.8" y1="396.0" x2="664.8" y2="401.0" stroke="#9aaebe"/>
+<text x="664.8" y="416.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="middle">24</text>
+<line x1="778.0" y1="396.0" x2="778.0" y2="401.0" stroke="#9aaebe"/>
+<text x="778.0" y="416.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="middle">34</text>
+<text x="585.5" y="434.0" fill="#324a60" font-size="13" font-weight="400" text-anchor="middle">Document payload sent, GiB</text>
+<text x="347.0" y="457.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="start">Go and Rust in memory · OpenSearch on disk · 48 GiB per container</text>
+<text x="35.0" y="494.0" fill="#4b6075" font-size="12" font-weight="400" text-anchor="start">19 Dec 2026  /  34 GiB of synthetic document payload, one server at a time</text>
+<polyline points="393.00,395.98 398.66,391.29 404.32,387.35 409.99,382.42 415.65,379.04 421.31,374.30 426.97,368.86 432.63,364.96 438.29,361.08 443.96,356.57 449.62,352.01 455.28,345.87 460.94,344.93 466.60,339.83 472.26,333.15 477.93,332.75 483.59,325.09 489.25,324.32 494.91,316.50 500.57,315.96 506.24,306.57 511.90,306.57 517.56,298.05 523.22,294.97 528.88,294.47 534.54,282.93 540.21,282.93 545.87,282.34 551.53,269.56 557.19,268.58 562.85,268.58 568.51,262.86 574.18,252.84 579.84,252.84 585.50,252.62 591.16,243.95 596.82,234.94 602.49,234.94 608.15,234.94 613.81,232.05 619.47,214.93 625.13,214.93 630.79,214.93 636.46,214.78 642.12,209.22 647.78,196.03 653.44,196.03 659.10,196.03 664.76,196.03 670.43,193.68 676.09,193.68 681.75,193.68 687.41,193.68 693.07,194.33 698.74,196.34 704.40,195.10 710.06,192.11 715.72,194.26 721.38,194.40 727.04,192.81 732.71,194.22 738.37,192.92 744.03,193.74 749.69,193.73 755.35,193.94 761.01,192.62 766.68,193.23 772.34,192.49 778.00,192.20" fill="none" stroke="#2857cc" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="778.00" cy="192.20" r="4" fill="#2857cc" stroke="white" stroke-width="1.5"/>
+<text x="790.0" y="186.2" fill="#2857cc" font-size="13" font-weight="700" text-anchor="start">Go</text>
+<text x="790.0" y="202.2" fill="#2857cc" font-size="12" font-weight="400" text-anchor="start">39.9 GiB</text>
+<polyline points="393.00,395.99 398.66,393.15 404.32,390.68 409.99,388.09 415.65,385.32 421.31,382.93 426.97,380.43 432.63,377.88 438.29,375.37 443.96,372.73 449.62,370.15 455.28,367.64 460.94,365.04 466.60,362.49 472.26,359.86 477.93,357.42 483.59,354.86 489.25,352.15 494.91,349.70 500.57,347.14 506.24,344.44 511.90,341.91 517.56,339.44 523.22,336.78 528.88,334.20 534.54,331.60 540.21,329.29 545.87,326.61 551.53,324.12 557.19,321.42 562.85,318.92 568.51,316.19 574.18,313.88 579.84,311.30 585.50,308.78 591.16,306.09 596.82,303.48 602.49,300.91 608.15,298.38 613.81,295.86 619.47,293.33 625.13,290.69 630.79,288.19 636.46,285.52 642.12,282.98 647.78,280.50 653.44,277.87 659.10,275.40 664.76,272.80 670.43,270.33 676.09,267.70 681.75,265.14 687.41,262.57 693.07,260.10 698.74,257.48 704.40,254.82 710.06,252.19 715.72,249.68 721.38,247.22 727.04,244.64 732.71,242.10 738.37,239.48 744.03,236.86 749.69,234.29 755.35,231.75 761.01,229.23 766.68,226.68 772.34,224.13 778.00,221.50" fill="none" stroke="#b94c30" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="778.00" cy="221.50" r="4" fill="#b94c30" stroke="white" stroke-width="1.5"/>
+<text x="790.0" y="217.5" fill="#b94c30" font-size="13" font-weight="700" text-anchor="start">Rust</text>
+<text x="790.0" y="233.5" fill="#b94c30" font-size="12" font-weight="400" text-anchor="start">34.1 GiB</text>
+<polyline points="393.00,387.17 398.66,386.61 404.32,386.60 409.99,386.22 415.65,385.91 421.31,384.40 426.97,384.35 432.63,384.20 438.29,384.16 443.96,384.01 449.62,384.01 455.28,383.99 460.94,383.99 466.60,383.95 472.26,383.95 477.93,383.92 483.59,383.91 489.25,383.91 494.91,383.91 500.57,383.91 506.24,383.91 511.90,383.88 517.56,383.85 523.22,383.85 528.88,383.85 534.54,383.85 540.21,383.84 545.87,383.84 551.53,383.84 557.19,383.84 562.85,383.61 568.51,383.50 574.18,383.43 579.84,383.43 585.50,383.40 591.16,383.40 596.82,383.39 602.49,383.39 608.15,383.39 613.81,383.39 619.47,383.38 625.13,383.38 630.79,383.37 636.46,383.37 642.12,383.36 647.78,383.36 653.44,383.36 659.10,383.36 664.76,383.36 670.43,383.36 676.09,383.36 681.75,383.36 687.41,383.36 693.07,383.36 698.74,383.35 704.40,383.35 710.06,383.35 715.72,383.35 721.38,383.35 727.04,383.35 732.71,383.35 738.37,383.35 744.03,383.35 749.69,383.35 755.35,383.35 761.01,383.35 766.68,383.35 772.34,383.35 778.00,383.35" fill="none" stroke="#0d7d6e" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="778.00" cy="383.35" r="4" fill="#0d7d6e" stroke="white" stroke-width="1.5"/>
+<text x="790.0" y="375.4" fill="#0d7d6e" font-size="13" font-weight="700" text-anchor="start">OpenSearch</text>
+<text x="790.0" y="391.4" fill="#0d7d6e" font-size="12" font-weight="400" text-anchor="start">2.5 GiB</text>
+</g></svg>
