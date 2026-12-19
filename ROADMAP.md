@@ -48,7 +48,24 @@ capabilities (`servers/slop-cluster.sh`):
 The benchmark harness is in [bench/](bench/README.md); the first report, from a busy
 machine, is [docs/benchmarks.md](docs/benchmarks.md); it includes standard
 opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
-(`make bench-quick`, `make bench-history`). Ordered by impact:
+(`make bench-quick`, `make bench-history`).
+
+### Benchmark priorities
+
+Find workloads where OpenSearch's resource use or latency limits an actual deployment.
+Reproduce each bottleneck on OpenSearch, Go, and Rust with the same corpus, hardware
+limits, and durability settings. Check result parity before comparing throughput,
+p95/p99 latency, memory, or recovery time. Use the baseline to set a measurable target
+for both implementations and rerun the workload after the change.
+
+Memory is the first focus. The [disk-backed search plan](docs/disk-backed-search.md)
+records the 500,000-document baseline for **1, 2, 4, 8, 16, 32, and 64 GiB** hard limits.
+At each limit, aim for both implementations to beat OpenSearch on searchable capacity
+and latency while preserving correct results and durable writes. Extend the benchmark
+with larger corpora, recovery after restart, search during sustained indexing, and
+high-cardinality aggregations.
+
+### Engine work
 
 - **Inverted index, doc values, and k-NN.** Go has text and keyword postings,
   compact pointer-free BM25 term-frequency/doc-length stats (`TextFieldStats`)
@@ -62,6 +79,9 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
   Go has compact `_source`, and Rust stores one parsed source for bulk writes.
   Measure peak RSS and breaker behavior on the 120,000- and 1,000,000-document
   GeoNames runs under the same CPU and memory limits.
+- **Disk-backed search.** Let Go and Rust search data sets larger than RAM under a
+  fixed memory budget. Use the [implementation plan](docs/disk-backed-search.md#work-to-do)
+  to move sources, postings, and doc values to disk and verify each change across the memory tiers.
 - **Per-index concurrency.** Go has per-index locks for common single-index requests.
   Rust now prepares single-index bulk requests (JSON parsing and doc-value
   computation) outside the store write lock and builds inverted-index postings

@@ -177,7 +177,10 @@ func PrepareDirectMatch(idx *model.Index, query map[string]any) (*DirectMatch, b
 		}
 		return true
 	})
-	if tfi == nil || tfi.N == 0 {
+	if tfi == nil {
+		return nil, false
+	}
+	if tfi.N == 0 {
 		return &DirectMatch{Empty: true}, true
 	}
 
