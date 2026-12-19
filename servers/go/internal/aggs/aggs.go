@@ -111,13 +111,7 @@ func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 			if !info.fielddata {
 				return
 			}
-			toks := []any{}
-			index := mapping.AnalysisIndex(h.Idx)
-			for _, v := range vals {
-				s, _ := jsonv.ScalarString(v)
-				toks = appendFielddataTerms(toks, index, info.analyzer, s)
-			}
-			if len(toks) > 0 {
+			if toks := fielddataTerms(h.Idx, info.analyzer, vals); len(toks) > 0 {
 				doc[field] = toks
 			} else {
 				delete(doc, field)

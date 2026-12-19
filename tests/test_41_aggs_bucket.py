@@ -1990,6 +1990,35 @@ def test_missing_agg_on_a_field_without_doc_values(client, exists_index, field, 
     assert _root(r)["reason"].startswith(reason)
 
 
+def test_missing_agg_on_text_with_fielddata(client):
+    # a text field's values are its analyzed terms: " " and "" have none
+    name = _make_index(client, {"properties": {"v": {"type": "text", "fielddata": True}}},
+                       [{"v": " "}, {"v": "hello"}, {"v": ""}, {}])
+    try:
+        assert _agg(client, name, {"missing": {"field": "v"}})["doc_count"] == 3
+    finally:
+        client.delete(f"/{name}")
+
+
+@pytest.mark.parametrize("object_first", [True, False])
+def test_missing_agg_on_an_object_in_one_index(client, object_first):
+    # each document is judged by its own index's mapping, whichever index
+    # sorts first
+    base = f"slopensearch-aggb-{uuid.uuid4().hex[:8]}"
+    first, second = (f"{base}-a", f"{base}-b")
+    objects = _make_index(client, {"properties": {"g": {"type": "keyword"}, "v": {"type": "object"}}},
+                          [{"g": "x", "v": {"x": 1}}], prefix=first if object_first else second)
+    keywords = _make_index(client, {"properties": {"g": {"type": "keyword"}, "v": {"type": "keyword"}}},
+                           [{"g": "x", "v": "one"}], prefix=second if object_first else first)
+    try:
+        target = f"{base}-*"
+        assert _agg(client, target, {"missing": {"field": "v"}})["doc_count"] == 1
+        res = _agg(client, target, {"terms": {"field": "g"}, "aggs": {"m": {"missing": {"field": "v"}}}})
+        assert [(b["key"], b["doc_count"], b["m"]["doc_count"]) for b in res["buckets"]] == [("x", 2, 1)]
+    finally:
+        client.delete(f"/{objects},{keywords}")
+
+
 # a null, [null], an empty list and no field are no value; [v, null] is v
 NULL_VALUES = {"k": ("a", "b"), "ip": ("10.0.0.1", "10.0.0.2"), "n": (1, 2)}
 NULL_DOCS = [{"g": "x", **{f: v for f, (v, _) in NULL_VALUES.items()}},

@@ -1749,6 +1749,8 @@ pub fn run_search(
             let typed = req.param("typed_keys").is_some_and(|value| value != "false");
             let mut tokens = HashSet::new();
             collect_tokens(query, &mut tokens);
+            let searched: Vec<&Index> = names.iter().filter_map(|n| store.indices.get(n)).collect();
+            crate::aggs::set_agg_indices(aggs, &searched);
             let out = if let Some((version, parts)) = aggregation_matches {
                 let matches = parts.iter().flatten();
                 let mut docs = Vec::with_capacity(total);
