@@ -170,6 +170,17 @@ func (h MultiHit) sortValue(field string, desc bool, mode string) (any, bool) {
 	}
 	if mapped {
 		ft, _ := def["type"].(string)
+		if ft == "boolean" {
+			// a boolean sorts as a long, 0 or 1
+			nums := make([]any, len(list))
+			for i, v := range list {
+				nums[i] = int64(0)
+				if b, _ := v.(bool); b {
+					nums[i] = int64(1)
+				}
+			}
+			list = nums
+		}
 		if ft == "ip" {
 			if len(list) == 1 {
 				if s, ok := jsonv.ScalarString(list[0]); ok {

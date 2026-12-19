@@ -500,6 +500,12 @@ pub(crate) fn source_sort_list(idx: &Index, id: &str, field: &str) -> Vec<Value>
 }
 
 pub(crate) fn convert_sort_scalar(sp: &SortSpec, ftype: &str, v: &Value) -> Value {
+    if ftype == "boolean" {
+        // a boolean sorts as a long, 0 or 1
+        if let Some(b) = v.as_bool().or_else(|| v.as_str().and_then(|s| s.parse().ok())) {
+            return json!(i64::from(b));
+        }
+    }
     if matches!(sp.numeric_type.as_deref(), Some("date_nanos")) && ftype != "date_nanos" {
         if let Some(ms) = integer_of(v) {
             return json!(ms * 1_000_000);
@@ -551,6 +557,7 @@ pub(crate) fn apply_sort_mode(sp: &SortSpec, ftype: &str, mut vals: Vec<Value>, 
     let numeric = matches!(
         ftype,
         "integer" | "short" | "byte" | "long" | "float" | "double" | "half_float" | "scaled_float" | "unsigned_long"
+            | "boolean"
     );
     let mode = sp
         .mode
@@ -584,7 +591,7 @@ pub(crate) fn apply_sort_mode(sp: &SortSpec, ftype: &str, mut vals: Vec<Value>, 
         }
         _ => nums[0],
     };
-    let integral = matches!(ftype, "integer" | "short" | "byte" | "long" | "unsigned_long");
+    let integral = matches!(ftype, "integer" | "short" | "byte" | "long" | "unsigned_long" | "boolean");
     Some(if integral {
         json!(out.round() as i64)
     } else if out.is_finite() {

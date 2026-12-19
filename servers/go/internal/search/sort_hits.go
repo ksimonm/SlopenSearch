@@ -3,6 +3,7 @@ package search
 import (
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 
@@ -20,7 +21,7 @@ func ValidateSortSpecs(specs []SortSpec, indices []*model.Index) *apierr.Error {
 		return err
 	}
 	if len(failed) > 0 {
-		return SortFailureError(specs, indices, failed)
+		return NewShardFailures(specs, indices, failed, nil).Error(indices)
 	}
 	return nil
 }
@@ -106,23 +107,61 @@ func sortShardFailure(sp SortSpec, idx *model.Index) *apierr.Error {
 	return nil
 }
 
-// SortFailureError is the error of a search whose sort fails on the indices
-// in failed. The failure is found in the can_match phase when there is more
-// than one shard and a field sort comes first, else in the query phase.
-func SortFailureError(specs []SortSpec, indices []*model.Index, failed []IndexFailure) *apierr.Error {
+// ShardFailures are the indices whose shards a search fails on before it
+// searches them: on its sort, or else on the rest of the request.
+type ShardFailures struct {
+	// All lists the failures as the search reports them: the query phase's
+	// then the can_match phase's, or with no can_match phase in index order
+	All []IndexFailure
+	// Sort are the sort's failures; CanMatch, whether a can_match phase finds
+	// them before the query phase runs (more than one shard, a field sort
+	// first)
+	Sort     []IndexFailure
+	CanMatch bool
+}
+
+// NewShardFailures gives the failures of a search sorted by specs over
+// indices: sort, the indices its sort fails on, and other, the indices that
+// fail the rest of the request (none of them in sort).
+func NewShardFailures(specs []SortSpec, indices []*model.Index, sort, other []IndexFailure) ShardFailures {
 	shards := 0
 	for _, idx := range indices {
 		shards += idx.NumShards()
 	}
-	phase := "query"
+	f := ShardFailures{Sort: sort}
 	if shards > 1 && len(specs) > 0 {
 		switch specs[0].Field {
 		case "_score", "_geo_distance", "_script":
 		default:
-			phase = "can_match"
+			f.CanMatch = true
 		}
 	}
-	return IndexFailuresError(indices, failed, phase)
+	if f.CanMatch {
+		f.All = append(append([]IndexFailure{}, other...), sort...)
+		return f
+	}
+	for _, idx := range indices {
+		for _, x := range [][]IndexFailure{sort, other} {
+			if i := slices.IndexFunc(x, func(x IndexFailure) bool { return x.Index == idx }); i >= 0 {
+				f.All = append(f.All, x[i])
+			}
+		}
+	}
+	return f
+}
+
+// Error is the error of the search when it cannot go on without the failed
+// indices: every index failed, or allow_partial_search_results is false. A
+// can_match phase that finds a failure fails the search on its own.
+func (f ShardFailures) Error(indices []*model.Index) *apierr.Error {
+	if f.CanMatch && len(f.Sort) > 0 && len(f.All) < len(indices) {
+		return IndexFailuresError(indices, f.Sort, "can_match")
+	}
+	phase := "query"
+	if f.CanMatch && len(f.Sort) == len(f.All) {
+		phase = "can_match"
+	}
+	return IndexFailuresError(indices, f.All, phase)
 }
 
 // CanStreamTopSort reports whether specs can be collected incrementally in a

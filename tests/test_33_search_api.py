@@ -1080,6 +1080,114 @@ def test_sort_mode_avg_on_numeric_and_date_fields(client, corpus, field):
     assert res["hits"]["total"]["value"] == len(DOCS)
 
 
+def _sort_agg_index(client, index_factory, n, tag):
+    # one document, its tag the index's name
+    name = index_factory(settings=SINGLE, mappings={"properties": {"n": {"type": n}, "tag": {"type": tag}}})
+    _bulk_ids(client, name, {"1": {"n": 1, "tag": name}})
+    return name
+
+
+SORT_N_TERMS_TAG = {"sort": [{"n": "asc"}], "aggs": {"t": {"terms": {"field": "tag"}}}}
+
+
+@pytest.mark.parametrize("size", [10, 0])
+def test_sort_failure_leaves_the_index_out_of_aggregations(client, index_factory, size):
+    good = _sort_agg_index(client, index_factory, "long", "keyword")
+    bad = _sort_agg_index(client, index_factory, "text", "keyword")
+    res = _s(client, f"{good},{bad}", {**SORT_N_TERMS_TAG, "size": size})
+    assert [f["index"] for f in res["_shards"]["failures"]] == [bad]
+    assert res["hits"]["total"]["value"] == 1
+    assert [(b["key"], b["doc_count"]) for b in res["aggregations"]["t"]["buckets"]] == [(good, 1)]
+
+
+def test_sort_and_aggregation_failures_on_different_indices(client, index_factory):
+    # the sort fails on one index and the aggregation on the other: both are
+    # reported, and the search fails in the query phase
+    sort_fails = _sort_agg_index(client, index_factory, "text", "keyword")
+    agg_fails = _sort_agg_index(client, index_factory, "long", "text")
+    err = _err(_search(client, f"{sort_fails},{agg_fails}", SORT_N_TERMS_TAG), 400, "search_phase_execution_exception")
+    assert err["reason"] == "all shards failed"
+    assert err["phase"] == "query"
+    assert sorted(f["index"] for f in err["failed_shards"]) == sorted([sort_fails, agg_fails])
+    assert all(f["reason"]["reason"].startswith(TEXT_SORT_REASON) for f in err["failed_shards"])
+
+
+def test_sort_failure_reported_over_an_aggregation_failure(client, index_factory):
+    # an index that fails both reports the sort, which its shard builds first
+    name = index_factory(settings=SINGLE, mappings={"properties": {"n": {"type": "text"},
+                                                                  "k": {"type": "keyword", "doc_values": False}}})
+    _bulk_ids(client, name, {"1": {"n": "1", "k": "x"}})
+    err = _err(_search(client, name, {"sort": [{"n": "asc"}], "aggs": {"t": {"terms": {"field": "k"}}}}), 400,
+               "search_phase_execution_exception")
+    assert _root_reason(err).startswith(TEXT_SORT_REASON)
+
+
+def test_sort_and_aggregation_failures_with_an_index_left(client, index_factory):
+    sort_fails = _sort_agg_index(client, index_factory, "text", "keyword")
+    agg_fails = _sort_agg_index(client, index_factory, "long", "text")
+    good = _sort_agg_index(client, index_factory, "long", "keyword")
+    target = f"{sort_fails},{agg_fails},{good}"
+    res = _s(client, target, SORT_N_TERMS_TAG)
+    assert sorted(f["index"] for f in res["_shards"]["failures"]) == sorted([sort_fails, agg_fails])
+    assert [h["_index"] for h in res["hits"]["hits"]] == [good]
+    assert [b["key"] for b in res["aggregations"]["t"]["buckets"]] == [good]
+    # without partial results, the can_match phase that checks the sort fails
+    # the search before the aggregations run
+    err = _err(_search(client, target, SORT_N_TERMS_TAG, allow_partial_search_results="false"), 400,
+               "search_phase_execution_exception")
+    assert (err["reason"], err["phase"]) == ("Partial shards failure", "can_match")
+    assert [f["index"] for f in err["failed_shards"]] == [sort_fails]
+    # sorted first by score there is no can_match phase: the query phase
+    # finds both
+    err = _err(_search(client, target, {**SORT_N_TERMS_TAG, "sort": ["_score", {"n": "asc"}]},
+                       allow_partial_search_results="false"), 400, "search_phase_execution_exception")
+    assert (err["reason"], err["phase"]) == ("Partial shards failure", "query")
+    assert sorted(f["index"] for f in err["failed_shards"]) == sorted([sort_fails, agg_fails])
+
+
+@pytest.fixture(scope="module")
+def flags(client):
+    name = f"search-api-flags-{uuid.uuid4().hex[:8]}"
+    r = client.put(f"/{name}", json={"settings": SINGLE, "mappings": {"properties": {"flag": {"type": "boolean"}}}})
+    assert r.status_code == 200, r.text
+    _bulk_ids(client, name, {"0": {"flag": False}, "1": {"flag": [True, False]}, "2": {"flag": True}})
+    yield name
+    client.delete(f"/{name}")
+
+
+@pytest.mark.parametrize("mode,values", [
+    (None, [0, 0, 1]),
+    ("min", [0, 0, 1]),
+    ("max", [0, 1, 1]),
+    ("avg", [0, 1, 1]),
+    ("sum", [0, 1, 1]),
+    ("median", [0, 1, 1]),
+])
+def test_sort_on_boolean_gives_numbers(client, flags, mode, values):
+    # a boolean sorts as a long, 0 or 1; the average and median round
+    spec = {"order": "asc", **({"mode": mode} if mode else {})}
+    res = _s(client, flags, {"sort": [{"flag": spec}, {"_id": "asc"}]})
+    # as JSON, since False == 0 in Python
+    assert json.dumps([(h["_id"], h["sort"][0]) for h in res["hits"]["hits"]]) == json.dumps(list(zip(["0", "1", "2"], values)))
+
+
+@pytest.mark.parametrize("after,ids", [(1, ["2"]), ("0", ["1", "2"]), (True, None), ("true", None)])
+def test_search_after_on_boolean_sort(client, flags, after, ids):
+    r = _search(client, flags, {"sort": [{"flag": "asc"}, {"_id": "asc"}], "search_after": [after, "0"]})
+    if ids is None:
+        err = _err(r, 400, "search_phase_execution_exception")
+        assert _root_reason(err) == "Failed to parse search_after value for field [flag]."
+    else:
+        assert [h["_id"] for h in _ok(r)["hits"]["hits"]] == ids
+
+
+@pytest.mark.parametrize("after", [True, False])
+def test_search_after_boolean_on_a_number_sort(client, corpus, after):
+    err = _err(_search(client, corpus, {"sort": [{"n": "asc"}], "search_after": [after]}), 400,
+               "search_phase_execution_exception")
+    assert _root_reason(err) == "Failed to parse search_after value for field [n]."
+
+
 @pytest.mark.parametrize("path,reason", [
     ("obj", "failed to create query: [nested] nested object under path [obj] is not of nested type"),
     ("tag", "failed to create query: [nested] failed to find nested object under path [tag]"),

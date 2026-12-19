@@ -652,12 +652,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			if afterValid && hasAfterPre {
 				for i, sp := range specs {
 					if def, ok := mapping.FieldDef(indices[0], sp.Field); ok {
-						ft, _ := def["type"].(string)
-						if mapping.IsNumericType(ft) && ft != "date" && ft != "date_nanos" {
-							if _, conv := jsonv.ToFloat(afterPre[i]); !conv {
-								afterValid = false
-								break
-							}
+						if ft, _ := def["type"].(string); !searchAfterValueParses(ft, afterPre[i]) {
+							afterValid = false
+							break
 						}
 					}
 				}
@@ -850,23 +847,31 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
-	// Aggregations use only shards whose index supplies the required field data.
-	aggFailedShards := 0
-	var aggShardFailures []any
-	if hasAggs && len(indices) > 0 {
-		var failed []search.IndexFailure
-		for _, idx := range indices {
-			if reason := aggs.FielddataFailureReason(aggSpec, idx, len(indices) > 1); reason != "" {
-				failed = append(failed, search.IndexFailure{Index: idx,
-					Cause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
-			}
+	// a shard fails on the search's sort, or else its aggregations, before
+	// it is searched; over several indices the search goes on without them
+	failedShards := 0
+	var shardFailures []any
+	if len(indices) > 0 {
+		specs := preSortSpecs
+		if topSort == nil {
+			// a sort that does not parse fails the search below
+			specs, _ = search.ParseSortSpecs(body["sort"], urlQuery.Get("sort"))
 		}
-		if len(failed) > 0 {
-			if len(failed) == len(indices) || !allowPartialResults(urlQuery) {
-				writeError(w, search.IndexFailuresError(indices, failed, "query"))
+		var aggFailures map[string]any
+		if hasAggs {
+			aggFailures = aggSpec
+		}
+		failures, ferr := searchShardFailures(specs, aggFailures, indices)
+		if ferr != nil {
+			writeError(w, ferr)
+			return
+		}
+		if len(failures.All) > 0 {
+			if len(failures.All) == len(indices) || !allowPartialResults(urlQuery) {
+				writeError(w, failures.Error(indices))
 				return
 			}
-			indices, aggFailedShards, aggShardFailures = withoutFailedIndices(indices, failed, aggFailedShards, aggShardFailures)
+			indices, failedShards, shardFailures = withoutFailedIndices(indices, failures.All)
 		}
 	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
@@ -1319,16 +1324,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 	}
-	hasScoreSort := false
-	allScoreSort := len(searchSortSpecs) > 0
-	for _, sp := range searchSortSpecs {
-		if sp.Field == "_score" {
-			hasScoreSort = true
-		} else {
-			allScoreSort = false
-		}
-	}
-	sortedByField := len(searchSortSpecs) > 0 && (!allScoreSort || !searchSortSpecs[0].Desc)
+	hasScoreSort := slices.ContainsFunc(searchSortSpecs, func(sp search.SortSpec) bool { return sp.Field == "_score" })
+	sortedByField := sortsByField(searchSortSpecs)
 	for _, sp := range searchSortSpecs {
 		if sp.Field == "_shard_doc" && pitCtx == nil {
 			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
@@ -1364,15 +1361,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				if !ok {
 					continue
 				}
-				ft, _ := def["type"].(string)
-				if mapping.IsNumericType(ft) && ft != "date" && ft != "date_nanos" {
-					if _, conv := jsonv.ToFloat(after[i]); !conv {
-						reason := "Failed to parse search_after value for field [" + sp.Field + "]."
-						writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-							Reason: reason, Phase: "query",
-							RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
-						return
-					}
+				if ft, _ := def["type"].(string); !searchAfterValueParses(ft, after[i]) {
+					reason := "Failed to parse search_after value for field [" + sp.Field + "]."
+					writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
+						Reason: reason, Phase: "query",
+						RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
+					return
 				}
 			}
 		}
@@ -1384,31 +1378,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 	}
-	shards += aggFailedShards
-	failedShards := aggFailedShards
-	shardFailures := aggShardFailures
-	// with no index to search there is no shard for a sort to fail on
-	if sortedByField && len(indices) > 0 {
-		failed, kerr := search.SortFailures(searchSortSpecs, indices)
-		if kerr != nil {
-			writeError(w, kerr)
-			return
-		}
-		if len(failed) > 0 {
-			if len(failed) == len(indices) || !allowPartialResults(urlQuery) {
-				writeError(w, search.SortFailureError(searchSortSpecs, indices, failed))
-				return
-			}
-			indices, failedShards, shardFailures = withoutFailedIndices(indices, failed, failedShards, shardFailures)
-			kept := matched[:0]
-			for _, h := range matched {
-				if slices.Contains(indices, h.Idx) {
-					kept = append(kept, h)
-				}
-			}
-			matched = kept
-		}
-	}
+	shards += failedShards
 	if sliceMax > 0 {
 		kept := matched[:0]
 		for _, h := range matched {
@@ -2320,20 +2290,70 @@ func allowPartialResults(urlQuery url.Values) bool {
 	return urlQuery.Get("allow_partial_search_results") != "false"
 }
 
+// searchShardFailures finds the indices a search fails on before it searches
+// them: those its sort fails on, when it sorts by a field, and of the rest
+// those its aggregations fail on (aggSpec, nil without any).
+func searchShardFailures(specs []search.SortSpec, aggSpec map[string]any, indices []*model.Index) (search.ShardFailures, *apierr.Error) {
+	var sortFailed, aggFailed []search.IndexFailure
+	if sortsByField(specs) {
+		var err *apierr.Error
+		if sortFailed, err = search.SortFailures(specs, indices); err != nil {
+			return search.ShardFailures{}, err
+		}
+	}
+	if aggSpec != nil {
+		for _, idx := range indices {
+			if slices.ContainsFunc(sortFailed, func(f search.IndexFailure) bool { return f.Index == idx }) {
+				continue
+			}
+			if reason := aggs.FielddataFailureReason(aggSpec, idx, len(indices) > 1); reason != "" {
+				aggFailed = append(aggFailed, search.IndexFailure{Index: idx,
+					Cause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
+			}
+		}
+	}
+	return search.NewShardFailures(specs, indices, sortFailed, aggFailed), nil
+}
+
+// searchAfterValueParses reports whether a search_after value parses for a
+// sort on a field of type ft: a number field, booleans included, takes a
+// number or a string holding one, never true or false.
+func searchAfterValueParses(ft string, v any) bool {
+	if ft != "boolean" && (!mapping.IsNumericType(ft) || ft == "date" || ft == "date_nanos") {
+		return true
+	}
+	if _, isBool := v.(bool); isBool {
+		return false
+	}
+	_, ok := jsonv.ToFloat(v)
+	return ok
+}
+
+// sortsByField reports whether a sort orders hits by more than their score.
+func sortsByField(specs []search.SortSpec) bool {
+	for _, sp := range specs {
+		if sp.Field != "_score" {
+			return true
+		}
+	}
+	return len(specs) > 0 && !specs[0].Desc
+}
+
 // withoutFailedIndices drops the indices whose shards failed from a search
-// that goes on with the rest, adding their shards to the failures it reports.
-func withoutFailedIndices(indices []*model.Index, failed []search.IndexFailure, failedShards int, failures []any) ([]*model.Index, int, []any) {
+// that goes on with the rest, giving their shards and the failures to report.
+func withoutFailedIndices(indices []*model.Index, failed []search.IndexFailure) ([]*model.Index, int, []any) {
 	kept := make([]*model.Index, 0, len(indices))
 	for _, idx := range indices {
 		if !slices.ContainsFunc(failed, func(f search.IndexFailure) bool { return f.Index == idx }) {
 			kept = append(kept, idx)
 		}
 	}
+	shards, failures := 0, make([]any, 0, len(failed))
 	for _, f := range failed {
-		failedShards += f.Index.NumShards()
+		shards += f.Index.NumShards()
 		failures = append(failures, search.IndexFailureObject(f))
 	}
-	return kept, failedShards, failures
+	return kept, shards, failures
 }
 
 func writeQueryShardError(w http.ResponseWriter, idx *model.Index, cause *apierr.Error) {

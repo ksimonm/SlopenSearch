@@ -383,30 +383,20 @@ pub fn run_search(
         .iter()
         .rfind(|(key, _)| matches!(key.as_str(), "aggs" | "aggregations"))
         .and_then(|(_, value)| value.as_object());
-    // Aggregations use only shards whose index supplies the required field data.
-    let mut agg_failures: Vec<(String, ApiError)> = Vec::new();
-    let agg_kept_names: Vec<String>;
-    let names: &[String] = match agg_section {
-        Some(aggs) => {
-            let mut kept = Vec::new();
-            for n in names {
-                let idx = &store.indices[n];
-                match crate::aggs::fielddata_failure_reason(aggs, idx, names.len() > 1) {
-                    Some(reason) => agg_failures.push((n.clone(), ApiError::new("illegal_argument_exception", &reason, 400))),
-                    None => kept.push(n.clone()),
-                }
-            }
-            if !agg_failures.is_empty() {
-                if kept.is_empty() || !allow_partial_results(req) {
-                    return Err(index_failures_error(store, names, &agg_failures, "query"));
-                }
-                agg_kept_names = kept;
-                &agg_kept_names
-            } else {
-                names
-            }
+    // a shard fails on the search's sort, or else its aggregations, before
+    // it is searched; over several indices the search goes on without them
+    // (a sort that does not parse fails the search below)
+    let early_specs = crate::search::sort::parse_sort_specs_at(bodym.get("sort"), None).unwrap_or_default();
+    let failures = shard_failures(store, names, &early_specs, agg_section);
+    let kept_names: Vec<String>;
+    let names: &[String] = if failures.all.is_empty() {
+        names
+    } else {
+        if failures.all.len() == names.len() || !allow_partial_results(req) {
+            return Err(failures.error(store, names));
         }
-        _ => names,
+        kept_names = names.iter().filter(|n| !failures.all.iter().any(|(f, _)| f == *n)).cloned().collect();
+        &kept_names
     };
     let simple_aggs = names.len() == 1
         && agg_section.is_some_and(|aggs| crate::aggs::simple_agg_tree(aggs, &store.indices[&names[0]]));
@@ -841,7 +831,7 @@ pub fn run_search(
         }
         matched = kept;
     }
-    let mut total = total_matches.unwrap_or(matched.len() + unretained_sort_hits);
+    let total = total_matches.unwrap_or(matched.len() + unretained_sort_hits);
 
     let collapse_cfg = bodym.get("collapse").and_then(|v| v.as_object()).cloned();
     if let Some(c) = &collapse_cfg {
@@ -926,25 +916,6 @@ pub fn run_search(
             "illegal_argument_exception",
             "Cannot use [sort] option in conjunction with [rescore].",
         ));
-    }
-    // each index the sort fails on, with the exception its shards fail with:
-    // the first sort, in order, that does not build there
-    let mut failed_sort: Vec<(String, ApiError)> = Vec::new();
-    if !specs.is_empty() && !names.is_empty() {
-        for n in names {
-            if let Some(e) = specs.iter().find_map(|sp| sort_index_failure(&store.indices[n], sp)) {
-                failed_sort.push((n.clone(), e));
-            }
-        }
-        if !failed_sort.is_empty() {
-            if failed_sort.len() == names.len() || !allow_partial_results(req) {
-                return Err(sort_failure_error(store, names, &specs, &failed_sort));
-            }
-        }
-    }
-    if !failed_sort.is_empty() {
-        matched.retain(|h| !failed_sort.iter().any(|(f, _)| f == h.idx_name));
-        total = matched.len();
     }
     if !specs.is_empty() {
         let mut keyed: Vec<(Vec<(bool, Value)> , MultiHit)> = Vec::with_capacity(matched.len());
@@ -1038,7 +1009,8 @@ pub fn run_search(
                         .map(|t| t.to_string())
                 })
                 .unwrap_or_default();
-            let numeric = matches!(ftype.as_str(), "integer" | "short" | "byte" | "long" | "float" | "double" | "half_float" | "scaled_float" | "unsigned_long");
+            // a boolean sorts as a long
+            let numeric = matches!(ftype.as_str(), "integer" | "short" | "byte" | "long" | "float" | "double" | "half_float" | "scaled_float" | "unsigned_long" | "boolean");
             if !sort_after_valid(sp, &after[i], numeric) {
                 return Err(sort_shard_error(
                     "illegal_argument_exception",
@@ -1583,7 +1555,7 @@ pub fn run_search(
     if let Some(te) = terminated_early {
         resp.insert("terminated_early".to_string(), json!(te));
     }
-    if failed_sort.is_empty() && agg_failures.is_empty() {
+    if failures.all.is_empty() {
         let (tot_sh, suc_sh) = if snap.multi_node && pref_raw == "_only_local" {
             let mut local_cnt = 0i64;
             for n in names {
@@ -1607,15 +1579,9 @@ pub fn run_search(
             json!({"total": tot_sh, "successful": suc_sh, "skipped": 0, "failed": 0}),
         );
     } else {
-        let failures: Vec<Value> =
-            agg_failures.iter().chain(&failed_sort).map(|(n, e)| index_failure_object(store, n, e)).collect();
-        let index_shards = |failed: &[(String, ApiError)]| -> i64 {
-            failed.iter().map(|(n, _)| store.indices[n].num_shards() as i64).sum()
-        };
-        let agg_failed = index_shards(&agg_failures);
-        let sort_failed = index_shards(&failed_sort);
-        let shards = shards + agg_failed;
-        let failed = sort_failed + agg_failed;
+        let listed: Vec<Value> = failures.all.iter().map(|(n, e)| index_failure_object(store, n, e)).collect();
+        let failed: i64 = failures.all.iter().map(|(n, _)| store.indices[n].num_shards() as i64).sum();
+        let shards = shards + failed;
         resp.insert(
             "_shards".to_string(),
             json!({
@@ -1623,7 +1589,7 @@ pub fn run_search(
                 "successful": shards - failed,
                 "skipped": 0,
                 "failed": failed,
-                "failures": failures
+                "failures": listed
             }),
         );
     }
@@ -4346,11 +4312,52 @@ fn index_failures_error(store: &Store, names: &[String], failed: &[(String, ApiE
     err
 }
 
-/// The error of a search whose sort fails on the indices in `failed`. The
-/// failure is found in the can_match phase when there is more than one shard
-/// and a field sort comes first, else in the query phase.
-fn sort_failure_error(store: &Store, names: &[String], specs: &[SortSpec], failed: &[(String, ApiError)]) -> ApiError {
+/// The indices whose shards a search fails on before it searches them: on
+/// its sort, or else its aggregations.
+struct ShardFailures {
+    /// The failures as the search reports them: the query phase's, then the
+    /// sort's that a can_match phase finds first; with no can_match phase,
+    /// in index order.
+    all: Vec<(String, ApiError)>,
+    /// How many failures, at the end of `all`, the can_match phase found.
+    can_match: usize,
+}
+
+impl ShardFailures {
+    /// The error of the search when it cannot go on without the failed
+    /// indices: every index failed, or allow_partial_search_results is false.
+    /// A can_match phase that finds a failure fails the search on its own.
+    fn error(&self, store: &Store, names: &[String]) -> ApiError {
+        if self.can_match > 0 && self.all.len() < names.len() {
+            return index_failures_error(store, names, &self.all[self.all.len() - self.can_match..], "can_match");
+        }
+        let phase = if self.can_match > 0 && self.can_match == self.all.len() { "can_match" } else { "query" };
+        index_failures_error(store, names, &self.all, phase)
+    }
+}
+
+/// The indices a search sorted by `specs` fails on before it searches them:
+/// those its sort fails on (the first sort, in order, that does not build
+/// there) and of the rest those its aggregations fail on. A can_match phase,
+/// which runs when there is more than one shard and a field sort comes first,
+/// finds the sort failures before the query phase finds the rest.
+fn shard_failures(store: &Store, names: &[String], specs: &[SortSpec], aggs: Option<&Map<String, Value>>) -> ShardFailures {
+    let (mut sort, mut other) = (Vec::new(), Vec::new());
+    for n in names {
+        let idx = &store.indices[n];
+        if let Some(e) = specs.iter().find_map(|sp| sort_index_failure(idx, sp)) {
+            sort.push((n.clone(), e));
+        } else if let Some(reason) = aggs.and_then(|a| crate::aggs::fielddata_failure_reason(a, idx, names.len() > 1)) {
+            other.push((n.clone(), ApiError::new("illegal_argument_exception", &reason, 400)));
+        }
+    }
     let shards: usize = names.iter().map(|n| store.indices[n].num_shards() as usize).sum();
-    let can_match = shards > 1 && specs.first().is_some_and(|sp| sp.kind != 1 && sp.kind != 5 && sp.kind != 6);
-    index_failures_error(store, names, failed, if can_match { "can_match" } else { "query" })
+    if shards > 1 && specs.first().is_some_and(|sp| sp.kind != 1 && sp.kind != 5 && sp.kind != 6) {
+        let can_match = sort.len();
+        other.extend(sort);
+        return ShardFailures { all: other, can_match };
+    }
+    let mut all: Vec<_> = sort.into_iter().chain(other).collect();
+    all.sort_by_key(|(n, _)| names.iter().position(|x| x == n));
+    ShardFailures { all, can_match: 0 }
 }
