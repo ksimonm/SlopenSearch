@@ -9,7 +9,10 @@ use crate::http::Req;
 // ----------------------------------------------------------- refresh/flush
 
 pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -237,7 +240,10 @@ pub fn handle_stats_api(store: &mut Store, req: &Req, spec: &str, metrics: &str)
             )))
         }
     }
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -339,7 +345,10 @@ pub fn handle_stats_api(store: &mut Store, req: &Req, spec: &str, metrics: &str)
 // --------------------------------------------------------------- segments
 
 pub fn handle_segments_api(store: &mut Store, req: &Req, spec: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -392,7 +401,10 @@ pub fn handle_recovery_api(store: &mut Store, req: &Req, spec: &str) -> Response
     if req.bool_param("active_only") {
         return json_response(200, json!({}));
     }
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -453,7 +465,10 @@ pub fn handle_shard_stores_api(store: &mut Store, req: &Req, spec: &str) -> Resp
             }
         }
     }
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -429,27 +430,137 @@ type specOpts struct {
 
 func defaultExpand() map[string]bool { return map[string]bool{"open": true} }
 
-func parseExpandWildcards(v string, def map[string]bool) (map[string]bool, *apierr.Error) {
-	if v == "" {
-		return def, nil
-	}
-	if v == "none" {
-		return map[string]bool{}, nil
+// parseExpandWildcards applies the states of an expand_wildcards value in
+// order, as OpenSearch does: "none" clears them and "all" sets every one, so
+// an empty value expands nothing. The value splits on commas as Java's
+// String.split does, dropping trailing empty entries; any other empty or
+// unknown entry is refused. An absent parameter is the caller's default.
+func parseExpandWildcards(v string) (map[string]bool, *apierr.Error) {
+	parts := strings.Split(v, ",")
+	for len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
 	}
 	out := map[string]bool{}
-	for _, p := range strings.Split(v, ",") {
-		p = strings.TrimSpace(p)
+	for _, p := range parts {
 		switch p {
 		case "open", "closed", "hidden":
 			out[p] = true
+		case "none":
+			clear(out)
 		case "all":
-			return map[string]bool{"open": true, "closed": true, "hidden": true}, nil
-		case "":
+			out["open"], out["closed"], out["hidden"] = true, true, true
 		default:
 			return nil, apierr.BadRequest("No valid expand wildcard value [" + p + "]")
 		}
 	}
 	return out, nil
+}
+
+// expandWildcardsValue reads an expand_wildcards option given as a JSON value
+// (an msearch header's) as OpenSearch does, as the URL parameter it stands
+// for. A string splits on commas; each entry of a list is one state. A null
+// is no value (the default).
+func expandWildcardsValue(v any) (string, bool, *apierr.Error) {
+	switch t := v.(type) {
+	case nil:
+		return "", false, nil
+	case []any:
+		parts := make([]string, 0, len(t))
+		for _, e := range t {
+			p := javaString(e)
+			switch p {
+			case "open", "closed", "hidden", "none", "all":
+			default:
+				return "", true, apierr.BadRequest("No valid expand wildcard value [" + p + "]")
+			}
+			parts = append(parts, p)
+		}
+		return strings.Join(parts, ","), true, nil
+	}
+	p := javaString(v)
+	if _, err := parseExpandWildcards(p); err != nil {
+		return "", true, err
+	}
+	return p, true, nil
+}
+
+// javaString is a JSON value as Java's toString prints it: a list as
+// "[a, b]", its strings unquoted.
+func javaString(v any) string {
+	if t, ok := v.([]any); ok {
+		parts := make([]string, 0, len(t))
+		for _, e := range t {
+			parts = append(parts, javaString(e))
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	s, _ := jsonv.ToString(v)
+	return s
+}
+
+// flagValue reads a boolean option, a URL parameter or a JSON value: true or
+// false. A null, and with emptyDefault an empty or blank string, is no value
+// (the default). shown is a refused value as OpenSearch prints it.
+func flagValue(v any, emptyDefault bool) (val *bool, shown string, ok bool) {
+	switch t := v.(type) {
+	case nil:
+		return nil, "", true
+	case bool:
+		return &t, "", true
+	case string:
+		switch {
+		case t == "true", t == "false":
+			b := t == "true"
+			return &b, "", true
+		case strings.TrimSpace(t) == "" && emptyDefault:
+			return nil, "", true
+		}
+	}
+	return nil, javaString(v), false
+}
+
+// errNotBoolean is OpenSearch's error for a boolean option that is not one.
+func errNotBoolean(key, shown string) *apierr.Error {
+	return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+		Reason: "Could not convert [" + key + "] to boolean",
+		CausedBy: &apierr.Error{Type: "illegal_argument_exception",
+			Reason: "Failed to parse value [" + shown + "] as only [true] or [false] are allowed."}}
+}
+
+// paramAsInt reads an integer URL parameter as OpenSearch does, with Java's
+// Integer.parseInt: an optional sign and digits that fit an int.
+func paramAsInt(q url.Values, key string) (n int, present bool, err *apierr.Error) {
+	vs, ok := q[key]
+	if !ok || len(vs) == 0 {
+		return 0, false, nil
+	}
+	v, perr := strconv.ParseInt(vs[0], 10, 32)
+	if perr != nil {
+		return 0, true, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+			Reason: "Failed to parse int parameter [" + key + "] with value [" + vs[0] + "]",
+			CausedBy: &apierr.Error{Type: "number_format_exception",
+				Reason: "For input string: \"" + vs[0] + "\""}}
+	}
+	return int(v), true, nil
+}
+
+// paramAsBoolean reads a boolean URL parameter as OpenSearch's
+// RestRequest.paramAsBoolean does: an empty value is true, a blank one the
+// default.
+func paramAsBoolean(q url.Values, key string, def bool) (bool, *apierr.Error) {
+	vs, ok := q[key]
+	if !ok || len(vs) == 0 {
+		return def, nil
+	}
+	switch {
+	case vs[0] == "":
+		return true, nil
+	case strings.TrimSpace(vs[0]) == "":
+		return def, nil
+	case vs[0] == "true" || vs[0] == "false":
+		return vs[0] == "true", nil
+	}
+	return def, apierr.BadRequest("Failed to parse value [" + vs[0] + "] as only [true] or [false] are allowed.")
 }
 
 func acceptClass(idx *model.Index, expand map[string]bool) bool {
@@ -567,10 +678,9 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 				}
 			}
 		}
+		// a wildcard that matches nothing fails with allow_no_indices=false
+		// even when ignore_unavailable is set
 		if apiErr2 != nil {
-			if o.ignoreUnavailable {
-				continue
-			}
 			return nil, apiErr2
 		}
 		if o.closedError {
@@ -604,21 +714,36 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 	return out, nil
 }
 
-func (s *Server) parseResolveParams(r *http.Request, o specOpts) specOpts {
+// parseResolveParams reads a request's index options over o's, refusing one
+// that is not one as OpenSearch does.
+func (s *Server) parseResolveParams(r *http.Request, o specOpts) (specOpts, *apierr.Error) {
 	q := r.URL.Query()
 	if v, ok := q["expand_wildcards"]; ok && len(v) > 0 {
-		if set, err := parseExpandWildcards(v[0], nil); err == nil {
-			o.expand = set
+		set, err := parseExpandWildcards(v[0])
+		if err != nil {
+			return o, err
+		}
+		o.expand = set
+	}
+	for _, key := range []string{"ignore_unavailable", "allow_no_indices"} {
+		v, ok := q[key]
+		if !ok || len(v) == 0 {
+			continue
+		}
+		b, shown, valid := flagValue(v[0], true)
+		if !valid {
+			return o, errNotBoolean(key, shown)
+		}
+		if b == nil {
+			continue
+		}
+		if key == "allow_no_indices" {
+			o.allowNoIndices = b
+		} else {
+			o.ignoreUnavailable = *b
 		}
 	}
-	if v, ok := q["allow_no_indices"]; ok && len(v) > 0 {
-		b := v[0] == "" || v[0] == "true"
-		o.allowNoIndices = &b
-	}
-	if v, ok := q["ignore_unavailable"]; ok && len(v) > 0 {
-		o.ignoreUnavailable = v[0] == "" || v[0] == "true"
-	}
-	return o
+	return o, nil
 }
 
 // ------------------------------------------------------------ create / index
@@ -1074,7 +1199,11 @@ func validateMappingFull(mappings map[string]any) *apierr.Error {
 
 func (s *Server) getIndexMeta(w http.ResponseWriter, r *http.Request, spec string) {
 	defer s.lockAllIndicesRead()()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
@@ -1122,7 +1251,11 @@ func (s *Server) getIndexMeta(w http.ResponseWriter, r *http.Request, spec strin
 func (s *Server) deleteIndices(w http.ResponseWriter, r *http.Request, spec string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := s.parseResolveParams(r, specOpts{rejectAlias: true})
+	o, optErr := s.parseResolveParams(r, specOpts{rejectAlias: true})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
@@ -1165,7 +1298,11 @@ func indexBlockError(idx *model.Index, block string, code int, status int) *apie
 
 func (s *Server) getSettingsAPI(w http.ResponseWriter, r *http.Request, spec, filter string) {
 	defer s.lockAllIndicesRead()()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
@@ -1206,7 +1343,11 @@ func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec str
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	if o.allowNoIndices == nil {
 		f := false
 		o.allowNoIndices = &f
@@ -1389,7 +1530,11 @@ func (s *Server) putBlockAPI(w http.ResponseWriter, r *http.Request, indexSpec, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(indexSpec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)

@@ -18,11 +18,14 @@ func (s *Server) handleResolveIndex(w http.ResponseWriter, r *http.Request, spec
 		return
 	}
 	defer s.lockAllIndicesRead()()
-	expand := defaultExpand()
-	if v := r.URL.Query().Get("expand_wildcards"); v != "" {
-		if set, err := parseExpandWildcards(v, nil); err == nil {
-			expand = set
-		}
+	o, apiErr := s.parseResolveParams(r, specOpts{})
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	expand := o.expand
+	if expand == nil {
+		expand = defaultExpand()
 	}
 
 	seenIdx := map[string]bool{}

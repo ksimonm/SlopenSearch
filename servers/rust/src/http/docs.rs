@@ -2223,13 +2223,16 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
                 .map(|x| x.to_string())
                 .collect()
         });
-    let o = parse_resolve_params(
+    let o = match parse_resolve_params(
         req,
         ResolveOpts2 {
             closed_error: true,
             ..Default::default()
         },
-    );
+    ) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),

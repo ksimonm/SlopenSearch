@@ -205,40 +205,114 @@ pub fn default_expand() -> HashMap<String, bool> {
     m
 }
 
-pub fn parse_expand_wildcards(
-    v: &str,
-    def: Option<HashMap<String, bool>>,
-) -> Result<HashMap<String, bool>, ApiError> {
-    if v.is_empty() {
-        return Ok(def.unwrap_or_else(default_expand));
-    }
-    if v == "none" {
-        return Ok(HashMap::new());
+/// Applies the states of an expand_wildcards value in order, as OpenSearch
+/// does: "none" clears them and "all" sets every one, so an empty value
+/// expands nothing. The value splits on commas as Java's String.split does,
+/// dropping trailing empty entries; any other empty or unknown entry is
+/// refused. An absent parameter is the caller's default.
+pub fn parse_expand_wildcards(v: &str) -> Result<HashMap<String, bool>, ApiError> {
+    let mut parts: Vec<&str> = v.split(',').collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
     }
     let mut out = HashMap::new();
-    for p in v.split(',') {
-        let p = p.trim();
+    for p in parts {
         match p {
             "open" | "closed" | "hidden" => {
                 out.insert(p.to_string(), true);
             }
+            "none" => out.clear(),
             "all" => {
-                let mut m = HashMap::new();
-                m.insert("open".to_string(), true);
-                m.insert("closed".to_string(), true);
-                m.insert("hidden".to_string(), true);
-                return Ok(m);
+                for s in ["open", "closed", "hidden"] {
+                    out.insert(s.to_string(), true);
+                }
             }
-            "" => {}
-            other => {
-                return Err(ApiError::bad(&format!(
-                    "No valid expand wildcard value [{}]",
-                    other
-                )))
-            }
+            other => return Err(ApiError::bad(&format!("No valid expand wildcard value [{}]", other))),
         }
     }
     Ok(out)
+}
+
+/// Reads an expand_wildcards option given as a JSON value (an msearch
+/// header's) as OpenSearch does, as the URL parameter it stands for. A string
+/// splits on commas; each entry of a list is one state. A null is no value
+/// (the default).
+pub fn expand_wildcards_value(v: &Value) -> Result<Option<String>, ApiError> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Array(a) => {
+            let mut parts = Vec::with_capacity(a.len());
+            for e in a {
+                let p = value_param_string(e);
+                if !["open", "closed", "hidden", "none", "all"].contains(&p.as_str()) {
+                    return Err(ApiError::bad(&format!("No valid expand wildcard value [{}]", p)));
+                }
+                parts.push(p);
+            }
+            Ok(Some(parts.join(",")))
+        }
+        other => {
+            let p = value_param_string(other);
+            parse_expand_wildcards(&p)?;
+            Ok(Some(p))
+        }
+    }
+}
+
+/// A JSON value as the URL parameter it stands for, as Java's toString
+/// prints it: a list as "[a, b]", its strings unquoted.
+fn value_param_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => format!("[{}]", a.iter().map(value_param_string).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+/// Reads an integer URL parameter as OpenSearch does, with Java's
+/// Integer.parseInt: an optional sign and digits that fit an int.
+pub fn param_as_int(req: &Req, key: &str) -> Result<Option<i32>, ApiError> {
+    let Some(v) = req.param(key) else { return Ok(None) };
+    v.parse::<i32>().map(Some).map_err(|_| {
+        ApiError::bad(&format!("Failed to parse int parameter [{}] with value [{}]", key, v))
+            .caused_by(ApiError::new("number_format_exception", &format!("For input string: \"{}\"", v), 400))
+    })
+}
+
+/// Reads a boolean URL parameter as OpenSearch's RestRequest.paramAsBoolean
+/// does: an empty value is true, a blank one the default.
+pub fn param_as_boolean(req: &Req, key: &str, default: bool) -> Result<bool, ApiError> {
+    match req.param(key) {
+        None => Ok(default),
+        Some("") | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(v) if v.trim().is_empty() => Ok(default),
+        Some(v) => Err(ApiError::bad(&format!(
+            "Failed to parse value [{}] as only [true] or [false] are allowed.",
+            v
+        ))),
+    }
+}
+
+/// Reads a boolean option, a URL parameter or a JSON value: true or false.
+/// A null, and with `empty_default` an empty or blank string, is no value
+/// (the default). A refused value comes back as OpenSearch prints it.
+pub fn flag_value(v: &Value, empty_default: bool) -> Result<Option<bool>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(*b)),
+        Value::String(s) if s == "true" || s == "false" => Ok(Some(s == "true")),
+        Value::String(s) if s.trim().is_empty() && empty_default => Ok(None),
+        other => Err(value_param_string(other)),
+    }
+}
+
+/// OpenSearch's error for a boolean option that is not one.
+pub fn err_not_boolean(key: &str, shown: &str) -> ApiError {
+    ApiError::bad(&format!("Could not convert [{}] to boolean", key)).caused_by(ApiError::bad(&format!(
+        "Failed to parse value [{}] as only [true] or [false] are allowed.",
+        shown
+    )))
 }
 
 pub fn accept_class(idx: &Index, expand: &HashMap<String, bool>) -> bool {
@@ -354,6 +428,8 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
                         for name in data_stream_indices(store, ds) {
                             matched.push(name);
                         }
+                    } else if o.ignore_unavailable {
+                        continue;
                     } else {
                         api_err = Some(err_index_not_found_named(&token));
                     }
@@ -364,10 +440,9 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
                 }
             }
         }
+        // a wildcard that matches nothing fails with allow_no_indices=false
+        // even when ignore_unavailable is set
         if let Some(e) = api_err {
-            if o.ignore_unavailable {
-                continue;
-            }
             return Err(e);
         }
         if o.closed_error {
@@ -396,19 +471,22 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
     Ok(seen)
 }
 
-pub fn parse_resolve_params(req: &Req, mut o: ResolveOpts2) -> ResolveOpts2 {
+/// Reads a request's index options over `o`'s, refusing one that is not one
+/// as OpenSearch does.
+pub fn parse_resolve_params(req: &Req, mut o: ResolveOpts2) -> Result<ResolveOpts2, ApiError> {
     if let Some(v) = req.param("expand_wildcards") {
-        if let Ok(set) = parse_expand_wildcards(v, None) {
-            o.expand = Some(set);
+        o.expand = Some(parse_expand_wildcards(v)?);
+    }
+    for key in ["ignore_unavailable", "allow_no_indices"] {
+        let Some(v) = req.param(key) else { continue };
+        match flag_value(&Value::String(v.to_string()), true) {
+            Ok(None) => {}
+            Ok(Some(b)) if key == "allow_no_indices" => o.allow_no_indices = Some(b),
+            Ok(Some(b)) => o.ignore_unavailable = b,
+            Err(shown) => return Err(err_not_boolean(key, &shown)),
         }
     }
-    if let Some(v) = req.param("allow_no_indices") {
-        o.allow_no_indices = Some(v.is_empty() || v == "true");
-    }
-    if let Some(v) = req.param("ignore_unavailable") {
-        o.ignore_unavailable = v.is_empty() || v == "true";
-    }
-    o
+    Ok(o)
 }
 
 pub fn err_no_write_index(alias: &str) -> ApiError {

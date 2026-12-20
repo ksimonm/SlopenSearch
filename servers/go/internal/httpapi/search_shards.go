@@ -13,7 +13,12 @@ func (s *Server) handleSearchShards(w http.ResponseWriter, r *http.Request, inde
 		return
 	}
 	defer s.lockAllIndicesRead()()
-	indices, apiErr := s.resolveIndices(indexSpec, resolveOpts{missing404: true, wildcardClosed: true})
+	o, apiErr := s.parseResolveParams(r, specOpts{})
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	indices, apiErr := s.resolveSpec(indexSpec, o)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return

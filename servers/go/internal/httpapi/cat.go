@@ -612,10 +612,9 @@ func catIndicesColumns() []catCol {
 func (s *Server) catIndices(r *http.Request, spec, endpoint string) ([]catCol, []catRow, *apierr.Error) {
 	defer s.lockAllIndicesRead()()
 	all := catIndicesColumns()
-	expandRaw := r.URL.Query().Get("expand_wildcards")
 	expand := map[string]bool{"open": true, "closed": true}
-	if expandRaw != "" {
-		parsed, apiErr := parseExpandWildcards(expandRaw, nil)
+	if expandRaw, ok := r.URL.Query()["expand_wildcards"]; ok && len(expandRaw) > 0 {
+		parsed, apiErr := parseExpandWildcards(expandRaw[0])
 		if apiErr != nil {
 			return nil, nil, apiErr
 		}

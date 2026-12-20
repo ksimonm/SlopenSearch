@@ -823,12 +823,11 @@ fn cat_indices_columns() -> Vec<CatCol> {
 
 fn cat_indices(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow>, Option<ApiError>) {
     let all = cat_indices_columns();
-    let expand_raw = req.param_or("expand_wildcards", "");
     let mut expand: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     expand.insert("open".to_string(), true);
     expand.insert("closed".to_string(), true);
-    if !expand_raw.is_empty() {
-        match parse_expand_wildcards(&expand_raw, None) {
+    if let Some(expand_raw) = req.param("expand_wildcards") {
+        match parse_expand_wildcards(expand_raw) {
             Ok(parsed) => expand = parsed,
             Err(e) => return (all, vec![], Some(e)),
         }

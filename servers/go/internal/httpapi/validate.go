@@ -45,7 +45,11 @@ func (s *Server) handleValidateQuery(w http.ResponseWriter, r *http.Request, nam
 		}
 	}
 	defer s.lockAllIndicesRead()()
-	o := s.parseResolveParams(r, specOpts{closedError: true})
+	o, optErr := s.parseResolveParams(r, specOpts{closedError: true})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr := s.resolveSpec(name, o)
 	if apiErr != nil {
 		writeError(w, apiErr)

@@ -326,13 +326,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, apiErr)
 		return
 	}
+	o, optErr := s.parseResolveParams(r, specOpts{closedError: true})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	lockTarget := name
 	if access != nil {
 		// Query lookups can read another permitted index during evaluation.
 		lockTarget = ""
 	}
 	defer s.lockSearchViewForTarget(lockTarget, pitCtx)()
-	o := s.parseResolveParams(r, specOpts{closedError: true})
 	var indices []*model.Index
 	if pitCtx != nil {
 		indices = pitCtx.indices

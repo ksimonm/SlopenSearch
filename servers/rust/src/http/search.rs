@@ -401,8 +401,10 @@ pub fn run_search(
     let simple_aggs = names.len() == 1
         && agg_section.is_some_and(|aggs| crate::aggs::simple_agg_tree(aggs, &store.indices[&names[0]]));
     let sampler = agg_section.is_some_and(|aggs| crate::aggs::contains_sampler(&Value::Object(aggs.clone())));
+    // the index options only pick the indices searched, which `names` already are
     let hit_page_params = req.query.iter().all(|(k, _)| {
-        matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache")
+        matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache"
+            | "expand_wildcards" | "allow_no_indices" | "ignore_unavailable")
     });
     let aggregations_only = size == 0 && simple_aggs && !sampler && hit_page_params
         && req.param("scroll").is_none()
@@ -430,7 +432,7 @@ pub fn run_search(
                 "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits"
                 | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "sort" | "scroll" | "request_cache"
                 | "_source" | "_source_includes" | "_source_excludes" | "stored_fields" | "docvalue_fields"
-                | "version" | "seq_no_primary_term"
+                | "version" | "seq_no_primary_term" | "expand_wildcards" | "allow_no_indices" | "ignore_unavailable"
             )
         }) {
         let body_text = String::from_utf8_lossy(&req.body);
@@ -2241,13 +2243,16 @@ pub fn handle_pit_create(store: &mut Store, req: &Req, name: &str) -> Response {
         return err_response(e);
     }
     let ms = scroll_keepalive_ms(&keep).unwrap_or(60_000) as i64;
-    let o = shared::parse_resolve_params(
+    let o = match shared::parse_resolve_params(
         req,
         shared::ResolveOpts2 {
             closed_error: true,
             ..Default::default()
         },
-    );
+    ) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
         Err(e) => {
@@ -2879,7 +2884,10 @@ pub fn handle_search_shards(store: &mut Store, req: &Req, name: &str) -> Respons
     if req.method != "GET" && req.method != "POST" {
         return crate::http::method_not_allowed(req, &["GET", "POST"]);
     }
-    let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
+    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -3171,13 +3179,16 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             ));
         }
     }
-    let o = shared::parse_resolve_params(
+    let o = match shared::parse_resolve_params(
         req,
         shared::ResolveOpts2 {
             closed_error: true,
             ..Default::default()
         },
-    );
+    ) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match shared::resolve_spec2(st.get(), name, &o) {
         Ok(n) => n,
         Err(e) => {
@@ -3604,7 +3615,7 @@ fn resolve_for_query(store: &Store, req: &Req, name: &str) -> Result<Vec<String>
             closed_error: true,
             ..Default::default()
         },
-    );
+    )?;
     shared::resolve_spec2(store, name, &o)
 }
 
@@ -3834,7 +3845,10 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     if req.method != "GET" && req.method != "POST" {
         return crate::http::method_not_allowed(req, &["GET", "POST"]);
     }
-    let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
+    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let mut names = match shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -4071,7 +4085,10 @@ pub fn handle_rank_eval(store: &mut Store, req: &Req, name: &str) -> Response {
         )));
         return err_response(e);
     }
-    let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
+    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),

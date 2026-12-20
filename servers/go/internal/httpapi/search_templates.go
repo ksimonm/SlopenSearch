@@ -189,36 +189,16 @@ func (s *Server) handleRenderTemplate(w http.ResponseWriter, r *http.Request, id
 	writeJSON(w, 200, ojson.Verbatim(`{"template_output":`+out+`}`))
 }
 
-func parseMsearchPairs(raw []byte) ([][2]map[string]any, *apierr.Error) {
-	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
-		return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-			Reason: "The msearch request must be terminated by a newline [\n]"}
-	}
-	lines := strings.Split(string(raw), "\n")
-	lines = lines[:len(lines)-1]
-	pairs := [][2]map[string]any{}
-	for i := 0; i+1 < len(lines); i += 2 {
-		var header, body map[string]any
-		if err := json.Unmarshal([]byte(lines[i]), &header); err != nil {
-			return nil, apierr.Parsing("Failed to parse request body")
-		}
-		if err := json.Unmarshal([]byte(lines[i+1]), &body); err != nil {
-			return nil, apierr.Parsing("Failed to parse request body")
-		}
-		for k := range header {
-			if !msearchHeaderKeys[k] {
-				return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-					Reason: "key [" + k + "] is not supported in the metadata section"}
-			}
-		}
-		pairs = append(pairs, [2]map[string]any{header, body})
-	}
-	if len(pairs) == 0 {
-		return nil, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-			Reason: "Validation Failed: 1: no requests added;"}
-	}
-	return pairs, nil
+// msearchTemplateURLParams are the URL parameters of _msearch/template.
+var msearchTemplateURLParams = map[string]bool{
+	"search_type": true, "max_concurrent_searches": true, "typed_keys": true,
+	"rest_total_hits_as_int": true, "ccs_minimize_roundtrips": true, "routing": true,
+	"filter_path": true, "pretty": true, "human": true, "error_trace": true, "format": true,
 }
+
+// msearchTemplateItemURLParams are the URL parameters of an _msearch/template
+// request each of its searches runs with, unless its header gives its own.
+var msearchTemplateItemURLParams = []string{"rest_total_hits_as_int", "typed_keys", "routing", "search_type"}
 
 func (s *Server) handleMsearchTemplate(w http.ResponseWriter, r *http.Request, pathIndex string) {
 	raw, err := ioReadAll(r)
@@ -226,29 +206,38 @@ func (s *Server) handleMsearchTemplate(w http.ResponseWriter, r *http.Request, p
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "failed to read request body"})
 		return
 	}
-	pairs, apiErr := parseMsearchPairs(raw)
+	if apiErr := s.checkMsearchURL(r, true); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	pairs, apiErr := parseMsearchItems(r.URL.Query(), raw, true)
 	if apiErr != nil {
 		writeError(w, apiErr)
+		return
+	}
+	if apiErr := unknownParams(r, msearchTemplateURLParams); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if len(pairs) == 0 {
+		writeError(w, errNoMsearchRequests)
 		return
 	}
 	responses := []any{}
 	for _, pr := range pairs {
 		idx := pathIndex
-		if iv, ok := pr[0]["index"]; ok {
-			switch t := iv.(type) {
-			case string:
-				idx = t
-			case []any:
-				parts := []string{}
-				for _, e := range t {
-					if sv, ok := jsonv.ToString(e); ok && sv != "" {
-						parts = append(parts, sv)
-					}
-				}
-				idx = strings.Join(parts, ",")
-			}
+		if pr.header.hasIndex {
+			idx = pr.header.index
 		}
-		code, out, apiErr := s.executeTemplateSearch(r, idx, pr[1])
+		itemReq := r.Clone(r.Context())
+		itemReq.URL.RawQuery = msearchItemQuery(r, pr.header, msearchTemplateItemURLParams).Encode()
+		var code int
+		var out []byte
+		if pr.header.emptyEntry {
+			apiErr = errIndexNotFoundNamed("")
+		} else {
+			code, out, apiErr = s.executeTemplateSearch(itemReq, idx, pr.body)
+		}
 		var item map[string]any
 		if apiErr != nil {
 			item = errorJSON(apiErr)

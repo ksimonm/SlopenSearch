@@ -747,7 +747,10 @@ pub fn execute_ccs_search(
     if !local_targets.is_empty() {
         clusters_total += 1;
         let local_spec = local_targets.join(",");
-        let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
+        let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+            Ok(o) => o,
+            Err(e) => return Some((e.status, e.to_value())),
+        };
         let names = match shared::resolve_spec2(store, &local_spec, &o) {
             Ok(n) => n,
             Err(e) => return Some((e.status, e.to_value())),
@@ -943,7 +946,10 @@ pub fn handle_ccs_count(store: &mut Store, req: &Req, spec: &str) -> Option<Resp
 
     if !local_targets.is_empty() {
         let local_spec = local_targets.join(",");
-        let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
+        let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+            Ok(o) => o,
+            Err(e) => return Some(err_response(e)),
+        };
         let names = match shared::resolve_spec2(store, &local_spec, &o) {
             Ok(n) => n,
             Err(e) => return Some(err_response(e)),
@@ -1074,7 +1080,10 @@ pub fn handle_ccs_field_caps(store: &mut Store, req: &Req, spec: &str) -> Option
 
     if !local_targets.is_empty() {
         let local_spec = local_targets.join(",");
-        let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
+        let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+            Ok(o) => o,
+            Err(e) => return Some(err_response(e)),
+        };
         if let Ok(names) = shared::resolve_spec2(store, &local_spec, &o) {
             let local_val = build_local_field_caps(store, req, &names);
             merge_part("", &local_val);
@@ -1184,6 +1193,10 @@ pub fn handle_ccs_resolve_index(store: &mut Store, req: &Req, spec: &str) -> Opt
     if req.method != "GET" && req.method != "HEAD" {
         return Some(method_not_allowed(req, &["GET", "HEAD"]));
     }
+    let expand = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+        Ok(o) => o.expand.unwrap_or_else(shared::default_expand),
+        Err(e) => return Some(err_response(e)),
+    };
 
     let mut out_indices: Vec<Value> = Vec::new();
     let mut out_aliases: Vec<Value> = Vec::new();
@@ -1192,14 +1205,6 @@ pub fn handle_ccs_resolve_index(store: &mut Store, req: &Req, spec: &str) -> Opt
 
     if !local_targets.is_empty() {
         let local_spec = local_targets.join(",");
-        let mut expand = shared::default_expand();
-        if let Some(v) = req.param("expand_wildcards") {
-            if !v.is_empty() {
-                if let Ok(set) = shared::parse_expand_wildcards(v, None) {
-                    expand = set;
-                }
-            }
-        }
         for tok in local_spec.split(',') {
             let tok = tok.trim();
             if tok.is_empty() {
