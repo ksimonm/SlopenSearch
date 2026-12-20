@@ -3275,3 +3275,144 @@ def test_aggs_fail_only_indices_without_doc_values(client, index_factory, kind, 
         assert error["type"] == "search_phase_execution_exception"
         assert error["root_cause"] == [cause]
         assert {key: error["caused_by"][key] for key in cause} == cause
+
+
+# ---------------------------------------------------------------------------
+# Multi-valued fields and arrays of objects
+#
+# Aggregations read doc values: a keyword or ip field's are a sorted set (each
+# value once), a number's or date's are sorted and keep repeats. A document
+# counts once in each bucket, while composite and rare_terms count each value
+# and metrics read every doc value.
+#
+# id | dns (host, ttl, ip)                                  | t                                | n       | k
+#  1 | a.com 1 10.0.0.2, a.com 9 ::1, b.com 9               | 2020-01-01 (twice), 2020-06-01   | 5, 1, 5 | b, a, b
+#  2 | b.com 3 10.0.0.1 (an object, not an array)           | 2020-03-01                       | 2       | a
+#  3 | [] (an empty array)                                  | -                                | []      | -
+# ---------------------------------------------------------------------------
+
+MULTI_MAPPING = {
+    "properties": {
+        "dns": {"properties": {"host": {"type": "keyword"}, "ttl": {"type": "long"}, "ip": {"type": "ip"}}},
+        "t": {"type": "date"},
+        "n": {"type": "long"},
+        "k": {"type": "keyword"},
+    }
+}
+
+MULTI_DOCS = [
+    {"dns": [{"host": "a.com", "ttl": 1, "ip": "10.0.0.2"}, {"host": "a.com", "ttl": 9, "ip": "::1"},
+             {"host": "b.com", "ttl": 9}],
+     "t": ["2020-01-01T00:00:00Z", "2020-01-01T00:00:00.500Z", "2020-06-01T00:00:00Z"],
+     "n": [5, 1, 5], "k": ["b", "a", "b"]},
+    {"dns": {"host": "b.com", "ttl": 3, "ip": "10.0.0.1"}, "t": "2020-03-01T00:00:00Z", "n": 2, "k": "a"},
+    {"dns": [], "n": []},
+]
+
+
+@pytest.fixture(scope="module")
+def multi(client):
+    name = _make_index(client, MULTI_MAPPING, MULTI_DOCS)
+    yield name
+    client.delete(f"/{name}", params={"ignore_unavailable": "true"})
+
+
+def test_multivalued_terms_on_object_array_counts_each_document_once(client, multi):
+    res = _agg(client, multi, {"terms": {"field": "dns.host"}, "aggs": {"ttl": {"sum": {"field": "dns.ttl"}}}})
+    assert [(b["key"], b["doc_count"], b["ttl"]["value"]) for b in res["buckets"]] == [
+        ("b.com", 2, 22.0), ("a.com", 1, 19.0)]
+
+
+def test_multivalued_terms_on_repeated_numbers_counts_each_document_once(client, multi):
+    assert _kc(_agg(client, multi, {"terms": {"field": "n"}})["buckets"]) == [(1, 1), (2, 1), (5, 1)]
+
+
+def test_multivalued_terms_metrics_read_every_value_of_the_bucket_documents(client, multi):
+    res = _agg(client, multi, {"terms": {"field": "k"}, "aggs": {"ttl": {"avg": {"field": "dns.ttl"}}}})
+    assert [(b["key"], b["doc_count"], b["ttl"]["value"]) for b in res["buckets"]] == [("a", 2, 5.5), ("b", 1, 19 / 3)]
+
+
+def test_multivalued_multi_terms_count_each_combination_once(client, multi):
+    res = _agg(client, multi, {"multi_terms": {"terms": [{"field": "dns.host"}, {"field": "k"}]}})
+    assert _kc(res["buckets"]) == [(["b.com", "a"], 2), (["a.com", "a"], 1), (["a.com", "b"], 1), (["b.com", "b"], 1)]
+
+
+def test_multivalued_rare_terms_count_each_value(client, multi):
+    # document 1 has 5 twice: too many for max_doc_count 1
+    assert _kc(_agg(client, multi, {"rare_terms": {"field": "n"}})["buckets"]) == [(1, 1), (2, 1)]
+
+
+def test_multivalued_composite_counts_each_value(client, multi):
+    res = _agg(client, multi, {"composite": {"sources": [{"k": {"terms": {"field": "k"}}}, {"n": {"terms": {"field": "n"}}}]}})
+    assert [(b["key"]["k"], b["key"]["n"], b["doc_count"]) for b in res["buckets"]] == [
+        ("a", 1, 1), ("a", 2, 1), ("a", 5, 2), ("b", 1, 1), ("b", 5, 2)]
+
+
+def test_multivalued_value_count_reads_doc_values(client, multi):
+    # keyword and ip values once per document, numbers as often as they are held
+    res = _aggs(client, multi, {f: {"value_count": {"field": f}} for f in ("k", "n", "dns.host", "dns.ttl", "dns.ip")})
+    assert {f: v["value"] for f, v in res.items()} == {"k": 3, "n": 4, "dns.host": 3, "dns.ttl": 4, "dns.ip": 3}
+
+
+def test_multivalued_filter_aggregation_reaches_into_object_arrays(client, multi):
+    res = _agg(client, multi, {"filter": {"term": {"dns.host": "a.com"}}, "aggs": {"ttl": {"max": {"field": "dns.ttl"}}}})
+    assert (res["doc_count"], res["ttl"]["value"]) == (1, 9.0)
+
+
+def test_multivalued_histogram_counts_each_document_once(client, multi):
+    assert _kc(_agg(client, multi, {"histogram": {"field": "n", "interval": 5}})["buckets"]) == [(0.0, 2), (5.0, 1)]
+
+
+def test_multivalued_date_histogram_counts_each_document_once(client, multi):
+    res = _agg(client, multi, {"date_histogram": {"field": "t", "calendar_interval": "month", "min_doc_count": 1}})
+    assert [(b["key_as_string"][:7], b["doc_count"]) for b in res["buckets"]] == [
+        ("2020-01", 1), ("2020-03", 1), ("2020-06", 1)]
+    res = _agg(client, multi, {"date_histogram": {"field": "t", "fixed_interval": "1d", "min_doc_count": 1}})
+    assert res["buckets"][0]["doc_count"] == 1
+
+
+def test_multivalued_auto_date_histogram_counts_each_document_once(client, multi):
+    res = _agg(client, multi, {"auto_date_histogram": {"field": "t", "buckets": 3}})
+    assert sum(b["doc_count"] for b in res["buckets"]) == 3
+
+
+def test_multivalued_date_range_has_a_document_once_in_each_range_it_reaches(client, multi):
+    res = _agg(client, multi, {"date_range": {"field": "t", "ranges": [{"to": "2020-04-01"}, {"from": "2020-02-01"}]}})
+    assert [b["doc_count"] for b in res["buckets"]] == [2, 2]
+
+
+def test_multivalued_ip_range_has_a_document_once_in_each_range_it_reaches(client, multi):
+    res = _agg(client, multi, {"ip_range": {"field": "dns.ip", "ranges": [{"to": "10.0.0.5"}, {"from": "10.0.0.2"}]}})
+    assert [b["doc_count"] for b in res["buckets"]] == [2, 1]
+
+
+def test_multivalued_variable_width_histogram_counts_each_value(client, multi):
+    res = _agg(client, multi, {"variable_width_histogram": {"field": "n", "buckets": 2}})
+    assert sum(b["doc_count"] for b in res["buckets"]) == 4
+
+
+def test_multivalued_top_hits_source_and_sort_of_object_arrays(client, multi):
+    # _source is the stored one, filtered through the array; a multi-valued
+    # sort field sorts by its greatest value descending, its least ascending
+    top = {"top_hits": {"size": 1, "_source": ["dns.host"], "sort": [{"dns.ttl": "desc"}]}}
+    res = _agg(client, multi, {"terms": {"field": "dns.host"}, "aggs": {"top": top}})
+    hits = {b["key"]: b["top"]["hits"]["hits"][0] for b in res["buckets"]}
+    assert {k: (h["_id"], h["sort"]) for k, h in hits.items()} == {"a.com": ("1", [9]), "b.com": ("1", [9])}
+    assert hits["a.com"]["_source"] == {"dns": [{"host": "a.com"}, {"host": "a.com"}, {"host": "b.com"}]}
+    top["top_hits"]["sort"] = [{"dns.ttl": "asc"}]
+    res = _agg(client, multi, {"terms": {"field": "dns.host"}, "aggs": {"top": top}})
+    assert [(b["top"]["hits"]["hits"][0]["_id"], b["top"]["hits"]["hits"][0]["sort"]) for b in res["buckets"]] == [
+        ("1", [1]), ("1", [1])]
+
+
+def test_multivalued_top_hits_docvalue_fields_in_doc_value_order(client, multi):
+    top = {"top_hits": {"size": 1, "_source": False, "sort": [{"n": "desc"}], "docvalue_fields": ["k", "n", "dns.host"]}}
+    hit = _agg(client, multi, top)["hits"]["hits"][0]
+    assert (hit["_id"], hit["fields"]) == ("1", {"k": ["a", "b"], "n": [1, 5, 5], "dns.host": ["a.com", "b.com"]})
+
+
+def test_multivalued_rare_terms_sub_aggregations_see_each_value(client, multi):
+    # document 1 holds 5 twice, so the bucket counts it, and collects it, twice
+    res = _agg(client, multi, {"rare_terms": {"field": "n", "max_doc_count": 2},
+                               "aggs": {"c": {"value_count": {"field": "n"}}}})
+    assert [(b["key"], b["doc_count"], b["c"]["value"]) for b in res["buckets"]] == [(1, 1, 3), (2, 1, 1), (5, 2, 6)]

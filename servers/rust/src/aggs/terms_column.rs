@@ -7,7 +7,8 @@
 //! content version into a column by doc number (the values interned: the
 //! distinct raw values, and the bucket key of each) and the bucketing reads
 //! the column. Buckets are created in the order the documents first show
-//! their value, from that first raw value, as the scan does.
+//! their value, from that first raw value, as the scan does. A document holds
+//! each bucket once, as it counts once in a bucket.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,7 @@ fn column(idx: &Index, field: &str, version: u64) -> Option<Arc<Column>> {
         let mut by_id: HashMap<String, u32> = HashMap::new();
         col.offsets.push(0);
         for dv in vals {
+            let first = col.tids.len();
             for v in dv {
                 let id = value_to_string(&v).unwrap_or_default();
                 let rk = (id.clone(), v.to_string());
@@ -77,6 +79,11 @@ fn column(idx: &Index, field: &str, version: u64) -> Option<Arc<Column>> {
                         t
                     }
                 };
+                // a document counts once in a bucket, however often it holds the value
+                let g = col.group[tid as usize];
+                if col.tids[first..].iter().any(|&t| col.group[t as usize] == g) {
+                    continue;
+                }
                 col.tids.push(tid);
             }
             col.offsets.push(col.tids.len() as u32);

@@ -422,7 +422,10 @@ func plDocValuesForInto(qc *QueryCtx, field string, off int, dst *docValueStorag
 			}
 			dv.Values = append(dv.Values, s)
 		}
-		if len(dv.Values) > 1 {
+		if sortedSetTypes[ft] {
+			// a keyword, wildcard or ip field's values, each once
+			dv.Values = DocValueOrder(ft, dv.Values)
+		} else if len(dv.Values) > 1 {
 			sort.SliceStable(dv.Values, func(i, j int) bool { return dv.Values[i].(string) < dv.Values[j].(string) })
 		}
 		return dv, nil

@@ -3811,7 +3811,7 @@ func mltTermSet(c *QueryCtx, raw any, fields []string) map[string]bool {
 func mltDocHasTerm(idx *model.Index, doc map[string]any, fields []string, term string) bool {
 	found := false
 	for _, f := range fields {
-		v, ok := mapping.FieldValue(doc, f)
+		v, ok := AggDocValue(doc, f)
 		if !ok {
 			continue
 		}
@@ -3985,7 +3985,7 @@ func collectDocTexts(doc map[string]any, fields []string) []string {
 	}
 	if len(fields) > 0 {
 		for _, f := range fields {
-			if v, ok := mapping.FieldValue(doc, f); ok {
+			if v, ok := AggDocValue(doc, f); ok {
 				walk(v)
 			}
 		}

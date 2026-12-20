@@ -12,6 +12,7 @@ import (
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
 	"slopensearch/internal/ojson"
+	"slopensearch/internal/search"
 )
 
 // termsMetricsPlan reads just the bucket field and the numeric metric fields
@@ -146,7 +147,7 @@ func rootAggValue(source map[string]any, indexed model.DocFieldValues, field str
 }
 
 // fielddataTerms gives a text field's fielddata: the analyzed terms of its
-// values.
+// values, sorted, each once.
 func fielddataTerms(idx *model.Index, analyzer string, vals []any) []any {
 	toks := []any{}
 	index := mapping.AnalysisIndex(idx)
@@ -154,7 +155,7 @@ func fielddataTerms(idx *model.Index, analyzer string, vals []any) []any {
 		s, _ := jsonv.ScalarString(v)
 		toks = appendFielddataTerms(toks, index, analyzer, s)
 	}
-	return toks
+	return search.SortDocValues("keyword", toks)
 }
 
 func appendFielddataTerms(out []any, idx *analysis.Index, analyzer, value string) []any {
@@ -168,6 +169,18 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 	var raw any
 	var present bool
 	var buf [1]any
+	if p.termChild != "" {
+		// a multi-field reads its own doc values when it has them
+		if vals, indexed := dv.GetInto(p.termRoot+"."+p.termChild, &buf); indexed {
+			switch len(vals) {
+			case 0:
+				return nil, false
+			case 1:
+				return vals[0], true
+			}
+			return vals, true
+		}
+	}
 	if !p.termRootText {
 		raw, present = rootAggValue(doc, dv, p.termRoot)
 	} else if vals, indexed := dv.GetInto(p.termRoot, &buf); indexed && p.termFielddata {
@@ -192,11 +205,6 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 	} else if doc != nil {
 		raw, present = doc[p.termRoot]
 	} else {
-		if p.termChild != "" {
-			if v, ok := rootAggValue(nil, dv, p.termRoot+"."+p.termChild); ok {
-				return v, true
-			}
-		}
 		raw, present = rootAggValue(nil, dv, p.termRoot)
 	}
 	// FieldValue first tries a nested path on the injected root value, then
@@ -218,7 +226,8 @@ func visitProjectedTerms(raw any, ignoreAbove int, limited bool, visit func(any)
 	}
 	if list, ok := raw.([]any); ok {
 		seen := false
-		for _, v := range list {
+		// a document counts once for each of its values
+		for _, v := range distinctTermValues(list) {
 			if visitProjectedTerms(v, ignoreAbove, limited, visit) {
 				seen = true
 			}

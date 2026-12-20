@@ -19,7 +19,11 @@ type sigTerm struct {
 	docs  []map[string]any
 }
 
-func sigTermBuckets(docs []map[string]any, field string, idx *model.Index, pathPrefix, valueType, format string) (map[string]*sigTerm, *apierr.Error) {
+// sigTermBuckets buckets docs by the terms of field, a document once in each.
+// With eachValue, as rare_terms, a document's doc value counts, and its
+// sub-aggregations see the document, each time it has it (a repeated number;
+// a keyword's doc values hold each term once).
+func sigTermBuckets(docs []map[string]any, field string, idx *model.Index, pathPrefix, valueType, format string, eachValue bool) (map[string]*sigTerm, *apierr.Error) {
 	resolved := resolveField(field, pathPrefix)
 	ft, _ := idx.FieldTypes[resolved]
 	out := map[string]*sigTerm{}
@@ -35,6 +39,10 @@ func sigTermBuckets(docs []map[string]any, field string, idx *model.Index, pathP
 				continue
 			}
 			if seen[canon] {
+				if eachValue {
+					out[canon].count++
+					out[canon].docs = append(out[canon].docs, d)
+				}
 				continue
 			}
 			seen[canon] = true
@@ -223,11 +231,11 @@ func significantAgg(name string, spec map[string]any, docs []map[string]any, idx
 		bgTerms = sigTextBuckets(background, field, idx, pathPrefix, dedupe)
 	} else {
 		var err *apierr.Error
-		fgTerms, err = sigTermBuckets(docs, field, idx, pathPrefix, valueType, format)
+		fgTerms, err = sigTermBuckets(docs, field, idx, pathPrefix, valueType, format, false)
 		if err != nil {
 			return nil, err
 		}
-		bgTerms, err = sigTermBuckets(background, field, idx, pathPrefix, valueType, format)
+		bgTerms, err = sigTermBuckets(background, field, idx, pathPrefix, valueType, format, false)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +303,7 @@ func rareTermsAgg(name string, spec map[string]any, docs []map[string]any, idx *
 	field, _ := jsonv.ToString(spec["field"])
 	valueType, _ := jsonv.ToString(spec["value_type"])
 	format, _ := jsonv.ToString(spec["format"])
-	terms, err := sigTermBuckets(docs, field, idx, pathPrefix, valueType, format)
+	terms, err := sigTermBuckets(docs, field, idx, pathPrefix, valueType, format, true)
 	if err != nil {
 		return nil, err
 	}

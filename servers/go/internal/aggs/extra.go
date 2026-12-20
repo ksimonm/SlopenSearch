@@ -224,10 +224,27 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 	}
 	sorts := parseSortList(spec["sort"])
 	if len(sorts) > 0 {
-		sort.SliceStable(docs, func(i, j int) bool {
-			for _, s := range sorts {
-				av, aok := sortValue(docs[i], s.field, idx)
-				bv, bok := sortValue(docs[j], s.field, idx)
+		// each document's sort values, read once
+		type sortKey struct {
+			v  any
+			ok bool
+		}
+		type keyed struct {
+			doc  map[string]any
+			keys []sortKey
+		}
+		byKey := make([]keyed, len(docs))
+		for i, d := range docs {
+			keys := make([]sortKey, len(sorts))
+			for j, s := range sorts {
+				keys[j].v, keys[j].ok = sortValue(d, s.field, s.desc, idx)
+			}
+			byKey[i] = keyed{d, keys}
+		}
+		sort.SliceStable(byKey, func(i, j int) bool {
+			for k, s := range sorts {
+				av, aok := byKey[i].keys[k].v, byKey[i].keys[k].ok
+				bv, bok := byKey[j].keys[k].v, byKey[j].keys[k].ok
 				if !aok || !bok {
 					if aok != bok {
 						return aok
@@ -244,6 +261,9 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 			}
 			return false
 		})
+		for i := range byKey {
+			docs[i] = byKey[i].doc
+		}
 	}
 	total := len(docs)
 	start := from
@@ -292,7 +312,22 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 			h = append(h, ojson.KV{"_score", nil})
 		}
 		if includeSource {
-			src := search.FilterSource(d, sourceIncludes, sourceExcludes)
+			// a document's stored source, not the copy the aggregations
+			// read, which holds its indexed values; a nested element is its
+			// own source
+			doc, stored := d, false
+			if _, nested := d["__slop_nested_ctx"]; !nested && id != "" {
+				doc, stored = docIndex(d, idx).DocSource(id)
+				if !stored {
+					doc = d
+				}
+			}
+			src := search.FilterSource(doc, sourceIncludes, sourceExcludes)
+			if stored && len(sourceIncludes) == 0 && len(sourceExcludes) == 0 {
+				// rendering below rewrites numbers in place; a filtered
+				// source is already a copy
+				src = jsonv.DeepCopy(src).(map[string]any)
+			}
 			delete(src, "__slop_id")
 			delete(src, "__slop_score")
 			delete(src, "__slop_index")
@@ -325,7 +360,7 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 		if len(sorts) > 0 {
 			sv := []any{}
 			for _, s := range sorts {
-				v, _ := sortValue(d, s.field, idx)
+				v, _ := sortValue(d, s.field, s.desc, idx)
 				v = jsonv.NormalizeNumbers(v)
 				if def, ok := mapping.FieldDef(idx, s.field); ok {
 					t, _ := def["type"].(string)
@@ -338,8 +373,13 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 		fields := ojson.Object{}
 		if dv, ok := spec["docvalue_fields"]; ok {
 			for _, f := range search.StringList(dv) {
-				if v, ok := mapping.FieldValue(d, f); ok {
-					fields = append(fields, ojson.KV{f, []any{jsonv.NormalizeNumbers(v)}})
+				// the copy's indexed values, in doc-value order
+				if v, ok := search.AggDocValue(d, f); ok {
+					if vals := flattenTermValues(v); len(vals) > 0 {
+						def, _ := mapping.FieldDef(idx, f)
+						ft, _ := def["type"].(string)
+						fields = append(fields, ojson.KV{f, jsonv.NormalizeNumbers(search.SortDocValues(ft, vals))})
+					}
 				}
 			}
 		}
@@ -425,22 +465,35 @@ func parseSortEntry(raw any) []sortSpec {
 	return nil
 }
 
-func sortValue(doc map[string]any, field string, idx *model.Index) (any, bool) {
+// sortValue is a document's value of a field to sort its top hits by: of
+// several, the least, or the greatest when sorting in descending order.
+func sortValue(doc map[string]any, field string, desc bool, idx *model.Index) (any, bool) {
 	if field == "_score" {
 		return doc["__slop_score"], true
 	}
-	v, ok := mapping.FieldValue(doc, field)
+	v, ok := search.AggDocValue(doc, field)
 	if !ok {
 		return nil, false
 	}
 	def, _ := mapping.FieldDef(idx, field)
 	ft, _ := def["type"].(string)
+	vals := flattenTermValues(v)
 	if ft == "date" || ft == "date_nanos" {
-		if ms, ok := mapping.DateMillis(idx, field, ft, v); ok {
-			return float64(ms), true
+		vals = vals[:0:0]
+		for _, ms := range appendDocDates(nil, idx, field, ft, v) {
+			vals = append(vals, float64(ms))
 		}
 	}
-	return v, true
+	if len(vals) == 0 {
+		return nil, false
+	}
+	pick := vals[0]
+	for _, e := range vals[1:] {
+		if c := compareAggSortValues(e, pick); (c < 0 && !desc) || (c > 0 && desc) {
+			pick = e
+		}
+	}
+	return pick, true
 }
 
 func compareAggSortValues(a, b any) int {

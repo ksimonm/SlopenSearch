@@ -349,7 +349,7 @@ func evalMatch(idx *model.Index, raw any, doc map[string]any) (bool, float64, *a
 		}
 	}
 	ft := FieldType(idx, field)
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -393,7 +393,7 @@ func evalPrefix(idx *model.Index, raw any, doc map[string]any) (bool, float64, *
 		prefix, _ = jsonv.ToString(val)
 	}
 	ft := FieldType(idx, field)
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -428,7 +428,7 @@ func evalTerm(idx *model.Index, raw any, doc map[string]any, fuzz int) (bool, fl
 	}
 	term, _ := jsonv.ToString(val)
 	ft := FieldType(idx, field)
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -470,7 +470,7 @@ func evalTerms(idx *model.Index, raw any, doc map[string]any) (bool, float64, *a
 	if !ok {
 		return false, 0, apierr.Parsing("terms expects array")
 	}
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -538,7 +538,7 @@ func evalRange(idx *model.Index, raw any, doc map[string]any) (bool, float64, *a
 	if !ok {
 		return false, 0, apierr.Parsing("bad range condition")
 	}
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -642,7 +642,7 @@ func evalMatchPhrase(idx *model.Index, raw any, doc map[string]any) (bool, float
 	}
 	text, _ := QueryText(val)
 	qTokens := mapping.Analyze(text)
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -707,7 +707,7 @@ func evalWildcard(idx *model.Index, raw any, doc map[string]any) (bool, float64,
 	pattern, _ := jsonv.ToString(m["value"])
 	re := WildcardRegex(pattern)
 	ft := FieldType(idx, field)
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	if !present {
 		return false, 0, nil
 	}
@@ -746,7 +746,7 @@ func evalExists(idx *model.Index, raw any, doc map[string]any) (bool, float64, *
 		}
 	}
 	field, _ := jsonv.ToString(m["field"])
-	v, present := mapping.FieldValue(doc, field)
+	v, present := AggDocValue(doc, field)
 	return present && v != nil, 1, nil
 }
 

@@ -2,6 +2,7 @@ package aggs
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -13,94 +14,58 @@ import (
 	"slopensearch/internal/ojson"
 )
 
-func visitDirectDateMillis(hits []Hit, allDocs bool, idx *model.Index, field, ft string, hasMissing bool, missingMs int64, visit func(int64)) {
-	if ft == "date" && ((allDocs && len(idx.Order) > 0) || (!allDocs && len(hits) > 0 && hits[0].Ordinal > 0)) {
-		if numCol := idx.SortNumericColumn(field, false); numCol != nil {
-			if allDocs {
-				order := idx.Order
-				for pos := range order {
-					if bits, present, ok := numCol.RawBits(pos); ok {
-						if present {
-							visit(int64(bits))
-						} else if hasMissing {
-							visit(missingMs)
-						}
-						continue
-					}
-					id := order[pos]
-					raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
-					if !ok {
-						if hasMissing {
-							visit(missingMs)
-						}
-						continue
-					}
-					if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-						raw = arr[0]
-					}
-					if ms, mok := mapping.DateMillis(idx, field, ft, raw); mok {
-						visit(ms)
-					}
-				}
-				return
-			}
-			for _, hit := range hits {
-				if bits, present, ok := numCol.RawBits(hit.Ordinal - 1); ok {
-					if present {
-						visit(int64(bits))
-					} else if hasMissing {
-						visit(missingMs)
-					}
-					continue
-				}
-				raw, ok := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
-				if !ok {
-					if hasMissing {
-						visit(missingMs)
-					}
-					continue
-				}
-				if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-					raw = arr[0]
-				}
-				if ms, mok := mapping.DateMillis(idx, field, ft, raw); mok {
-					visit(ms)
-				}
+// visitDirectDateMillis visits the dates of each document as epoch
+// milliseconds (the missing value's for one with none, when given); the
+// slice is only valid during the call.
+func visitDirectDateMillis(hits []Hit, allDocs bool, idx *model.Index, field, ft string, hasMissing bool, missingMs int64, visit func([]int64)) {
+	one := make([]int64, 1)
+	visitOne := func(ms int64) {
+		one[0] = ms
+		visit(one)
+	}
+	var docMs []int64
+	visitRaw := func(doc map[string]any, id string) {
+		raw, ok := rootAggValue(doc, idx.DocValues[id], field)
+		if !ok {
+			if hasMissing {
+				visitOne(missingMs)
 			}
 			return
 		}
+		if docMs = appendDocDates(docMs[:0], idx, field, ft, raw); len(docMs) > 0 {
+			visit(docMs)
+		}
+	}
+	var numCol *model.NumericSortColumn
+	if ft == "date" && ((allDocs && len(idx.Order) > 0) || (!allDocs && len(hits) > 0 && hits[0].Ordinal > 0)) {
+		numCol = idx.SortNumericColumn(field, false)
+	}
+	// a single-valued document's date is read from the column, when there is one
+	fromColumn := func(pos int) bool {
+		if numCol == nil {
+			return false
+		}
+		bits, present, ok := numCol.RawBits(pos)
+		if ok {
+			if present {
+				visitOne(int64(bits))
+			} else if hasMissing {
+				visitOne(missingMs)
+			}
+		}
+		return ok
 	}
 	if allDocs {
-		for _, id := range idx.Order {
-			raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
-			if !ok {
-				if hasMissing {
-					visit(missingMs)
-				}
-				continue
-			}
-			if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-				raw = arr[0]
-			}
-			if ms, mok := mapping.DateMillis(idx, field, ft, raw); mok {
-				visit(ms)
+		for pos, id := range idx.Order {
+			if !fromColumn(pos) {
+				visitRaw(idx.Docs[id], id)
 			}
 		}
 		return
 	}
 	for _, hit := range hits {
-		raw, ok := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
-		if !ok {
-			if hasMissing {
-				visit(missingMs)
-			}
-			continue
-		}
-		if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-			raw = arr[0]
-		}
-		if ms, mok := mapping.DateMillis(idx, field, ft, raw); mok {
-			visit(ms)
+		if !fromColumn(hit.Ordinal - 1) {
+			visitRaw(hit.Doc, hit.ID)
 		}
 	}
 }
@@ -192,8 +157,16 @@ func dateHistogramAggDirect(field string, spec map[string]any, hits []Hit, allDo
 		return tzBucketStart(shifted, fixedMs, "", z) + offsetMs
 	}
 	counts := map[int64]int{}
-	visitDirectDateMillis(hits, allDocs, idx, field, ft, hasMissing, missingMs, func(ms int64) {
-		counts[startFor(ms)]++
+	var docKeys []int64
+	visitDirectDateMillis(hits, allDocs, idx, field, ft, hasMissing, missingMs, func(docMs []int64) {
+		// a document counts once in each bucket its dates fall in
+		docKeys = docKeys[:0]
+		for _, ms := range docMs {
+			if k := startFor(ms); !slices.Contains(docKeys, k) {
+				docKeys = append(docKeys, k)
+				counts[k]++
+			}
+		}
 	})
 	keys := make([]int64, 0, len(counts))
 	for k := range counts {
@@ -434,16 +407,15 @@ func dateRangeAggDirect(name, field string, spec map[string]any, hits []Hit, all
 		}
 		return false
 	})
-	visitDirectDateMillis(hits, allDocs, idx, field, ft, hasMissingMs, missingMs, func(ms int64) {
+	visitDirectDateMillis(hits, allDocs, idx, field, ft, hasMissingMs, missingMs, func(docMs []int64) {
+		// a document is in a range when any of its dates is
 		for i := range parsed {
 			x := &parsed[i]
-			if x.hasFrom && ms < x.from {
-				continue
+			if slices.ContainsFunc(docMs, func(ms int64) bool {
+				return (!x.hasFrom || ms >= x.from) && (!x.hasTo || ms < x.to)
+			}) {
+				x.count++
 			}
-			if x.hasTo && ms >= x.to {
-				continue
-			}
-			x.count++
 		}
 	})
 	loc, _ := dates.ParseLocation(tz)

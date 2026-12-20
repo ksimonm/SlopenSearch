@@ -35,7 +35,7 @@ func resolveField(field, pathPrefix string) string {
 }
 
 func aggFieldValue(doc map[string]any, field, pathPrefix string) (any, bool) {
-	return mapping.FieldValue(doc, resolveField(field, pathPrefix))
+	return search.AggDocValue(doc, resolveField(field, pathPrefix))
 }
 
 // injectAliasValues copies field-alias values into the aggregation document
@@ -83,12 +83,13 @@ type Hit struct {
 
 type aggField struct {
 	mapped, text, fielddata bool
-	analyzer                string
+	analyzer, ftype         string
 }
 
 // injectAggDocValues replaces source values with indexed doc values so that
-// aggregations see the same normalized values as OpenSearch. Text fields are
-// only usable when fielddata is enabled, in which case analyzed terms are used.
+// aggregations see the same normalized values as OpenSearch, in the order its
+// doc values hold them. Text fields are only usable when fielddata is
+// enabled, in which case analyzed terms are used.
 func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 	dv := h.Idx.DocValues[h.ID]
 	if dv.IsNil() {
@@ -101,7 +102,9 @@ func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 			ft, _ := def["type"].(string)
 			fd, _ := def["fielddata"].(bool)
 			analyzer, _ := def["analyzer"].(string)
-			info = aggField{mapped: mapped, text: search.TextLikeTypes[ft], fielddata: fd, analyzer: analyzer}
+			// a nested object's fields are its nested documents' values, not the root's
+			mapped = mapped && search.RootHoldsField(h.Idx, field)
+			info = aggField{mapped: mapped, text: search.TextLikeTypes[ft], fielddata: fd, analyzer: analyzer, ftype: ft}
 			fields[field] = info
 		}
 		if !info.mapped {
@@ -125,9 +128,13 @@ func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 		if len(vals) == 1 {
 			doc[field] = vals[0]
 		} else {
-			cp := make([]any, len(vals))
-			copy(cp, vals)
-			doc[field] = cp
+			// a keyword or ip value once, as its doc values hold it; the
+			// order only matters where values are shown
+			vals = slices.Clone(vals)
+			if search.SortedSetType(info.ftype) {
+				vals = distinctTermValues(vals)
+			}
+			doc[field] = vals
 		}
 	})
 }
@@ -764,8 +771,64 @@ type termBucket struct {
 	metrics []projectedMetricValue
 }
 
-// flattenTermValues gives a field's values, nested arrays flattened; a null
-// is no value.
+// distinctTermValues leaves out the values a document repeats: a terms bucket
+// counts a document once, however often it holds the bucket's value. vals
+// comes back as it is when nothing repeats.
+func distinctTermValues(vals []any) []any {
+	if len(vals) > 32 {
+		seen := make(map[string]bool, len(vals))
+		out := make([]any, 0, len(vals))
+		for _, v := range vals {
+			if k := canonicalTermKey(v); !seen[k] {
+				seen[k] = true
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	var out []any
+	for i, v := range vals {
+		repeat := slices.ContainsFunc(vals[:i], func(e any) bool { return sameTerm(e, v) })
+		switch {
+		case repeat && out == nil:
+			out = append(make([]any, 0, len(vals)-1), vals[:i]...)
+		case !repeat && out != nil:
+			out = append(out, v)
+		}
+	}
+	if out == nil {
+		return vals
+	}
+	return out
+}
+
+// sameTerm is whether two values are the same term (canonicalTermKey).
+func sameTerm(a, b any) bool {
+	switch a.(type) {
+	case int64, uint64, float64, string, bool:
+		return a == b
+	}
+	return canonicalTermKey(a) == canonicalTermKey(b)
+}
+
+// appendDocDates appends a document's dates of a field, as epoch
+// milliseconds, to out.
+func appendDocDates(out []int64, idx *model.Index, field, ft string, v any) []int64 {
+	switch t := v.(type) {
+	case nil:
+		return out
+	case []any:
+		for _, e := range t {
+			out = appendDocDates(out, idx, field, ft, e)
+		}
+		return out
+	}
+	if ms, ok := mapping.DateMillis(idx, field, ft, v); ok {
+		out = append(out, ms)
+	}
+	return out
+}
+
 func flattenTermValues(v any) []any {
 	switch t := v.(type) {
 	case nil:
@@ -1049,7 +1112,7 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 		}
 		var vals []any
 		if ok {
-			vals = flattenTermValues(raw)
+			vals = distinctTermValues(flattenTermValues(raw))
 		}
 		if !mapped && !isJoinField && !hasScript {
 			// Values of unmapped fields (e.g. hidden by dynamic:false) are
@@ -1082,8 +1145,13 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 			if serr != nil {
 				return nil, serr
 			}
-			for _, r := range res {
-				addVal(termsScriptKey(r, useField, valueType, termsScript.Ex != nil), d, false)
+			keys := make([]any, len(res))
+			for i, r := range res {
+				keys[i] = termsScriptKey(r, useField, valueType, termsScript.Ex != nil)
+			}
+			// a document counts once in a bucket, whatever its script gives
+			for _, k := range distinctTermValues(keys) {
+				addVal(k, d, false)
 			}
 			continue
 		}
@@ -1731,6 +1799,7 @@ func dateHistogramAgg(field string, spec map[string]any, docs []map[string]any, 
 	}
 	counts := map[int64]int{}
 	group := map[int64][]map[string]any{}
+	var docKeys, docMs []int64
 	for _, d := range docs {
 		v, ok := aggFieldValue(d, field, pathPrefix)
 		if !ok {
@@ -1739,13 +1808,16 @@ func dateHistogramAgg(field string, spec map[string]any, docs []map[string]any, 
 			}
 			v = missingMs
 		}
-		ms, ok := mapping.DateMillis(idx, resolved, ft, v)
-		if !ok {
-			continue
+		// a document counts once in each bucket its dates fall in
+		docKeys = docKeys[:0]
+		docMs = appendDocDates(docMs[:0], idx, resolved, ft, v)
+		for _, ms := range docMs {
+			if k := startFor(ms); !slices.Contains(docKeys, k) {
+				docKeys = append(docKeys, k)
+				counts[k]++
+				group[k] = append(group[k], d)
+			}
 		}
-		k := startFor(ms)
-		counts[k]++
-		group[k] = append(group[k], d)
 	}
 	keys := []int64{}
 	for k := range counts {

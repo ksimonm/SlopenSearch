@@ -154,6 +154,10 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 	if len(vals) == 0 {
 		return nil, false, nil
 	}
+	if !fallbackSource {
+		// docvalue_fields gives the values as the doc values hold them
+		vals = search.DocValueOrder(ftype, vals)
+	}
 	res := formatted(vals)
 	if spec.format == "" || spec.format == "use_field_mapping" {
 		docSrc, _ := idx.DocSource(id)
