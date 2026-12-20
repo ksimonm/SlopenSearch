@@ -517,7 +517,7 @@ func byQueryConflict(idx *model.Index, id string, seq int64, live bool) ojson.Ob
 // byQueryTargets resolves the indices of a by-query request: one index, alias
 // or data stream, or an expression over several (`_all`, wildcards, lists).
 func (s *Server) byQueryTargets(r *http.Request, name string) ([]*model.Index, *apierr.Error) {
-	expand, err := parseExpandWildcards(r.URL.Query().Get("expand_wildcards"), nil)
+	opts, err := s.parseResolveParams(r, specOpts{})
 	if err != nil {
 		return nil, err
 	}
@@ -531,8 +531,6 @@ func (s *Server) byQueryTargets(r *http.Request, name string) ([]*model.Index, *
 		}
 		return []*model.Index{idx}, nil
 	}
-	opts := s.parseResolveParams(r, specOpts{})
-	opts.expand = expand
 	indices, err := s.resolveSpec(name, opts)
 	if err != nil {
 		return nil, err

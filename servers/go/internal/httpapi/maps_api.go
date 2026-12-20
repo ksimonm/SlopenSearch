@@ -12,7 +12,11 @@ import (
 
 func (s *Server) getMappingAPI(w http.ResponseWriter, r *http.Request, spec, fields string) {
 	defer s.lockAllIndicesRead()()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
@@ -43,7 +47,11 @@ func (s *Server) putMappingAPI(w http.ResponseWriter, r *http.Request, spec stri
 	mapping.NormalizeMapping(body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr3 := s.resolveSpec(spec, o)
 	if apiErr3 != nil {
 		writeError(w, apiErr3)

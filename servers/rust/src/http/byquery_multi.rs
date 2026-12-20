@@ -8,7 +8,7 @@ use axum::response::Response;
 
 use crate::errors::{err_response, json_response, ApiError};
 use crate::http::docs::{delete_by_query_one, update_by_query_one};
-use crate::http::shared::{parse_expand_wildcards, parse_resolve_params, resolve_spec2, ResolveOpts2};
+use crate::http::shared::{parse_resolve_params, resolve_spec2, ResolveOpts2};
 use crate::http::Req;
 use crate::model::Store;
 
@@ -26,11 +26,7 @@ pub(super) fn resolve_targets(store: &Store, req: &Req, name: &str) -> Result<Ve
 }
 
 fn target_options(req: &Req) -> Result<ResolveOpts2, ApiError> {
-    let mut opts = parse_resolve_params(req, ResolveOpts2::default());
-    if let Some(expand) = req.param("expand_wildcards") {
-        opts.expand = Some(parse_expand_wildcards(expand, None)?);
-    }
-    Ok(opts)
+    parse_resolve_params(req, ResolveOpts2::default())
 }
 
 fn run(store: &mut Store, req: &Req, name: &str, delete: bool) -> Response {

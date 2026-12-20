@@ -374,7 +374,10 @@ pub fn create_index_internal(
 // -------------------------------------------------------------- get / delete
 
 pub fn get_index_meta(store: &mut Store, req: &Req, spec: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -420,7 +423,10 @@ pub fn get_index_meta(store: &mut Store, req: &Req, spec: &str) -> Response {
 }
 
 pub fn delete_indices(store: &mut Store, req: &Req, spec: &str) -> Response {
-    let mut o = parse_resolve_params(req, ResolveOpts2::default());
+    let mut o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     o.reject_alias = true;
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
@@ -567,7 +573,10 @@ fn normalize_mapping_view(v: &mut Value) {
 }
 
 pub fn get_mapping_api(store: &mut Store, req: &Req, spec: &str, fields: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -608,7 +617,10 @@ pub fn put_mapping_api(store: &mut Store, req: &Req, spec: &str) -> Response {
         }
         Err(e) => return err_response(e),
     };
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -963,7 +975,10 @@ fn merge_mapping_checked(
 // ---------------------------------------------------------------- settings
 
 pub fn get_settings_api(store: &mut Store, req: &Req, spec: &str, filter: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -998,7 +1013,10 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
             "Validation Failed: 1: no settings to update;",
         ));
     }
-    let mut o = parse_resolve_params(req, ResolveOpts2::default());
+    let mut o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     if o.allow_no_indices.is_none() {
         o.allow_no_indices = Some(false);
     }
@@ -1170,7 +1188,10 @@ pub fn put_block_api(store: &mut Store, req: &Req, spec: &str, block: &str) -> R
     ) {
         return err_response(ApiError::bad(&format!("No block found with name {}", block)));
     }
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -1204,7 +1225,10 @@ pub fn handle_close_open(store: &mut Store, req: &Req, spec: &str, close: bool) 
     if let Some(expand) = o.expand.as_mut() {
         expand.insert("closed".to_string(), true);
     }
-    o = parse_resolve_params(req, o);
+    o = match parse_resolve_params(req, o) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match crate::http::shared::resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),

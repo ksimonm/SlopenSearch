@@ -34,7 +34,11 @@ func indexAliasesView(indices []*model.Index, nameSpec string, includeAll bool) 
 
 func (s *Server) getAliasesIndexed(w http.ResponseWriter, r *http.Request, indexSpec, aliasSpec string) {
 	defer s.lockAllIndicesRead()()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(indexSpec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
@@ -207,7 +211,11 @@ func (s *Server) putAliasAPI(w http.ResponseWriter, r *http.Request, indexSpec, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr3 := s.resolveSpec(indexSpec, o)
 	if apiErr3 != nil {
 		writeError(w, apiErr3)
@@ -269,7 +277,11 @@ func (s *Server) putAliasAPI(w http.ResponseWriter, r *http.Request, indexSpec, 
 func (s *Server) deleteAliasAPI(w http.ResponseWriter, r *http.Request, indexSpec, aliasSpec string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := s.parseResolveParams(r, specOpts{})
+	o, optErr := s.parseResolveParams(r, specOpts{})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr2 := s.resolveSpec(indexSpec, o)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)

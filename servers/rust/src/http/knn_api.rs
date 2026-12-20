@@ -73,7 +73,10 @@ fn stats(req: &Req, filter: &str) -> Response {
 }
 
 fn warmup(store: &mut Store, req: &Req, spec: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),

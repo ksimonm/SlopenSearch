@@ -153,19 +153,306 @@ fn finish_search_result(mut v: Value, req: &Req, explain: bool) -> Value {
     v
 }
 
-fn resolve_for_search(
-    store: &Store,
-    req: &Req,
-    name: &str,
-) -> Result<Vec<String>, ApiError> {
-    let o = crate::http::shared::parse_resolve_params(
+fn search_resolve_opts(req: &Req) -> Result<crate::http::shared::ResolveOpts2, ApiError> {
+    crate::http::shared::parse_resolve_params(
         req,
         crate::http::shared::ResolveOpts2 {
             closed_error: true,
             ..Default::default()
         },
-    );
-    crate::http::shared::resolve_spec2(store, name, &o)
+    )
+}
+
+fn resolve_for_search(
+    store: &Store,
+    req: &Req,
+    name: &str,
+) -> Result<Vec<String>, ApiError> {
+    crate::http::shared::resolve_spec2(store, name, &search_resolve_opts(req)?)
+}
+
+/// The keys an msearch header takes, camelCase forms included.
+const MSEARCH_HEADER_KEYS: &[&str] = &[
+    "index", "indices", "search_type", "searchType", "routing", "preference", "request_cache",
+    "requestCache", "ignore_throttled", "ignoreThrottled", "ccs_minimize_roundtrips", "ccsMinimizeRoundtrips",
+    "allow_partial_search_results",
+    "ignore_unavailable", "ignoreUnavailable", "allow_no_indices", "allowNoIndices",
+    "expand_wildcards", "expandWildcards",
+];
+
+/// The URL parameters of _msearch, and of _msearch/template.
+const MSEARCH_URL_PARAMS: &[&str] = &[
+    "search_type", "max_concurrent_searches", "typed_keys", "pre_filter_shard_size",
+    "max_concurrent_shard_requests", "rest_total_hits_as_int", "ccs_minimize_roundtrips",
+    "ignore_unavailable", "allow_no_indices", "expand_wildcards", "ignore_throttled", "routing",
+    "cancel_after_time_interval", "filter_path", "pretty", "human", "error_trace", "format",
+];
+const MSEARCH_TEMPLATE_URL_PARAMS: &[&str] = &[
+    "search_type", "max_concurrent_searches", "typed_keys", "rest_total_hits_as_int",
+    "ccs_minimize_roundtrips", "routing", "filter_path", "pretty", "human", "error_trace", "format",
+];
+
+/// The URL parameters of an msearch request (of an _msearch/template one)
+/// each of its searches runs with, unless its header gives its own.
+const MSEARCH_ITEM_PARAMS: &[&str] = &[
+    "rest_total_hits_as_int", "typed_keys", "routing", "search_type",
+    "ignore_unavailable", "allow_no_indices", "expand_wildcards",
+];
+const MSEARCH_TEMPLATE_ITEM_PARAMS: &[&str] = &["rest_total_hits_as_int", "typed_keys", "routing", "search_type"];
+
+/// One header of an msearch request.
+struct MsearchHeader {
+    /// The index expressions it targets, when it names any (else the path's).
+    index: Vec<String>,
+    /// Whether its index list has an empty entry, which names no index:
+    /// OpenSearch refuses it before resolving the others.
+    empty_entry: bool,
+    /// Its options as its search's URL parameters.
+    params: Vec<(String, String)>,
+}
+
+/// Reads an msearch header as OpenSearch does: a key or a value it does not
+/// take fails the whole request. Of the options that change nothing here,
+/// only the values are checked.
+fn parse_msearch_header(header: &Value) -> Result<MsearchHeader, ApiError> {
+    use crate::http::shared::{err_not_boolean, expand_wildcards_value, flag_value};
+    let empty = serde_json::Map::new();
+    let o = header.as_object().unwrap_or(&empty);
+    for k in o.keys() {
+        if !MSEARCH_HEADER_KEYS.contains(&k.as_str()) {
+            return Err(ApiError::bad(&format!("key [{}] is not supported in the metadata section", k)));
+        }
+    }
+    // the snake_case name, or the camelCase one OpenSearch also reads
+    let get = |key: &str, camel: &str| o.get(key).or_else(|| o.get(camel)).unwrap_or(&Value::Null);
+    // a number or a boolean names the index it prints as
+    let name = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        _ => None,
+    };
+    let mut empty_entry = false;
+    let index = match get("index", "indices") {
+        // an empty list names every index, not the path's
+        Value::Array(a) if a.is_empty() => vec!["_all".to_string()],
+        Value::Array(a) => {
+            let names: Vec<String> = a.iter().filter_map(name).collect();
+            empty_entry = names.iter().any(|n| n.is_empty());
+            names
+        }
+        v => name(v).into_iter().collect(),
+    };
+    let mut params: Vec<(String, String)> = Vec::new();
+    // a boolean option, by its key or its camelCase one: an empty (or blank)
+    // value is the default when `empty_default`; a refused one fails with
+    // `reason`, naming the value in a caused_by, or with no reason alone
+    let flag = |key: &str, camel: &str, reason: &str, empty_default: bool| -> Result<Option<bool>, ApiError> {
+        let given = if o.contains_key(key) || camel.is_empty() { key } else { camel };
+        match flag_value(o.get(given).unwrap_or(&Value::Null), empty_default) {
+            Ok(b) => Ok(b),
+            Err(shown) => {
+                let parse = format!("Failed to parse value [{}] as only [true] or [false] are allowed.", shown);
+                return Err(if reason.is_empty() {
+                    ApiError::bad(&parse)
+                } else {
+                    ApiError::bad(&reason.replace("{key}", given)).caused_by(ApiError::bad(&parse))
+                })
+            }
+        }
+    };
+    // the options, in the order OpenSearch reads them
+    if let Some(b) = flag("allow_partial_search_results", "", "Could not convert [null] to boolean", false)? {
+        params.push(("allow_partial_search_results".to_string(), b.to_string()));
+    }
+    flag("request_cache", "requestCache", "Could not convert [{key}] to boolean", false)?;
+    match get("search_type", "searchType") {
+        Value::Null => {}
+        v => {
+            let st = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+            check_msearch_search_type(&st)?;
+            params.push(("search_type".to_string(), st));
+        }
+    }
+    flag("ccs_minimize_roundtrips", "ccsMinimizeRoundtrips", "", false)?;
+    if let Some(v) = expand_wildcards_value(get("expand_wildcards", "expandWildcards"))? {
+        params.push(("expand_wildcards".to_string(), v));
+    }
+    for (key, camel) in [
+        ("ignore_unavailable", "ignoreUnavailable"),
+        ("allow_no_indices", "allowNoIndices"),
+        ("ignore_throttled", "ignoreThrottled"),
+    ] {
+        match flag_value(get(key, camel), true) {
+            Ok(Some(b)) if key != "ignore_throttled" => params.push((key.to_string(), b.to_string())),
+            Ok(_) => {}
+            Err(shown) => return Err(err_not_boolean(key, &shown)),
+        }
+    }
+    for key in ["routing", "preference"] {
+        let v = match o.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => continue,
+            Some(other) => other.to_string(),
+        };
+        if !v.is_empty() {
+            params.push((key.to_string(), v));
+        }
+    }
+    Ok(MsearchHeader { index, empty_entry, params })
+}
+
+/// Refuses a search type an msearch request does not run.
+fn check_msearch_search_type(st: &str) -> Result<(), ApiError> {
+    if st == "query_then_fetch" || st == "dfs_query_then_fetch" {
+        return Ok(());
+    }
+    Err(ApiError::bad(&format!("No search type for [{}]", st)))
+}
+
+/// Checks the URL of an msearch request (an _msearch/template one) before
+/// its body is read, in OpenSearch's order: its index options, its numbers
+/// and ccs_minimize_roundtrips. Its search type is checked with each item.
+fn check_msearch_url(req: &Req, template: bool) -> Result<(), ApiError> {
+    use crate::http::shared::{err_not_boolean, flag_value, param_as_boolean, param_as_int};
+    if !template {
+        search_resolve_opts(req)?;
+        if let Some(v) = req.param("ignore_throttled") {
+            if let Err(shown) = flag_value(&Value::String(v.to_string()), true) {
+                return Err(err_not_boolean("ignore_throttled", &shown));
+            }
+        }
+    }
+    if param_as_int(req, "max_concurrent_searches")?.is_some_and(|n| n < 1) {
+        return Err(ApiError::bad("maxConcurrentSearchRequests must be positive"));
+    }
+    if !template {
+        param_as_int(req, "pre_filter_shard_size")?;
+        param_as_int(req, "max_concurrent_shard_requests")?;
+    }
+    param_as_boolean(req, "ccs_minimize_roundtrips", true)?;
+    Ok(())
+}
+
+/// Refuses the shard counts of an _msearch URL that are below one, which
+/// OpenSearch checks once the body is read, when it has searches.
+fn check_msearch_shard_params(req: &Req) -> Result<(), ApiError> {
+    for (key, reason) in [
+        ("pre_filter_shard_size", "preFilterShardSize must be >= 1"),
+        ("max_concurrent_shard_requests", "maxConcurrentShardRequests must be >= 1"),
+    ] {
+        if crate::http::shared::param_as_int(req, key).ok().flatten().is_some_and(|n| n < 1) {
+            return Err(ApiError::bad(reason));
+        }
+    }
+    Ok(())
+}
+
+/// One header and body of an msearch request.
+struct MsearchItem {
+    header: MsearchHeader,
+    body: Value,
+}
+
+fn json_parse_error(e: serde_json::Error) -> ApiError {
+    ApiError::new("json_parse_exception", &format!("{}", e), 400)
+}
+
+fn err_msearch_newline() -> ApiError {
+    ApiError::bad("The msearch request must be terminated by a newline [\n]")
+}
+
+/// Reads the body of an msearch request (an _msearch/template one) as
+/// OpenSearch does, a line at a time, a header then a body: a first newline is
+/// skipped, an empty header is an empty object, an empty body is refused, and
+/// a header with no body after it is read and dropped. The URL's search type, a header, a body or a
+/// rest_total_hits_as_int it refuses fails the whole request, and so does
+/// reaching a last line with no newline.
+fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<MsearchItem>, ApiError> {
+    if raw.is_empty() {
+        return Err(ApiError::new("parse_exception", "request body or source parameter is required", 400));
+    }
+    let mut lines: Vec<&str> = raw.strip_prefix('\n').unwrap_or(raw).split('\n').collect();
+    // what follows the last newline is a line with no newline, unless empty
+    let unfinished = lines.last().is_some_and(|l| !l.is_empty());
+    if !unfinished {
+        lines.pop();
+    }
+    let line = |i: usize, body: bool| -> Result<Value, ApiError> {
+        if unfinished && i == lines.len() - 1 {
+            return Err(err_msearch_newline());
+        }
+        let l = lines[i].trim_end_matches('\r');
+        if l.trim().is_empty() {
+            if body {
+                let mut e = ApiError::new("parsing_exception", "Expected [START_OBJECT] but found [null]", 400);
+                e.fields.insert("line".into(), json!(1));
+                e.fields.insert("col".into(), json!(0));
+                return Err(e);
+            }
+            return Ok(json!({}));
+        }
+        serde_json::from_str(l).map_err(json_parse_error)
+    };
+    let mut items = Vec::new();
+    for i in (0..lines.len()).step_by(2) {
+        let header = line(i, false)?;
+        if let Some(st) = req.param("search_type") {
+            check_msearch_search_type(st)?;
+        }
+        // a header that is not an object is an empty one
+        let header = parse_msearch_header(&header)?;
+        if i + 1 == lines.len() {
+            break;
+        }
+        let body = line(i + 1, true)?;
+        if !template {
+            if let Some(e) = body_has_negative_param(&body) {
+                return Err(e);
+            }
+        }
+        let rest_int = crate::http::shared::param_as_boolean(req, "rest_total_hits_as_int", false)?;
+        if rest_int && !template {
+            // a number tracks hits up to it; a boolean does not
+            if let Some(n) = body.get("track_total_hits").and_then(|t| t.as_f64()) {
+                if n != -1.0 && n != i32::MAX as f64 {
+                    return Err(ApiError::bad(&format!(
+                        "[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got {}",
+                        n as i64
+                    )));
+                }
+            }
+        }
+        items.push(MsearchItem { header, body });
+    }
+    Ok(items)
+}
+
+/// The request an msearch item's search runs as: the request's own
+/// parameters that apply to each search, then its header's. An empty
+/// rest_total_hits_as_int is true.
+fn msearch_item_req(req: &Req, h: &MsearchHeader, target: &str, keys: &[&str]) -> Req {
+    let mut query: Vec<(String, String)> = req
+        .query
+        .iter()
+        .filter(|(k, _)| keys.contains(&k.as_str()))
+        .map(|(k, v)| match (k.as_str(), v.as_str()) {
+            ("rest_total_hits_as_int", "") => (k.clone(), "true".to_string()),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect();
+    for (k, v) in &h.params {
+        query.retain(|(qk, _)| qk != k);
+        query.push((k.clone(), v.clone()));
+    }
+    Req {
+        method: "POST".to_string(),
+        path: format!("/{target}/_search"),
+        query,
+        headers: req.headers.clone(),
+        body: vec![],
+        cancel: req.cancel.clone(),
+        index_access: req.index_access.clone(),
+    }
 }
 
 pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Response {
@@ -275,56 +562,28 @@ fn body_has_negative_param(body: &Value) -> Option<ApiError> {
     None
 }
 
-fn resolve_header_names(
-    store: &Store,
-    req: &Req,
-    header: &Value,
-    path: &str,
-) -> Result<Vec<String>, ApiError> {
-    let ignore = header
-        .get("ignore_unavailable")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mut specs: Vec<String> = Vec::new();
-    if let Some(v) = header.get("index") {
-        match v {
-            Value::String(s) => specs.push(s.clone()),
-            Value::Array(a) => {
-                for x in a {
-                    if let Some(s) = x.as_str() {
-                        specs.push(s.to_string());
-                    }
-                }
+/// The indices an msearch item searches: its header's index list as one
+/// expression, else the path's.
+fn resolve_header_names(store: &Store, req: &Req, h: &MsearchHeader, path: &str) -> Result<Vec<String>, ApiError> {
+    let opts = &search_resolve_opts(req)?;
+    if h.empty_entry {
+        return Err(crate::http::shared::err_index_not_found_named(""));
+    }
+    let spec = if !h.index.is_empty() {
+        h.index.join(",")
+    } else if path.is_empty() {
+        "_all".to_string()
+    } else {
+        path.to_string()
+    };
+    let names = crate::http::shared::resolve_spec2(store, &spec, opts).map_err(|e| {
+        match &req.index_access {
+            Some(access) if !opts.ignore_unavailable && !access.allowed(super::security::SEARCH, &spec) => {
+                access.denied(super::security::SEARCH)
             }
-            _ => {}
+            _ => e,
         }
-    }
-    if specs.is_empty() {
-        specs.push(if path.is_empty() {
-            "_all".to_string()
-        } else {
-            path.to_string()
-        });
-    }
-    let mut names: Vec<String> = Vec::new();
-    for spec in specs {
-        match resolve_for_search(store, req, &spec) {
-            Ok(n) => names.extend(n),
-            Err(e) => {
-                if !ignore {
-                    if let Some(access) = &req.index_access {
-                        if !access.allowed(super::security::SEARCH, &spec) {
-                            return Err(access.denied(super::security::SEARCH));
-                        }
-                    }
-                    return Err(e);
-                }
-            }
-        }
-    }
-    if names.is_empty() && !ignore {
-        return Err(ApiError::not_found("_all"));
-    }
+    })?;
     Ok(names)
 }
 
@@ -332,100 +591,28 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
     if req.method != "POST" && req.method != "GET" {
         return crate::http::method_not_allowed(req, &["GET", "POST"]);
     }
+    if let Err(e) = check_msearch_url(req, template) {
+        return err_response(e);
+    }
     let raw = String::from_utf8_lossy(&req.body).to_string();
-    if !raw.is_empty() && !raw.ends_with('\n') {
-        return err_response(ApiError::new(
-            "illegal_argument_exception",
-            "The msearch request must be terminated by a newline [\n]",
-            400,
-        ));
-    }
-    let mut lines: Vec<&str> = raw
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        return err_response(ApiError::validation(
-            "Validation Failed: 1: no requests added;",
-        ));
-    }
-    if let Ok(header0) = serde_json::from_str::<Value>(lines[0]) {
-        if let Some(o) = header0.as_object() {
-            let allowed = [
-                "index",
-                "search_type",
-                "ignore_unavailable",
-                "preference",
-                "routing",
-                "expand_wildcards",
-                "allow_no_indices",
-            ];
-            for k in o.keys() {
-                if !allowed.contains(&k.as_str()) {
-                    return err_response(ApiError::new(
-                        "illegal_argument_exception",
-                        &format!("key [{}] is not supported in the metadata section", k),
-                        400,
-                    ));
-                }
-            }
+    let items = match parse_msearch_items(req, &raw, template) {
+        Ok(items) => items,
+        Err(e) => return err_response(e),
+    };
+    if !template && !items.is_empty() {
+        if let Err(e) = check_msearch_shard_params(req) {
+            return err_response(e);
         }
     }
-    if lines.len() < 2 {
-        return err_response(ApiError::validation(
-            "Validation Failed: 1: no requests added;",
-        ));
+    let url_params = if template { MSEARCH_TEMPLATE_URL_PARAMS } else { MSEARCH_URL_PARAMS };
+    if let Some(e) = crate::errors::unknown_params(&req.path, &req.query, url_params) {
+        return err_response(e);
     }
-    if lines.len() % 2 == 1 {
-        return err_response(ApiError::validation(
-            "Validation Failed: 1: no requests added;",
-        ));
+    if items.is_empty() {
+        return err_response(ApiError::validation("Validation Failed: 1: no requests added;"));
     }
     let mut responses: Vec<Value> = Vec::new();
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        let header: Value = match serde_json::from_str(lines[i]) {
-            Ok(v) => v,
-            Err(e) => {
-                return err_response(ApiError::new(
-                    "json_parse_exception",
-                    &format!("{}", e),
-                    400,
-                ))
-            }
-        };
-        let mut body: Value = match serde_json::from_str(lines[i + 1]) {
-            Ok(v) => v,
-            Err(e) => {
-                return err_response(ApiError::new(
-                    "json_parse_exception",
-                    &format!("{}", e),
-                    400,
-                ))
-            }
-        };
-        if let Some(o) = header.as_object() {
-            let allowed = [
-                "index",
-                "search_type",
-                "ignore_unavailable",
-                "preference",
-                "routing",
-                "expand_wildcards",
-                "allow_no_indices",
-            ];
-            for k in o.keys() {
-                if !allowed.contains(&k.as_str()) {
-                    return err_response(ApiError::new(
-                        "illegal_argument_exception",
-                        &format!("key [{}] is not supported in the metadata section", k),
-                        400,
-                    ));
-                }
-            }
-        }
-        i += 2;
+    for MsearchItem { header: h, mut body } in items {
         if template {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
             let source = match template_source(store, &body) {
@@ -460,48 +647,16 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
             if let Err(e) = apply_search_option_fixes(&mut body) {
                 return err_response(e);
             }
-        }
-        if let Some(e) = body_has_negative_param(&body) {
-            return err_response(e);
-        }
-        let header_index = header
-            .get("index")
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                Value::Array(a) => a
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(","),
-                _ => String::new(),
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| path.to_string());
-        if crate::http::ccs_api::has_ccs_target(store, &header_index) {
-            let mut sub_query = req.query.clone();
-            if let Some(o) = header.as_object() {
-                for key in ["ignore_unavailable", "allow_no_indices", "expand_wildcards"] {
-                    if let Some(v) = o.get(key) {
-                        let vs = match v {
-                            Value::Bool(b) => b.to_string(),
-                            Value::String(s) => s.clone(),
-                            _ => continue,
-                        };
-                        sub_query.push((key.to_string(), vs));
-                    }
-                }
+            if let Some(e) = body_has_negative_param(&body) {
+                return err_response(e);
             }
-            let sub_req = Req {
-                method: "POST".to_string(),
-                path: format!("/{header_index}/_search"),
-                query: sub_query,
-                headers: req.headers.clone(),
-                body: vec![],
-                cancel: req.cancel.clone(),
-                index_access: req.index_access.clone(),
-            };
+        }
+        let header_index = if h.index.is_empty() { path.to_string() } else { h.index.join(",") };
+        let keys = if template { MSEARCH_TEMPLATE_ITEM_PARAMS } else { MSEARCH_ITEM_PARAMS };
+        let item_req = msearch_item_req(req, &h, &header_index, keys);
+        if crate::http::ccs_api::has_ccs_target(store, &header_index) {
             if let Some((status, mut v)) =
-                crate::http::ccs_api::execute_ccs_search(store, &sub_req, &header_index, Some(&body))
+                crate::http::ccs_api::execute_ccs_search(store, &item_req, &header_index, Some(&body))
             {
                 if let Some(o) = v.as_object_mut() {
                     o.entry("status".to_string()).or_insert_with(|| json!(status));
@@ -510,20 +665,20 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
                 continue;
             }
         }
-        let names = match resolve_header_names(store, req, &header, path) {
+        let names = match resolve_header_names(store, &item_req, &h, path) {
             Ok(n) => n,
             Err(e) => {
                 responses.push(error_item(&e));
                 continue;
             }
         };
-        let spec = if path.is_empty() { "_all".to_string() } else { path.to_string() };
+        let spec = if header_index.is_empty() { "_all".to_string() } else { header_index.clone() };
         let view = crate::model::visibility::enter(store, &names);
-        let result = crate::http::search::run_search(store, &spec, &names, &body, req);
+        let result = crate::http::search::run_search(store, &spec, &names, &body, &item_req);
         crate::model::visibility::leave(store, view);
         match result {
             Ok(v) => {
-                let mut v = finish_search_result(v, req, false);
+                let mut v = finish_search_result(v, &item_req, false);
                 if let Some(o) = v.as_object_mut() {
                     o.insert("status".to_string(), json!(200));
                 }
@@ -537,11 +692,5 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
             }
         }
     }
-    if responses.is_empty() {
-        return err_response(ApiError::validation(
-            "Validation Failed: 1: no requests added;",
-        ));
-    }
-    lines.clear();
     json_response(200, json!({"took": 1, "responses": responses}))
 }

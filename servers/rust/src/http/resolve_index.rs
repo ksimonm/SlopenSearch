@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 use crate::errors::json_response;
 use crate::http::method_not_allowed;
 use crate::resp::glob_match;
-use crate::http::shared::{accept_class, default_expand, parse_expand_wildcards, sorted_index_names};
+use crate::http::shared::{accept_class, default_expand, parse_resolve_params, sorted_index_names, ResolveOpts2};
 use crate::model::Store;
 use crate::http::Req;
 
@@ -15,14 +15,10 @@ pub fn handle_resolve_index(store: &mut Store, req: &Req, spec: &str) -> Respons
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET", "HEAD"]);
     }
-    let mut expand = default_expand();
-    if let Some(v) = req.param("expand_wildcards") {
-        if !v.is_empty() {
-            if let Ok(set) = parse_expand_wildcards(v, None) {
-                expand = set;
-            }
-        }
-    }
+    let expand = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o.expand.unwrap_or_else(default_expand),
+        Err(e) => return crate::errors::err_response(e),
+    };
 
     let mut seen_idx: Vec<String> = vec![];
     let mut seen_alias: Map<String, Value> = Map::new();

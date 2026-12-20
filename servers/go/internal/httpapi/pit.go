@@ -37,9 +37,13 @@ func (s *Server) openPit(w http.ResponseWriter, r *http.Request, name string) {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: reason})
 		return
 	}
+	opts, optErr := s.parseResolveParams(r, specOpts{closedError: true})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	access := scopedIndexAccess(r)
 	unlock := s.lockSearchView()
-	opts := s.parseResolveParams(r, specOpts{closedError: true})
 	indices, apiErr := s.resolveSpec(name, opts)
 	if apiErr == nil && len(indices) == 0 {
 		apiErr = apierr.IndexNotFound(name)

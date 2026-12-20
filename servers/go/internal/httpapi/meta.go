@@ -226,8 +226,11 @@ func (s *Server) handleCloseOpen(w http.ResponseWriter, r *http.Request, indexSp
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := specOpts{expand: map[string]bool{"open": true, "closed": true}}
-	o = s.parseResolveParams(r, o)
+	o, optErr := s.parseResolveParams(r, specOpts{expand: map[string]bool{"open": true, "closed": true}})
+	if optErr != nil {
+		writeError(w, optErr)
+		return
+	}
 	indices, apiErr := s.resolveSpec(indexSpec, o)
 	if apiErr != nil {
 		writeError(w, apiErr)

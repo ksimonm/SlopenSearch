@@ -37,7 +37,10 @@ fn index_aliases_view(store: &Store, names: &[String], name_spec: &str, include_
 }
 
 pub fn get_aliases_indexed(store: &mut Store, req: &Req, index_spec: &str, alias_spec: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, index_spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -208,7 +211,10 @@ pub fn put_alias_api(store: &mut Store, req: &Req, index_spec: &str, alias_name:
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, index_spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -267,7 +273,10 @@ pub fn put_alias_api(store: &mut Store, req: &Req, index_spec: &str, alias_name:
 }
 
 pub fn delete_alias_api(store: &mut Store, req: &Req, index_spec: &str, alias_spec: &str) -> Response {
-    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let o = match parse_resolve_params(req, ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_spec2(store, index_spec, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),

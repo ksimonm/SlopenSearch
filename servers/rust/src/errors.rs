@@ -209,6 +209,17 @@ fn levenshtein_similarity(a: &str, b: &str) -> f64 {
     1.0 - prev[b.len()] as f64 / a.len().max(b.len()) as f64
 }
 
+/// The error for a request's URL parameters that `allowed` does not hold.
+pub fn unknown_params(path: &str, query: &[(String, String)], allowed: &[&str]) -> Option<ApiError> {
+    let mut invalid: Vec<&str> = query.iter().map(|(k, _)| k.as_str()).filter(|k| !allowed.contains(k)).collect();
+    invalid.sort_unstable();
+    invalid.dedup();
+    if invalid.is_empty() {
+        return None;
+    }
+    Some(ApiError::bad(&unrecognized_message(path, &invalid, allowed, "parameter")))
+}
+
 /// BaseRestHandler.unrecognized: "request [p] contains unrecognized parameter(s): [a] -> did you mean [b]?, ..."
 pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], kind: &str) -> String {
     let mut msg = format!(

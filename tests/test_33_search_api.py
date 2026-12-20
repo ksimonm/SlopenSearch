@@ -3396,3 +3396,609 @@ def test_rank_eval_unknown_metric(client, corpus):
         "requests": [{"id": "q1", "request": {"query": {"match_all": {}}}, "ratings": []}],
         "metric": {"bogus": {}}}), 400, "x_content_parse_exception", "named_object_not_found_exception")
     assert err["reason"].endswith("[rank_eval] failed to parse field [metric]")
+
+
+@pytest.fixture
+def wildcard_states(client, index_factory):
+    p = _uid("sa-ew")
+    index_factory(name=f"{p}-open", settings=SINGLE)
+    index_factory(name=f"{p}-closed", settings=SINGLE)
+    index_factory(name=f"{p}-hidden", settings={**SINGLE, "index.hidden": True})
+    r = client.post(f"/{p}-closed/_close")
+    assert r.status_code == 200, r.text
+    return p
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("open", ["open"]),
+    ("open,closed", ["closed", "open"]),
+    ("all", ["closed", "hidden", "open"]),
+    ("none,open", ["open"]),
+    ("open,none", []),
+    ("all,none,closed", ["closed"]),
+    ("", []),
+    ("open,", ["open"]),
+    (",", []),
+])
+def test_expand_wildcards_states_apply_in_order(client, wildcard_states, value, expected):
+    r = client.get(f"/_resolve/index/{wildcard_states}-*", params={"expand_wildcards": value})
+    assert r.status_code == 200, r.text
+    names = sorted(i["name"][len(wildcard_states) + 1:] for i in r.json()["indices"])
+    assert names == expected
+
+
+@pytest.mark.parametrize("value,bad", [(",open", ""), ("open,,closed", ""), (" open", " open"), ("OPEN", "OPEN"),
+                                       ("bogus", "bogus")])
+@pytest.mark.parametrize("endpoint", ["_search", "_count", "_resolve/index"])
+def test_expand_wildcards_bad_value(client, wildcard_states, endpoint, value, bad):
+    target = f"{wildcard_states}-*"
+    path = f"/_resolve/index/{target}" if endpoint == "_resolve/index" else f"/{target}/{endpoint}"
+    err = _err(client.get(path, params={"expand_wildcards": value}), 400, "illegal_argument_exception")
+    assert err["reason"] == f"No valid expand wildcard value [{bad}]"
+
+
+def test_search_expand_wildcards_empty_matches_nothing(client, wildcard_states):
+    res = _s(client, f"{wildcard_states}-*", expand_wildcards="")
+    assert res["_shards"]["total"] == 0
+    assert res["hits"]["total"] == {"value": 0, "relation": "eq"}
+
+
+@pytest.mark.parametrize("key", ["ignore_unavailable", "allow_no_indices"])
+@pytest.mark.parametrize("value", ["maybe", "TRUE", "1"])
+def test_index_option_must_be_true_or_false(client, corpus, key, value):
+    err = _err(_search(client, corpus, method="GET", **{key: value}), 400, "illegal_argument_exception")
+    assert err["reason"] == f"Could not convert [{key}] to boolean"
+    assert err["caused_by"]["reason"] == f"Failed to parse value [{value}] as only [true] or [false] are allowed."
+
+
+def test_index_option_empty_is_the_default(client, corpus):
+    missing = _uid("sa-missing")
+    err = _err(_search(client, f"{corpus},{missing}", method="GET", ignore_unavailable=""), 404,
+               "index_not_found_exception")
+    assert err["reason"] == f"no such index [{missing}]"
+    res = _s(client, f"{_uid('sa-none')}-*", allow_no_indices="")
+    assert res["_shards"]["total"] == 0
+
+
+def test_msearch_index_matching_nothing_is_empty(client):
+    r = _msearch(client, [{"index": _uid("sa-none") + "-*"}, {"query": {"match_all": {}}}])
+    assert r.status_code == 200, r.text
+    item = r.json()["responses"][0]
+    assert item["status"] == 200
+    assert item["_shards"]["total"] == 0
+    assert item["hits"]["total"] == {"value": 0, "relation": "eq"}
+
+
+def test_msearch_header_allow_no_indices_false(client):
+    pattern = _uid("sa-none") + "-*"
+    r = _msearch(client, [{"index": pattern, "allow_no_indices": False}, {"query": {"match_all": {}}}])
+    assert r.status_code == 200, r.text
+    item = r.json()["responses"][0]
+    assert item["status"] == 404
+    assert item["error"]["type"] == "index_not_found_exception"
+    assert item["error"]["reason"] == f"no such index [{pattern}]"
+
+
+def test_msearch_url_allow_no_indices_false(client):
+    pattern = _uid("sa-none") + "-*"
+    r = _msearch(client, [{"index": pattern}, {"query": {"match_all": {}}}], allow_no_indices="false")
+    assert r.status_code == 200, r.text
+    assert r.json()["responses"][0]["status"] == 404
+
+
+def test_msearch_header_expand_wildcards_none(client, corpus):
+    r = _msearch(client, [{"index": corpus[:-3] + "*", "expand_wildcards": "none"}, {"query": {"match_all": {}}}])
+    assert r.status_code == 200, r.text
+    item = r.json()["responses"][0]
+    assert item["status"] == 200
+    assert item["hits"]["total"] == {"value": 0, "relation": "eq"}
+
+
+def test_msearch_header_ignore_unavailable_keeps_the_other_indices(client, corpus):
+    missing = _uid("sa-missing")
+    r = _msearch(client, [{"index": f"{corpus},{missing}", "ignore_unavailable": True},
+                          {"query": {"match_all": {}}, "size": 0}])
+    assert r.status_code == 200, r.text
+    item = r.json()["responses"][0]
+    assert item["status"] == 200
+    assert item["hits"]["total"]["value"] == len(DOCS)
+
+
+@pytest.mark.parametrize("key,value,reason,cause", [
+    ("expand_wildcards", "bogus", "No valid expand wildcard value [bogus]", None),
+    ("allow_no_indices", "maybe", "Could not convert [allow_no_indices] to boolean",
+     "Failed to parse value [maybe] as only [true] or [false] are allowed."),
+    ("ignore_unavailable", "maybe", "Could not convert [ignore_unavailable] to boolean",
+     "Failed to parse value [maybe] as only [true] or [false] are allowed."),
+    ("allow_no_indices", 1, "Could not convert [allow_no_indices] to boolean",
+     "Failed to parse value [1] as only [true] or [false] are allowed."),
+])
+def test_msearch_header_bad_index_option_fails_the_request(client, corpus, key, value, reason, cause):
+    r = _msearch(client, [{"index": corpus}, {"size": 0}, {"index": corpus, key: value}, {"size": 0}])
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+    assert (err.get("caused_by") or {}).get("reason") == cause
+
+
+@pytest.mark.parametrize("value", [["open", "hidden"], "open,hidden"])
+def test_msearch_header_expand_wildcards_list_or_string(client, corpus, value):
+    r = _msearch(client, [{"index": corpus[:-3] + "*", "expand_wildcards": value}, {"size": 0}])
+    assert r.status_code == 200, r.text
+    assert r.json()["responses"][0]["hits"]["total"]["value"] >= len(DOCS)
+
+
+@pytest.mark.parametrize("value", ["false", False])
+def test_msearch_header_option_over_the_url(client, value):
+    pattern = _uid("sa-none") + "-*"
+    r = _msearch(client, [{"index": pattern, "allow_no_indices": value}, {"size": 0}], allow_no_indices="true")
+    assert r.status_code == 200, r.text
+    assert r.json()["responses"][0]["status"] == 404
+
+
+def test_msearch_template_header_index_options(client, corpus):
+    pattern = _uid("sa-none") + "-*"
+    tpl = {"source": {"size": 0, "query": {"match_all": {}}}}
+    res = _ok(_msearch(client, [
+        {"index": f"{corpus},{_uid('sa-missing')}", "ignore_unavailable": True}, tpl,
+        {"index": pattern, "allow_no_indices": False}, tpl,
+        {"index": pattern}, tpl,
+    ], path="/_msearch/template"))
+    assert res["responses"][0]["hits"]["total"]["value"] == len(DOCS)
+    assert res["responses"][1]["status"] == 404
+    assert res["responses"][1]["error"]["type"] == "index_not_found_exception"
+    assert res["responses"][2]["status"] == 200
+    assert res["responses"][2]["hits"]["total"]["value"] == 0
+
+
+def test_msearch_template_header_bad_index_option_fails_the_request(client, corpus):
+    tpl = {"source": {"size": 0, "query": {"match_all": {}}}}
+    r = _msearch(client, [{"index": corpus}, tpl, {"index": corpus, "allow_no_indices": "maybe"}, tpl],
+                 path="/_msearch/template")
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "Could not convert [allow_no_indices] to boolean"
+
+
+def test_msearch_header_filtered_alias(client, corpus_pair):
+    falias = corpus_pair["falias"]
+    direct = _s(client, falias, {"query": {"match_all": {}}})
+    r = _msearch(client, [{"index": falias}, {"query": {"match_all": {}}}])
+    assert r.status_code == 200, r.text
+    item = r.json()["responses"][0]
+    assert item["status"] == 200
+    assert sorted(_ids(item)) == sorted(_ids(direct))
+    assert item["hits"]["total"]["value"] < len(DOCS)
+
+
+def test_msearch_header_camel_case_keys(client, corpus):
+    pattern = _uid("sa-none") + "-*"
+    res = _ok(_msearch(client, [
+        {"indices": pattern, "allowNoIndices": False}, {"size": 0},
+        {"indices": [corpus, _uid("sa-missing")], "ignoreUnavailable": True}, {"size": 0},
+        {"index": corpus[:-3] + "*", "expandWildcards": "none"}, {"size": 0},
+        {"index": corpus, "searchType": "dfs_query_then_fetch"}, {"size": 0},
+    ]))
+    assert [i["status"] for i in res["responses"]] == [404, 200, 200, 200]
+    assert res["responses"][1]["hits"]["total"]["value"] == len(DOCS)
+    assert res["responses"][2]["hits"]["total"]["value"] == 0
+    assert res["responses"][3]["hits"]["total"]["value"] == len(DOCS)
+
+
+@pytest.mark.parametrize("value", ["", []])
+@pytest.mark.parametrize("path", ["/{index}/_msearch", "/{index}/_msearch/template"])
+def test_msearch_header_empty_index_names_every_index(client, corpus_pair, path, value):
+    # an index key with nothing in it searches every index, not the path's
+    body = {"size": 0, "aggs": {"i": {"terms": {"field": "_index", "include": f"{corpus_pair['a']}|{corpus_pair['b']}"}}}}
+    if path.endswith("template"):
+        body = {"source": body}
+    res = _ok(_msearch(client, [{"index": value}, body], path=path.format(index=corpus_pair["a"])))
+    keys = sorted(b["key"] for b in res["responses"][0]["aggregations"]["i"]["buckets"])
+    assert keys == sorted([corpus_pair["a"], corpus_pair["b"]])
+
+
+@pytest.mark.parametrize("value", ["bogus", "query_and_fetch", ""])
+@pytest.mark.parametrize("key", ["search_type", "searchType"])
+def test_msearch_header_bad_search_type_fails_the_request(client, corpus, key, value):
+    r = _msearch(client, [{"index": corpus}, {"size": 0}, {"index": corpus, key: value}, {"size": 0}])
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == f"No search type for [{value}]"
+
+
+@pytest.mark.parametrize("key,value,reason,cause", [
+    ("request_cache", "maybe", "Could not convert [request_cache] to boolean",
+     "Failed to parse value [maybe] as only [true] or [false] are allowed."),
+    ("request_cache", "", "Could not convert [request_cache] to boolean",
+     "Failed to parse value [] as only [true] or [false] are allowed."),
+    ("ignore_throttled", "maybe", "Could not convert [ignore_throttled] to boolean",
+     "Failed to parse value [maybe] as only [true] or [false] are allowed."),
+    ("allow_partial_search_results", "maybe", "Could not convert [null] to boolean",
+     "Failed to parse value [maybe] as only [true] or [false] are allowed."),
+    ("ccs_minimize_roundtrips", "maybe", "Failed to parse value [maybe] as only [true] or [false] are allowed.", None),
+    ("ignoreUnavailable", "maybe", "Could not convert [ignore_unavailable] to boolean",
+     "Failed to parse value [maybe] as only [true] or [false] are allowed."),
+])
+def test_msearch_header_bad_flag_fails_the_request(client, corpus, key, value, reason, cause):
+    r = _msearch(client, [{"index": corpus}, {"size": 0}, {"index": corpus, key: value}, {"size": 0}])
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+    assert (err.get("caused_by") or {}).get("reason") == cause
+
+
+@pytest.mark.parametrize("key,value", [
+    ("request_cache", True), ("request_cache", "false"), ("ignore_throttled", ""), ("ignore_throttled", None),
+    ("ccs_minimize_roundtrips", False), ("allow_partial_search_results", True), ("search_type", None),
+    ("ignore_unavailable", ""), ("allow_no_indices", None), ("routing", None), ("preference", "_local"),
+])
+def test_msearch_header_flag_accepted(client, corpus, key, value):
+    res = _ok(_msearch(client, [{"index": corpus, key: value}, {"size": 0}]))
+    assert res["responses"][0]["status"] == 200
+    assert res["responses"][0]["hits"]["total"]["value"] == len(DOCS)
+
+
+def test_msearch_header_allow_partial_search_results(client, corpus, index_factory):
+    other = index_factory(settings=SINGLE, mappings={"properties": {"n": {"type": "text"}}})
+    _bulk_ids(client, other, {"m": {"n": "x"}})
+    body = {"size": 0, "sort": [{"n": "asc"}]}
+    res = _ok(_msearch(client, [
+        {"index": f"{corpus},{other}"}, body,
+        {"index": f"{corpus},{other}", "allow_partial_search_results": False}, body,
+    ]))
+    first, second = res["responses"]
+    assert first["status"] == 200
+    assert first["_shards"]["failed"] == 1
+    assert first["_shards"]["failures"][0]["index"] == other
+    assert second["status"] == 400
+    assert second["error"]["reason"] == "Partial shards failure"
+
+
+@pytest.mark.parametrize("param", ["preference", "request_cache", "timeout", "allow_partial_search_results", "bogus"])
+def test_msearch_url_parameter_not_taken(client, corpus, param):
+    err = _err(_msearch(client, [{"index": corpus}, {"size": 0}], **{param: "true"}), 400,
+               "illegal_argument_exception")
+    assert err["reason"].startswith(f"request [/_msearch] contains unrecognized parameter: [{param}]")
+
+
+@pytest.mark.parametrize("param,value,reason", [
+    ("search_type", "bogus", "No search type for [bogus]"),
+    ("ignore_unavailable", "maybe", "Could not convert [ignore_unavailable] to boolean"),
+    ("expand_wildcards", "bogus", "No valid expand wildcard value [bogus]"),
+])
+def test_msearch_bad_url_parameter_fails_the_request(client, corpus, param, value, reason):
+    # the header's own value does not save it
+    r = _msearch(client, [{"index": corpus, "ignore_unavailable": True, "expand_wildcards": "open"}, {"size": 0}],
+                 **{param: value})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+
+
+@pytest.mark.parametrize("path", ["/_msearch", "/_msearch/template"])
+def test_msearch_url_parameters_reach_each_search(client, corpus, path):
+    body = {"size": 0} if path == "/_msearch" else {"source": {"size": 0}}
+    res = _ok(_msearch(client, [{"index": corpus}, body], path=path,
+                       rest_total_hits_as_int="true", max_concurrent_searches="2"))
+    assert res["responses"][0]["status"] == 200
+    assert res["responses"][0]["hits"]["total"] == len(DOCS)
+
+
+@pytest.mark.parametrize("param", ["ignore_unavailable", "expand_wildcards", "pre_filter_shard_size", "bogus"])
+def test_msearch_template_url_parameter_not_taken(client, corpus, param):
+    r = _msearch(client, [{"index": corpus}, {"source": {"size": 0}}], path="/_msearch/template", **{param: "1"})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"].startswith(f"request [/_msearch/template] contains unrecognized parameter: [{param}]")
+
+
+@pytest.mark.parametrize("path", ["/_msearch", "/_msearch/template"])
+@pytest.mark.parametrize("entries", [
+    ["{a}", "{a}"],
+    ["{a}", "{a}*"],
+    ["{a}*", "-{b}"],
+    ["{alias}", "{a}"],
+])
+def test_msearch_header_index_list_is_one_expression(client, corpus_pair, path, entries):
+    # duplicates and overlaps count once, and an exclusion applies to the entries before it
+    names = [e.format(**corpus_pair) for e in entries]
+    direct = _s(client, ",".join(names), {"size": 0})["hits"]["total"]["value"]
+    body = {"size": 0} if path == "/_msearch" else {"source": {"size": 0}}
+    res = _ok(_msearch(client, [{"index": names}, body], path=path))
+    assert res["responses"][0]["hits"]["total"]["value"] == direct
+
+
+@pytest.mark.parametrize("value,name", [(5, "5"), ([True], "true"), ([1.5], "1.5")])
+def test_msearch_header_index_number_or_boolean(client, value, name):
+    item = _ok(_msearch(client, [{"index": value}, {"size": 0}]))["responses"][0]
+    assert item["status"] == 404
+    assert item["error"]["type"] == "index_not_found_exception"
+    assert item["error"]["reason"] == f"no such index [{name}]"
+
+
+@pytest.mark.parametrize("path", ["/_msearch", "/_msearch/template"])
+@pytest.mark.parametrize("entries,options", [
+    (["", "{a}"], {}),
+    (["{a}", ""], {"ignore_unavailable": True}),
+    (["{missing}", ""], {}),
+    (["{missing}*", ""], {"allow_no_indices": False}),
+])
+def test_msearch_header_empty_index_entry(client, corpus, path, entries, options):
+    # an empty entry names no index, refused before the other entries are looked up
+    names = [e.format(a=corpus, missing=_uid("sa-missing")) for e in entries]
+    body = {"size": 0} if path == "/_msearch" else {"source": {"size": 0}}
+    item = _ok(_msearch(client, [{"index": names, **options}, body], path=path))["responses"][0]
+    assert item["status"] == 404
+    assert item["error"]["type"] == "index_not_found_exception"
+    assert item["error"]["reason"] == "no such index []"
+
+
+@pytest.mark.parametrize("value,bad", [
+    (["open,closed"], "open,closed"),
+    ([""], ""),
+    (["open", ""], ""),
+    ([["open"]], "[open]"),
+    (["open", ["closed", "hidden"]], "[closed, hidden]"),
+])
+def test_msearch_header_expand_wildcards_list_entry_is_one_state(client, corpus, value, bad):
+    r = _msearch(client, [{"index": corpus, "expand_wildcards": value}, {"size": 0}])
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == f"No valid expand wildcard value [{bad}]"
+
+
+@pytest.mark.parametrize("header", ["x", [], 5])
+def test_msearch_header_not_an_object_is_empty(client, corpus, header):
+    res = _ok(_msearch(client, [header, {"size": 0}], path=f"/{corpus}/_msearch"))
+    assert res["responses"][0]["status"] == 200
+    assert res["responses"][0]["hits"]["total"]["value"] == len(DOCS)
+
+
+NOT_AN_INT = "Failed to parse int parameter [{key}] with value [{value}]"
+
+
+@pytest.mark.parametrize("path", ["/_msearch", "/_msearch/template"])
+@pytest.mark.parametrize("key,value,reason", [
+    ("max_concurrent_searches", "x", NOT_AN_INT),
+    ("max_concurrent_searches", "", NOT_AN_INT),
+    ("max_concurrent_searches", "1.5", NOT_AN_INT),
+    ("max_concurrent_searches", " 5", NOT_AN_INT),
+    ("max_concurrent_searches", "99999999999", NOT_AN_INT),
+    ("max_concurrent_searches", "0", "maxConcurrentSearchRequests must be positive"),
+    ("max_concurrent_searches", "-1", "maxConcurrentSearchRequests must be positive"),
+    ("ccs_minimize_roundtrips", "x", "Failed to parse value [x] as only [true] or [false] are allowed."),
+    ("rest_total_hits_as_int", "x", "Failed to parse value [x] as only [true] or [false] are allowed."),
+])
+def test_msearch_url_parameter_value_refused(client, corpus, path, key, value, reason):
+    body = {"size": 0} if path == "/_msearch" else {"source": {"size": 0}}
+    err = _err(_msearch(client, [{"index": corpus}, body], path=path, **{key: value}), 400,
+               "illegal_argument_exception")
+    assert err["reason"] == reason.format(key=key, value=value)
+    if reason == NOT_AN_INT:
+        assert err["caused_by"]["type"] == "number_format_exception"
+        assert err["caused_by"]["reason"] == f'For input string: "{value}"'
+
+
+@pytest.mark.parametrize("key,value,reason", [
+    ("pre_filter_shard_size", "x", NOT_AN_INT),
+    ("pre_filter_shard_size", "", NOT_AN_INT),
+    ("pre_filter_shard_size", "0", "preFilterShardSize must be >= 1"),
+    ("max_concurrent_shard_requests", "x", NOT_AN_INT),
+    ("max_concurrent_shard_requests", "-1", "maxConcurrentShardRequests must be >= 1"),
+    ("ignore_throttled", "x", "Could not convert [ignore_throttled] to boolean"),
+])
+def test_msearch_url_search_parameter_value_refused(client, corpus, key, value, reason):
+    err = _err(_msearch(client, [{"index": corpus}, {"size": 0}], **{key: value}), 400,
+               "illegal_argument_exception")
+    assert err["reason"] == reason.format(key=key, value=value)
+
+
+@pytest.mark.parametrize("path", ["/_msearch", "/_msearch/template"])
+def test_msearch_url_parameter_values_accepted(client, corpus, path):
+    body = {"size": 0} if path == "/_msearch" else {"source": {"size": 0}}
+    params = {"max_concurrent_searches": "+5", "ccs_minimize_roundtrips": "", "rest_total_hits_as_int": ""}
+    if path == "/_msearch":
+        params.update(pre_filter_shard_size="+1", max_concurrent_shard_requests="5", ignore_throttled="")
+    res = _ok(_msearch(client, [{"index": corpus}, body], path=path, **params))
+    # an empty rest_total_hits_as_int is true
+    assert res["responses"][0]["hits"]["total"] == len(DOCS)
+
+
+@pytest.mark.parametrize("track,ok", [(10, False), (0, False), (True, True), (False, True), (-1, True),
+                                      (2147483647, True)])
+def test_msearch_rest_total_hits_as_int_with_a_limit(client, corpus, track, ok):
+    r = _msearch(client, [{"index": corpus}, {"size": 0}, {"index": corpus}, {"size": 0, "track_total_hits": track}],
+                 rest_total_hits_as_int="true")
+    if ok:
+        assert r.status_code == 200, r.text
+        return
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == ("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not "
+                             f"accurate, got {track}")
+
+
+@pytest.mark.parametrize("params,lines,reason", [
+    ({"max_concurrent_searches": "x", "ignore_throttled": "x"}, None, "Could not convert [ignore_throttled] to boolean"),
+    ({"allow_no_indices": "x", "ignore_unavailable": "y"}, None, "Could not convert [ignore_unavailable] to boolean"),
+    ({"ignore_throttled": "x", "allow_no_indices": "y"}, None, "Could not convert [allow_no_indices] to boolean"),
+    ({"max_concurrent_searches": "x", "pre_filter_shard_size": "y"}, None,
+     "Failed to parse int parameter [max_concurrent_searches] with value [x]"),
+    ({"pre_filter_shard_size": "y", "max_concurrent_shard_requests": "z"}, None,
+     "Failed to parse int parameter [pre_filter_shard_size] with value [y]"),
+    ({"max_concurrent_shard_requests": "0", "pre_filter_shard_size": "0"}, None, "preFilterShardSize must be >= 1"),
+    ({"search_type": "bogus", "max_concurrent_searches": "x"}, None,
+     "Failed to parse int parameter [max_concurrent_searches] with value [x]"),
+    ({"search_type": "bogus", "ccs_minimize_roundtrips": "x"}, None,
+     "Failed to parse value [x] as only [true] or [false] are allowed."),
+    ({"rest_total_hits_as_int": "x", "search_type": "bogus"}, None, "No search type for [bogus]"),
+    ({"max_concurrent_shard_requests": "0", "bogus": "1"}, None, "maxConcurrentShardRequests must be >= 1"),
+    ({"rest_total_hits_as_int": "x", "bogus": "1"}, None,
+     "Failed to parse value [x] as only [true] or [false] are allowed."),
+    ({"rest_total_hits_as_int": "x"}, "bad second header",
+     "Failed to parse value [x] as only [true] or [false] are allowed."),
+    ({"ccs_minimize_roundtrips": "x"}, "bad first header",
+     "Failed to parse value [x] as only [true] or [false] are allowed."),
+    ({"pre_filter_shard_size": "0"}, "bad second header", "key [bogus] is not supported in the metadata section"),
+    ({"bogus": "1"}, "bad second header", "key [bogus] is not supported in the metadata section"),
+    ({"rest_total_hits_as_int": "x"}, "negative from", "[from] parameter cannot be negative, found [-1]"),
+])
+def test_msearch_checks_in_order(client, corpus, params, lines, reason):
+    items = {
+        None: [{"index": corpus}, {"size": 0}],
+        "bad first header": [{"index": corpus, "bogus": 1}, {"size": 0}],
+        "bad second header": [{"index": corpus}, {"size": 0}, {"index": corpus, "bogus": 1}, {"size": 0}],
+        "negative from": [{"index": corpus}, {"from": -1}],
+    }[lines]
+    err = _err(_msearch(client, items, **params), 400)
+    assert err["reason"] == reason
+
+
+def test_index_options_read_ignore_unavailable_first(client, corpus):
+    err = _err(_search(client, corpus, method="GET", allow_no_indices="x", ignore_unavailable="y"), 400,
+               "illegal_argument_exception")
+    assert err["reason"] == "Could not convert [ignore_unavailable] to boolean"
+
+
+@pytest.mark.parametrize("target", ["{none}-*", "{missing},{none}-*"])
+def test_wildcard_matching_nothing_fails_with_ignore_unavailable(client, target):
+    # allow_no_indices=false refuses a wildcard that matches nothing, whatever ignore_unavailable says
+    none = _uid("sa-none")
+    target = target.format(none=none, missing=_uid("sa-missing"))
+    err = _err(client.get(f"/{target}/_count", params={"allow_no_indices": "false", "ignore_unavailable": "true"}),
+               404, "index_not_found_exception")
+    assert err["reason"] == f"no such index [{none}-*]"
+    item = _ok(_msearch(client, [{"index": target, "allow_no_indices": False, "ignore_unavailable": True},
+                                 {"size": 0}]))["responses"][0]
+    assert item["status"] == 404
+    assert item["error"]["reason"] == f"no such index [{none}-*]"
+
+
+@pytest.mark.parametrize("endpoint", ["_delete_by_query", "_update_by_query"])
+@pytest.mark.parametrize("key,value,reason", [
+    ("ignore_unavailable", "yes", "Could not convert [ignore_unavailable] to boolean"),
+    ("allow_no_indices", "x", "Could not convert [allow_no_indices] to boolean"),
+    ("expand_wildcards", "bogus", "No valid expand wildcard value [bogus]"),
+])
+def test_by_query_on_one_index_checks_index_options(client, corpus, endpoint, key, value, reason):
+    r = client.post(f"/{corpus}/{endpoint}", params={key: value}, json={"query": {"match_none": {}}})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+
+
+@pytest.mark.parametrize("path", ["/_resolve/index/{p}-*", "/{p}-*/_field_caps", "/{p}-*/_search_shards"])
+@pytest.mark.parametrize("key,value,reason", [
+    ("ignore_unavailable", "yes", "Could not convert [ignore_unavailable] to boolean"),
+    ("allow_no_indices", "x", "Could not convert [allow_no_indices] to boolean"),
+    ("expand_wildcards", "bogus", "No valid expand wildcard value [bogus]"),
+])
+def test_index_options_checked_on_more_endpoints(client, wildcard_states, path, key, value, reason):
+    r = client.get(path.format(p=wildcard_states), params={key: value, "fields": "*"})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+
+
+@pytest.mark.parametrize("endpoint,params,expected", [
+    ("_field_caps", {}, ["open"]),
+    ("_field_caps", {"expand_wildcards": "open,hidden"}, ["hidden", "open"]),
+    ("_search_shards", {}, ["open"]),
+    ("_search_shards", {"expand_wildcards": "all"}, ["closed", "hidden", "open"]),
+])
+def test_field_caps_and_search_shards_expand_wildcards(client, wildcard_states, endpoint, params, expected):
+    p = wildcard_states
+    res = _ok(client.get(f"/{p}-*/{endpoint}", params={"fields": "*", **params} if endpoint == "_field_caps" else params))
+    assert sorted(i[len(p) + 1:] for i in res["indices"]) == expected
+
+
+def _msearch_raw(client, payload, path="/_msearch", **params):
+    return client.post(path, content=payload.encode(), headers=ND, params=params or None)
+
+
+@pytest.mark.parametrize("path,params,payload,status,etype,reason", [
+    # the URL is checked before the body is read, and its search type with the first header
+    ("/_msearch", {"expand_wildcards": "foo"}, '{}\n{"size": 0}', 400, "illegal_argument_exception",
+     "No valid expand wildcard value [foo]"),
+    ("/_msearch", {"search_type": "bad"}, '{"bogus": 1}\n{"size": 0}\n', 400, "illegal_argument_exception",
+     "No search type for [bad]"),
+    ("/_msearch", {"search_type": "bad", "pre_filter_shard_size": "0"}, '{}\n{"size": 0}\n', 400,
+     "illegal_argument_exception", "No search type for [bad]"),
+    # a missing newline is found on reaching the last line
+    ("/_msearch", {"foo": "1"}, '{}\n{"size": 0}', 400, "illegal_argument_exception",
+     "The msearch request must be terminated by a newline [\n]"),
+    ("/_msearch", {}, '{"bogus": 1}\n{"size": 0}', 400, "illegal_argument_exception",
+     "key [bogus] is not supported in the metadata section"),
+    # with no searches, an unknown parameter comes first, and the shard counts and search type are not checked
+    ("/_msearch", {"foo": "1"}, "\n", 400, "illegal_argument_exception",
+     "request [/_msearch] contains unrecognized parameter: [foo]"),
+    ("/_msearch/template", {"foo": "1"}, "\n", 400, "illegal_argument_exception",
+     "request [/_msearch/template] contains unrecognized parameter: [foo]"),
+    ("/_msearch", {"pre_filter_shard_size": "0"}, "\n", 400, "action_request_validation_exception",
+     "Validation Failed: 1: no requests added;"),
+    ("/_msearch/template", {"search_type": "bad"}, "\n", 400, "action_request_validation_exception",
+     "Validation Failed: 1: no requests added;"),
+    ("/_msearch", {}, "", 400, "parse_exception", "request body or source parameter is required"),
+    ("/_msearch/template", {}, "", 400, "parse_exception", "request body or source parameter is required"),
+])
+def test_msearch_body_and_url_checks_in_order(client, path, params, payload, status, etype, reason):
+    err = _err(_msearch_raw(client, payload, path, **params), status, etype)
+    assert err["reason"] == reason
+
+
+def test_msearch_header_without_a_body(client, corpus):
+    # a last header with no body is read, and dropped
+    err = _err(_msearch_raw(client, '{"bogus": 1}\n'), 400, "illegal_argument_exception")
+    assert err["reason"] == "key [bogus] is not supported in the metadata section"
+    h = json.dumps({"index": corpus})
+    assert len(_ok(_msearch_raw(client, f'{h}\n{{"size": 0}}\n{h}\n'))["responses"]) == 1
+
+
+@pytest.mark.parametrize("header", ["{i}", ""])
+def test_msearch_empty_header_line(client, corpus, header):
+    # a first newline is skipped; an empty header line is an empty header
+    header = header.replace("{i}", json.dumps({"index": corpus}))
+    res = _ok(_msearch_raw(client, f'\n{header}\n{{"size": 0}}\n'))
+    assert [x["status"] for x in res["responses"]] == [200]
+
+
+@pytest.mark.parametrize("body", ["", " "])
+def test_msearch_empty_body_line_refused(client, corpus, body):
+    err = _err(_msearch_raw(client, json.dumps({"index": corpus}) + "\n" + body + "\n"), 400, "parsing_exception")
+    assert err["reason"] == "Expected [START_OBJECT] but found [null]"
+    assert (err["line"], err["col"]) == (1, 0)
+
+
+@pytest.mark.parametrize("header,reason", [
+    ({"expand_wildcards": "foo", "ignore_unavailable": "x"}, "No valid expand wildcard value [foo]"),
+    ({"request_cache": "x", "allow_partial_search_results": "y"}, "Could not convert [null] to boolean"),
+    ({"search_type": "bad", "request_cache": "x"}, "Could not convert [request_cache] to boolean"),
+    ({"search_type": "bad", "ccs_minimize_roundtrips": "x"}, "No search type for [bad]"),
+    ({"ccs_minimize_roundtrips": "x", "expand_wildcards": "foo"},
+     "Failed to parse value [x] as only [true] or [false] are allowed."),
+    ({"ignore_throttled": "x", "allow_no_indices": "y"}, "Could not convert [allow_no_indices] to boolean"),
+    ({"requestCache": "x"}, "Could not convert [requestCache] to boolean"),
+    ({"ignoreThrottled": "x"}, "Could not convert [ignore_throttled] to boolean"),
+])
+def test_msearch_header_options_checked_in_order(client, corpus, header, reason):
+    err = _err(_msearch(client, [{"index": corpus, **header}, {"size": 0}]), 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+
+
+def test_msearch_header_camel_case_flags(client, corpus):
+    header = {"index": corpus, "requestCache": True, "ccsMinimizeRoundtrips": False, "ignoreThrottled": True}
+    assert [x["status"] for x in _ok(_msearch(client, [header, {"size": 0}]))["responses"]] == [200]
+
+
+def test_msearch_blank_boolean_is_the_default(client, corpus):
+    header = {"index": corpus, "ignore_unavailable": " ", "ignore_throttled": " "}
+    assert [x["status"] for x in _ok(_msearch(client, [header, {"size": 0}]))["responses"]] == [200]
+    params = {"ignore_unavailable": " ", "ccs_minimize_roundtrips": " ", "rest_total_hits_as_int": " ",
+              "ignore_throttled": " "}
+    res = _ok(_msearch(client, [{"index": corpus}, {"size": 0}], **params))
+    assert isinstance(res["responses"][0]["hits"]["total"], dict)
+    # request_cache takes no blank value
+    err = _err(_msearch(client, [{"index": corpus, "request_cache": " "}, {"size": 0}]), 400)
+    assert err["reason"] == "Could not convert [request_cache] to boolean"
+
+
+def test_msearch_refused_list_value_printed(client, corpus):
+    err = _err(_msearch(client, [{"index": corpus, "ignore_unavailable": ["true"]}, {"size": 0}]), 400)
+    assert err["caused_by"]["reason"] == "Failed to parse value [[true]] as only [true] or [false] are allowed."
+
+
+def test_msearch_rest_total_hits_as_int_with_a_fractional_limit(client, corpus):
+    err = _err(_msearch(client, [{"index": corpus}, {"size": 0, "track_total_hits": 5.5}],
+                        rest_total_hits_as_int="true"), 400, "illegal_argument_exception")
+    assert err["reason"] == ("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not "
+                             "accurate, got 5")
