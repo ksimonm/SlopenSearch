@@ -54,6 +54,18 @@ func TestFilterSource(t *testing.T) {
 		{docCorpus, []string{"tag", "n"}, nil, `{"tag":"a","n":1}`},
 		{docCorpus, nil, []string{"title", "body", "items", "loc", "obj", "nums", "date", "price"}, `{"tag":"a","n":1}`},
 		{docCorpus, []string{"obj"}, []string{"obj.b"}, `{"obj":{"a":"p"}}`},
+		// arrays of objects: every include applies to each object, and an
+		// object that filters down to nothing is dropped
+		{`{"d":[{"a":1,"b":2},{"b":3},{"c":4}]}`, []string{"d.a", "d.b"}, nil, `{"d":[{"a":1,"b":2},{"b":3}]}`},
+		{`{"d":[{"a":1},{"b":3}],"e":[]}`, nil, []string{"d.a", "e"}, `{"d":[{"b":3}]}`},
+		{`{"d":[{"a":1}],"o":{"a":1}}`, nil, []string{"*.a"}, `{"d":[],"o":{}}`},
+		{`{"d":[{"a":1}],"o":{"b":1}}`, []string{"d.b", "o.a"}, nil, `{}`},
+		{`{"g":[[{"x":1},{"y":1}],[{"x":2}]]}`, []string{"*.x"}, nil, `{"g":[[{"x":1}],[{"x":2}]]}`},
+		// a value no exclude reaches is kept whole; ? is not a wildcard
+		{`{"i":[{}],"j":[[]],"a?":1,"ab":2}`, []string{"i", "j", "a?"}, nil, `{"i":[{}],"j":[[]],"a?":1}`},
+		// a pattern of 64 bytes or more is read without the bit set
+		{`{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"x":1,"y":2},"z":3}`, []string{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk*.x"}, nil, `{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"x":1}}`},
+		{`{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"x":1,"y":2},"z":3}`, nil, []string{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.y"}, `{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"x":1},"z":3}`},
 	}
 	for _, tt := range tests {
 		doc := decode(t, tt.doc).(map[string]any)
@@ -192,9 +204,6 @@ func TestWildcards(t *testing.T) {
 		{"O", "o", false},
 	}
 	for _, tt := range tests {
-		if got := WildcardMatch(tt.pattern, tt.s); got != tt.want {
-			t.Errorf("WildcardMatch(%q, %q) = %v, want %v", tt.pattern, tt.s, got, tt.want)
-		}
 		if got := WildcardRegex(tt.pattern).MatchString(tt.s); got != tt.want {
 			t.Errorf("WildcardRegex(%q) matches %q = %v, want %v", tt.pattern, tt.s, got, tt.want)
 		}

@@ -201,19 +201,22 @@ func visitRawNumeric(idx *model.Index, field string, hit Hit, hasMissingFloat bo
 	}
 }
 
-func countRawFieldValues(v any) int {
-	switch t := v.(type) {
+// countDocValues counts a document's values of a field of type ftype as its
+// doc values hold them: a keyword, wildcard or ip value it repeats counts
+// once.
+func countDocValues(ftype string, v any) int {
+	switch v.(type) {
 	case nil:
 		return 0
 	case []any:
-		n := 0
-		for _, e := range t {
-			n += countRawFieldValues(e)
-		}
-		return n
 	default:
 		return 1
 	}
+	vals := flattenTermValues(v)
+	if search.SortedSetType(ftype) {
+		return len(distinctTermValues(vals))
+	}
+	return len(vals)
 }
 
 func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model.Index, allDocs bool) (any, *apierr.Error) {
@@ -269,7 +272,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 					}
 					id := order[pos]
 					raw, _ := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
-					n := countRawFieldValues(raw)
+					n := countDocValues(fieldType, raw)
 					if n == 0 && hasMissing {
 						n = 1
 					}
@@ -285,7 +288,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 					continue
 				}
 				raw, _ := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
-				n := countRawFieldValues(raw)
+				n := countDocValues(fieldType, raw)
 				if n == 0 && hasMissing {
 					n = 1
 				}
@@ -296,7 +299,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		if allDocs {
 			for _, id := range idx.Order {
 				raw, _ := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
-				n := countRawFieldValues(raw)
+				n := countDocValues(fieldType, raw)
 				if n == 0 && hasMissing {
 					n = 1
 				}
@@ -306,7 +309,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		}
 		for _, hit := range hits {
 			raw, _ := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
-			n := countRawFieldValues(raw)
+			n := countDocValues(fieldType, raw)
 			if n == 0 && hasMissing {
 				n = 1
 			}

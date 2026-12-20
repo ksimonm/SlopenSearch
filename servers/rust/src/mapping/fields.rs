@@ -1177,6 +1177,64 @@ pub fn parse_date_nanos_any(def: &Map<String, Value>, s: &str) -> Option<i64> {
     parse_date_any(def, s).and_then(|ms| ms.checked_mul(1_000_000))
 }
 
+/// Field types whose doc values are a sorted set: sorted, and each value once.
+pub fn sorted_set_type(ftype: &str) -> bool {
+    matches!(ftype, "keyword" | "wildcard" | "ip" | "constant_keyword")
+}
+
+/// Field types whose doc values are sorted numbers, repeats kept.
+pub fn sorted_numeric_type(ftype: &str) -> bool {
+    matches!(
+        ftype,
+        "long" | "integer" | "short" | "byte" | "unsigned_long" | "token_count" | "double" | "float"
+            | "half_float" | "scaled_float" | "date" | "date_nanos" | "boolean"
+    )
+}
+
+/// A document's values of a field of type `ftype` in the order of its doc
+/// values: sorted, and each once for a sorted set (an ip by its 16 bytes, so
+/// `::1` comes before `10.0.0.1`). Values of other types, or of more than one
+/// kind, are kept as they are.
+pub fn doc_value_order(ftype: &str, mut vals: Vec<Value>) -> Vec<Value> {
+    let set = sorted_set_type(ftype);
+    if vals.len() < 2 || !(set || sorted_numeric_type(ftype)) {
+        return vals;
+    }
+    let ip_key = |v: &Value| -> Option<[u8; 16]> {
+        match v.as_str()?.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(a) => Some(a.to_ipv6_mapped().octets()),
+            std::net::IpAddr::V6(a) => Some(a.octets()),
+        }
+    };
+    let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
+        match (a, b) {
+            (Value::String(_), Value::String(_)) if ftype == "ip" => Some(ip_key(a)?.cmp(&ip_key(b)?)),
+            (Value::String(x), Value::String(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+            (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+            (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+                (Some(x), Some(y)) => Some(x.cmp(&y)),
+                _ => match (x.as_u64(), y.as_u64()) {
+                    (Some(x), Some(y)) => Some(x.cmp(&y)),
+                    _ => x.as_f64()?.partial_cmp(&y.as_f64()?),
+                },
+            },
+            _ => None,
+        }
+    };
+    if vals.windows(2).any(|w| cmp(&w[0], &w[1]).is_none()) {
+        return vals;
+    }
+    let ordered = |w: &[Value]| cmp(&w[0], &w[1]).is_some_and(|o| if set { o.is_lt() } else { o.is_le() });
+    if vals.windows(2).all(ordered) {
+        return vals;
+    }
+    vals.sort_by(|a, b| cmp(a, b).unwrap_or(std::cmp::Ordering::Equal));
+    if set {
+        vals.dedup_by(|a, b| cmp(a, b) == Some(std::cmp::Ordering::Equal));
+    }
+    vals
+}
+
 pub fn canonical_ip(s: &str) -> Result<String, i32> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     if let Some(idx) = s.find('/') {

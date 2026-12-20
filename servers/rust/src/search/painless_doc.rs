@@ -174,6 +174,14 @@ fn doc_values_for(idx: &Index, id: &str, vals: &Map<String, Value>, field: &str,
                 .collect();
             dv("GeoPoints", out)
         }
+        _ if crate::mapping::fields::sorted_set_type(ft) => {
+            let out = crate::mapping::fields::doc_value_order(ft, raw.to_vec());
+            let str_of = |v: &Value| match v {
+                Value::String(s) => PV::str(s),
+                other => PV::str(&other.to_string()),
+            };
+            dv("Strings", out.iter().map(str_of).collect())
+        }
         _ => {
             let mut out: Vec<String> = raw
                 .iter()

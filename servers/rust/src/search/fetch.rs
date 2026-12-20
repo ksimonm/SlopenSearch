@@ -353,6 +353,8 @@ pub(crate) fn doc_values_output(
         }
         return Ok(None);
     }
+    // docvalue_fields gives the doc values; the fields API keeps the source's order
+    let vals = if fallback_source { vals } else { vals.map(|v| crate::mapping::fields::doc_value_order(&ftype, v)) };
     let vals = match vals {
         Some(v) if out_format.is_empty() || out_format == "use_field_mapping" => {
             Some(crate::search::javanum::java_field_values(idx, id, field, &ftype, v, fallback_source))

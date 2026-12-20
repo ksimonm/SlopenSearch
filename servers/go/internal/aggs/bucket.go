@@ -151,7 +151,7 @@ func aggDocHasValues(d map[string]any, idx *model.Index, f missingField, resolve
 			}
 		}
 	}
-	v, _ := mapping.FieldValue(d, resolved)
+	v, _ := search.AggDocValue(d, resolved)
 	var flat []any
 	flattenMetricRaw(v, &flat)
 	return len(flat) > 0
@@ -478,6 +478,7 @@ func dateRangeAgg(name, field string, spec map[string]any, docs []map[string]any
 	}
 	buckets := []any{}
 	keyedBuckets := ojson.Object{}
+	var docMs []int64
 	for _, x := range parsed {
 		var bucketDocs []map[string]any
 		for _, d := range docs {
@@ -488,17 +489,13 @@ func dateRangeAgg(name, field string, spec map[string]any, docs []map[string]any
 				}
 				v = missing
 			}
-			ms, ok := mapping.DateMillis(idx, resolved, ft, v)
-			if !ok {
-				continue
+			// a document is in the range when any of its dates is
+			docMs = appendDocDates(docMs[:0], idx, resolved, ft, v)
+			if slices.ContainsFunc(docMs, func(ms int64) bool {
+				return (!x.hasFrom || ms >= x.from) && (!x.hasTo || ms < x.to)
+			}) {
+				bucketDocs = append(bucketDocs, d)
 			}
-			if x.hasFrom && ms < x.from {
-				continue
-			}
-			if x.hasTo && ms >= x.to {
-				continue
-			}
-			bucketDocs = append(bucketDocs, d)
 		}
 		b := map[string]any{"doc_count": len(bucketDocs)}
 		fromS, toS := "*", "*"
@@ -652,18 +649,14 @@ func ipRangeAgg(name, field string, spec map[string]any, docs []map[string]any, 
 			if !ok {
 				continue
 			}
-			s, _ := jsonv.ToString(v)
-			ip := ipToBytes(s)
-			if ip == nil {
-				continue
+			// a document is in the range when any of its addresses is
+			if slices.ContainsFunc(flattenTermValues(v), func(e any) bool {
+				s, _ := jsonv.ToString(e)
+				ip := ipToBytes(s)
+				return ip != nil && (!x.hasFrom || !ipLess(ip, x.from)) && (!x.hasTo || ipLess(ip, x.to))
+			}) {
+				bucketDocs = append(bucketDocs, d)
 			}
-			if x.hasFrom && ipLess(ip, x.from) {
-				continue
-			}
-			if x.hasTo && !ipLess(ip, x.to) {
-				continue
-			}
-			bucketDocs = append(bucketDocs, d)
 		}
 		b := map[string]any{"doc_count": len(bucketDocs)}
 		fromS, toS := "*", "*"
@@ -903,10 +896,10 @@ func multiTermsAgg(name string, spec map[string]any, docs []map[string]any, idx 
 	for _, d := range docs {
 		combos := [][]any{{}}
 		for _, fi := range infos {
-			v, ok := mapping.FieldValue(d, fi.resolved)
+			v, ok := search.AggDocValue(d, fi.resolved)
 			var vals []any
 			if ok {
-				vals = flattenTermValues(v)
+				vals = distinctTermValues(flattenTermValues(v))
 			}
 			if len(vals) == 0 {
 				if fi.hasMiss {
@@ -1217,13 +1210,9 @@ func compositeAgg(name string, spec map[string]any, docs []map[string]any, idx *
 				g.docs = append(g.docs, d)
 				return
 			}
-			seen := map[string]bool{}
+			// as in OpenSearch, a document counts once for each of its
+			// values, so a repeated number counts again
 			for _, v := range lists[i] {
-				ck := compositeCanon([]any{v})
-				if seen[ck] {
-					continue
-				}
-				seen[ck] = true
 				rec(i+1, append(vals, v))
 			}
 		}
@@ -1353,35 +1342,47 @@ func compositeValues(src *compositeSource, doc map[string]any, idx *model.Index,
 		}
 		return out, true
 	case "histogram":
-		f, ok := jsonv.ToFloat(v)
-		if !ok {
-			if src.missingBucket {
-				return []any{nil}, true
+		out := []any{}
+		for _, e := range flattenTermValues(v) {
+			if f, ok := jsonv.ToFloat(e); ok {
+				out = append(out, math.Floor((f-float64(src.offsetMs))/src.interval)*src.interval+float64(src.offsetMs))
 			}
-			return nil, false
 		}
-		k := math.Floor((f-float64(src.offsetMs))/src.interval)*src.interval + float64(src.offsetMs)
-		return []any{k}, true
+		return compositeKeys(out, src)
 	case "date_histogram":
-		ms, ok := mapping.DateMillis(idx, resolved, src.ft, v)
-		if !ok {
-			if src.missingBucket {
-				return []any{nil}, true
+		out := []any{}
+		for _, e := range flattenTermValues(v) {
+			ms, ok := mapping.DateMillis(idx, resolved, src.ft, e)
+			if !ok {
+				continue
 			}
-			return nil, false
+			shifted := ms - src.offsetMs
+			var k int64
+			if src.isFixed {
+				k = tzBucketStart(shifted, src.fixedMs, "", src.zone)
+			} else {
+				k = tzBucketStart(shifted, 0, src.calUnit, src.zone)
+			}
+			k += src.offsetMs
+			if src.format != "" {
+				out = append(out, formatDateHistKey(k, src.format, src.loc, src.tz != ""))
+			} else {
+				out = append(out, k)
+			}
 		}
-		shifted := ms - src.offsetMs
-		var k int64
-		if src.isFixed {
-			k = tzBucketStart(shifted, src.fixedMs, "", src.zone)
-		} else {
-			k = tzBucketStart(shifted, 0, src.calUnit, src.zone)
-		}
-		k += src.offsetMs
-		if src.format != "" {
-			return []any{formatDateHistKey(k, src.format, src.loc, src.tz != "")}, true
-		}
-		return []any{k}, true
+		return compositeKeys(out, src)
+	}
+	return nil, false
+}
+
+// compositeKeys is a source's keys for a document: one per value, or the
+// missing bucket's when it has none.
+func compositeKeys(keys []any, src *compositeSource) ([]any, bool) {
+	if len(keys) > 0 {
+		return keys, true
+	}
+	if src.missingBucket {
+		return []any{nil}, true
 	}
 	return nil, false
 }
@@ -1932,9 +1933,7 @@ func autoDateHistogramAgg(field string, spec map[string]any, docs []map[string]a
 		if !ok {
 			continue
 		}
-		if ms, ok := mapping.DateMillis(idx, resolved, ft, v); ok {
-			vals = append(vals, ms)
-		}
+		vals = appendDocDates(vals, idx, resolved, ft, v)
 	}
 	if len(vals) == 0 {
 		return map[string]any{"buckets": []any{}, "interval": "1s"}, nil
@@ -1968,18 +1967,22 @@ func autoDateHistogramAgg(field string, spec map[string]any, docs []map[string]a
 	hi := autoBucketStart(maxV, chosen, loc, lo)
 	counts := map[int64]int{}
 	group := map[int64][]map[string]any{}
+	var docKeys, docMs []int64
 	for _, d := range docs {
 		v, ok := aggFieldValue(d, field, pathPrefix)
 		if !ok {
 			continue
 		}
-		ms, ok := mapping.DateMillis(idx, resolved, ft, v)
-		if !ok {
-			continue
+		// a document counts once in each bucket its dates fall in
+		docKeys = docKeys[:0]
+		docMs = appendDocDates(docMs[:0], idx, resolved, ft, v)
+		for _, ms := range docMs {
+			if k := autoBucketStart(ms, chosen, loc, lo); !slices.Contains(docKeys, k) {
+				docKeys = append(docKeys, k)
+				counts[k]++
+				group[k] = append(group[k], d)
+			}
 		}
-		k := autoBucketStart(ms, chosen, loc, lo)
-		counts[k]++
-		group[k] = append(group[k], d)
 	}
 	buckets := []any{}
 	for k := lo; ; k = autoNext(k, chosen, loc) {

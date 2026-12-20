@@ -4002,3 +4002,83 @@ def test_msearch_rest_total_hits_as_int_with_a_fractional_limit(client, corpus):
                         rest_total_hits_as_int="true"), 400, "illegal_argument_exception")
     assert err["reason"] == ("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not "
                              "accurate, got 5")
+
+
+# _source filtering follows OpenSearch's XContentMapValues.filter: a pattern
+# names a path and all under it, `*` matches dots too, and an object or array
+# that filters down to nothing is left out of an array.
+SOURCE_FILTER_DOC = {"a": [{"x": 1}, {"y": 2}, {"x": 3, "y": 4}], "b": [{"y": 1}], "c": {"y": 1}, "e": [], "f": {},
+                     "g": [[{"x": 1}, {"y": 1}], [{"x": 2}]], "i": [{}], "j": [[]]}
+
+
+@pytest.fixture(scope="module")
+def source_filter_index(client):
+    name = _uid("sa-srcfilter")
+    _make_index(client, name, {"dynamic": False}, {"1": SOURCE_FILTER_DOC})
+    yield name
+    client.delete(f"/{name}", params={"ignore_unavailable": "true"})
+
+
+@pytest.mark.parametrize("spec,expected", [
+    (["a.x"], {"a": [{"x": 1}, {"x": 3}]}),
+    (["a.x", "b", "c.x"], {"a": [{"x": 1}, {"x": 3}], "b": [{"y": 1}]}),
+    (["g.x"], {"g": [[{"x": 1}], [{"x": 2}]]}),
+    (["e", "f", "i", "j"], {"e": [], "f": {}, "i": [{}], "j": [[]]}),
+    (["e.x", "f.x", "i.x"], {}),
+    (["*.x"], {"a": [{"x": 1}, {"x": 3}], "g": [[{"x": 1}], [{"x": 2}]]}),
+    ({"excludes": ["a.x"]}, {"a": [{"y": 2}, {"y": 4}], "b": [{"y": 1}], "c": {"y": 1}, "e": [], "f": {},
+                             "g": [[{"x": 1}, {"y": 1}], [{"x": 2}]], "i": [{}], "j": [[]]}),
+    ({"excludes": ["*.y"]}, {"a": [{"x": 1}, {"x": 3}], "b": [], "c": {}, "e": [], "f": {},
+                            "g": [[{"x": 1}], [{"x": 2}]], "i": [], "j": []}),
+    ({"excludes": ["e", "i.x"]}, {"a": [{"x": 1}, {"y": 2}, {"x": 3, "y": 4}], "b": [{"y": 1}], "c": {"y": 1}, "f": {},
+                                 "g": [[{"x": 1}, {"y": 1}], [{"x": 2}]], "i": [], "j": [[]]}),
+    ({"includes": ["a"], "excludes": ["a.x"]}, {"a": [{"y": 2}, {"y": 4}]}),
+    ({"includes": ["a.x", "b.y"], "excludes": ["b"]}, {"a": [{"x": 1}, {"x": 3}]}),
+])
+def test_source_filter_through_arrays_of_objects(client, source_filter_index, spec, expected):
+    res = _s(client, source_filter_index, {"_source": spec})
+    assert res["hits"]["hits"][0]["_source"] == expected
+
+
+def test_source_filter_through_arrays_of_objects_on_get(client, source_filter_index):
+    r = client.get(f"/{source_filter_index}/_source/1", params={"_source_excludes": "a.y,b.y"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"a": [{"x": 1}, {"x": 3}], "b": [], "c": {"y": 1}, "e": [], "f": {},
+                        "g": [[{"x": 1}, {"y": 1}], [{"x": 2}]], "i": [{}], "j": [[]]}
+
+
+# docvalue_fields and a script's doc give the doc values: a keyword's or ip's
+# sorted and each once (an ip by its 16 bytes), a number's sorted with repeats;
+# the fields API keeps the source's order.
+DOC_VALUES_MAPPING = {"properties": {"k": {"type": "keyword"}, "n": {"type": "long"}, "ip": {"type": "ip"},
+                                     "o": {"properties": {"k": {"type": "keyword"}}}}}
+DOC_VALUES_DOC = {"k": ["b", "a", "b"], "n": [5, -1, 5], "ip": ["10.0.0.9", "::1", "10.0.0.1", "10.0.0.9"],
+                  "o": [{"k": "y"}, {"k": "x"}, {"k": "y"}]}
+
+
+@pytest.fixture(scope="module")
+def doc_values_index(client):
+    name = _uid("sa-docvalues")
+    _make_index(client, name, DOC_VALUES_MAPPING, {"1": DOC_VALUES_DOC})
+    yield name
+    client.delete(f"/{name}", params={"ignore_unavailable": "true"})
+
+
+DOC_VALUES = {"k": ["a", "b"], "n": [-1, 5, 5], "ip": ["::1", "10.0.0.1", "10.0.0.9"], "o.k": ["x", "y"]}
+
+
+def test_docvalue_fields_in_doc_value_order(client, doc_values_index):
+    res = _s(client, doc_values_index, {"docvalue_fields": list(DOC_VALUES)})
+    assert res["hits"]["hits"][0]["fields"] == DOC_VALUES
+
+
+def test_script_doc_in_doc_value_order(client, doc_values_index):
+    source = "def l = []; for (v in doc[params.f]) l.add(v.toString()); return l"
+    fields = {f: {"script": {"source": source, "params": {"f": f}}} for f in DOC_VALUES}
+    res = _s(client, doc_values_index, {"script_fields": fields})
+    assert res["hits"]["hits"][0]["fields"] == {f: [str(v) for v in vals] for f, vals in DOC_VALUES.items()}
+
+
+def test_fields_api_keeps_source_order(client, doc_values_index):
+    res = _s(client, doc_values_index, {"fields": ["k", "n", "o.k"], "_source": False})
+    assert res["hits"]["hits"][0]["fields"] == {"k": ["b", "a", "b"], "n": [5, -1, 5], "o.k": ["y", "x", "y"]}

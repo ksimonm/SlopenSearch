@@ -5,152 +5,6 @@ use crate::mapping::mapping_field_def;
 use crate::model::Index;
 use serde_json::{json, Map, Value};
 
-pub(crate) fn collect_leaf_paths(v: &Value, prefix: &str, out: &mut Vec<String>) {
-    match v {
-        Value::Object(m) => {
-            if m.is_empty() {
-                if !prefix.is_empty() {
-                    out.push(prefix.to_string());
-                }
-                return;
-            }
-            for (k, child) in m {
-                let p = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{}.{}", prefix, k)
-                };
-                if child.is_object() || child.is_array() {
-                    collect_leaf_paths(child, &p, out);
-                } else {
-                    out.push(p);
-                }
-            }
-        }
-        Value::Array(a) => {
-            if a.is_empty() {
-                if !prefix.is_empty() {
-                    out.push(prefix.to_string());
-                }
-                return;
-            }
-            for child in a {
-                if child.is_object() || child.is_array() {
-                    collect_leaf_paths(child, prefix, out);
-                } else {
-                    out.push(prefix.to_string());
-                }
-            }
-        }
-        _ => {
-            if !prefix.is_empty() {
-                out.push(prefix.to_string());
-            }
-        }
-    }
-}
-
-pub(crate) fn segment_match(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if !pattern.contains('*') && !pattern.contains('?') {
-        return pattern == value;
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = value.chars().collect();
-    let (mut i, mut j, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
-    while j < v.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
-            star = Some(i);
-            mark = j;
-            i += 1;
-        } else if let Some(s) = star {
-            i = s + 1;
-            mark += 1;
-            j = mark;
-        } else {
-            return false;
-        }
-    }
-    while i < p.len() && p[i] == '*' {
-        i += 1;
-    }
-    i == p.len()
-}
-
-pub(crate) fn path_matches(pattern: &str, leaf: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let ps: Vec<&str> = pattern.split('.').collect();
-    let ls: Vec<&str> = leaf.split('.').collect();
-    for (i, p) in ps.iter().enumerate() {
-        match ls.get(i) {
-            Some(l) => {
-                if !segment_match(p, l) {
-                    return false;
-                }
-            }
-            None => return false,
-        }
-    }
-    true
-}
-
-pub(crate) fn merge_path(out: &mut Map<String, Value>, src: &Value, segs: &[String]) {
-    if segs.is_empty() {
-        return;
-    }
-    let joined = segs.join(".");
-    if let Some(v) = src.as_object().and_then(|o| o.get(&joined)) {
-        out.insert(joined, v.clone());
-        return;
-    }
-    let seg = &segs[0];
-    if segs.len() == 1 {
-        if let Some(o) = src.as_object() {
-            if let Some(v) = o.get(seg) {
-                out.insert(seg.clone(), v.clone());
-            }
-        }
-        return;
-    }
-    let Some(child) = src.as_object().and_then(|o| o.get(seg)) else {
-        return;
-    };
-    if let Some(arr) = child.as_array() {
-        if !out.get(seg).map(|v| v.is_array()).unwrap_or(false) {
-            out.insert(seg.clone(), Value::Array(vec![]));
-        }
-        if let Some(out_arr) = out.get_mut(seg).and_then(|v| v.as_array_mut()) {
-            if out_arr.len() < arr.len() {
-                out_arr.resize(arr.len(), Value::Object(Map::new()));
-            }
-            for (i, e) in arr.iter().enumerate() {
-                if e.is_object() {
-                    if !out_arr[i].is_object() {
-                        out_arr[i] = Value::Object(Map::new());
-                    }
-                    if let Some(m) = out_arr[i].as_object_mut() {
-                        merge_path(m, e, &segs[1..]);
-                    }
-                }
-            }
-        }
-    } else if child.is_object() {
-        if !out.get(seg).map(|v| v.is_object()).unwrap_or(false) {
-            out.insert(seg.clone(), Value::Object(Map::new()));
-        }
-        if let Some(m) = out.get_mut(seg).and_then(|v| v.as_object_mut()) {
-            merge_path(m, child, &segs[1..]);
-        }
-    }
-}
-
 pub(crate) fn mapping_source_spec(idx: &Index) -> Option<Value> {
     let src = idx.mappings.get("_source")?.as_object()?;
     let inc = src
@@ -278,57 +132,193 @@ pub(crate) fn source_filter_patterns(spec: &Value) -> (Vec<String>, Vec<String>)
     (includes, excludes)
 }
 
+/// `doc` with only the `spec`'s includes (every field when there are none)
+/// less its excludes, as OpenSearch's XContentMapValues.filter: a pattern
+/// names a path and everything under it, `*` matches any text (dots too), an
+/// object or array that filters down to nothing is dropped from an array,
+/// and kept under a key only when that key is itself included.
 pub(crate) fn filter_source(doc: &Value, spec: &Value) -> Value {
-    let (mut includes, excludes) = source_filter_patterns(spec);
-    // With every field selected, these values are copied as whole top-level
-    // keys by merge_path. Copy the object once instead of rebuilding each key.
-    if excludes.is_empty() && (includes.is_empty() || includes.iter().any(|p| p == "*"))
-        && doc.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
-            !key.is_empty() && match value {
-                Value::Object(object) => object.is_empty(),
-                Value::Array(items) => items.iter().all(|item| !item.is_object() && !item.is_array()),
-                _ => true,
-            }
-        }))
-    {
+    let (includes, excludes) = source_filter_patterns(spec);
+    if excludes.is_empty() && (includes.is_empty() || includes.iter().any(|p| p == "*")) {
         return doc.clone();
     }
-    if includes.is_empty() {
-        includes.push("*".to_string());
+    let subtree = |ps: Vec<String>| ps.into_iter().flat_map(|p| [format!("{p}.*"), p]).collect();
+    let f = SourceFilter { includes: subtree(includes.clone()), excludes: subtree(excludes) };
+    match doc {
+        Value::Object(m) => Value::Object(f.filter_map(m, "", includes.is_empty())),
+        other => other.clone(),
     }
-    let mut leaves = Vec::new();
-    collect_leaf_paths(doc, "", &mut leaves);
-    let mut out = Map::new();
-    for leaf in leaves {
-        let inc = includes.iter().any(|p| path_matches(p, &leaf));
-        let exc = excludes.iter().any(|p| path_matches(p, &leaf));
-        if inc && !exc {
-            let segs: Vec<String> = leaf.split('.').map(|s| s.to_string()).collect();
-            merge_path(&mut out, doc, &segs);
+}
+
+struct SourceFilter {
+    includes: Vec<String>,
+    excludes: Vec<String>,
+}
+
+/// Reads `text` with `pattern`, where only `*` is special: whether the
+/// pattern matches all of it, and whether it matches a text that starts with it.
+fn run_pattern(pattern: &[u8], text: &[u8]) -> (bool, bool) {
+    if pattern.len() < 128 {
+        return run_pattern_bits(pattern, text);
+    }
+    let n = pattern.len() + 1;
+    let close_stars = |states: &mut [bool]| {
+        for i in 0..pattern.len() {
+            if states[i] && pattern[i] == b'*' {
+                states[i + 1] = true;
+            }
+        }
+    };
+    let mut cur = vec![false; n];
+    let mut next = vec![false; n];
+    cur[0] = true;
+    close_stars(&mut cur);
+    for &c in text {
+        next.fill(false);
+        let mut alive = false;
+        for i in 0..pattern.len() {
+            if !cur[i] {
+                continue;
+            }
+            if pattern[i] == b'*' {
+                next[i] = true;
+                alive = true;
+            } else if pattern[i] == c {
+                next[i + 1] = true;
+                alive = true;
+            }
+        }
+        if !alive {
+            return (false, false);
+        }
+        close_stars(&mut next);
+        std::mem::swap(&mut cur, &mut next);
+    }
+    (cur[pattern.len()], true)
+}
+
+/// [`run_pattern`] with the positions a match can be at as bits of a u128.
+fn run_pattern_bits(pattern: &[u8], text: &[u8]) -> (bool, bool) {
+    let mut stars = 0u128;
+    for (i, &c) in pattern.iter().enumerate() {
+        if c == b'*' {
+            stars |= 1 << i;
         }
     }
-    for pat in &excludes {
-        if let Some(prefix) = pat.strip_suffix(".*") {
-            if !prefix.is_empty() && includes.iter().any(|p| path_matches(p, prefix)) {
-                if let Some(v) = crate::jsonv::field_value(doc, prefix) {
-                    if v.is_object() && out.get(prefix).is_none() {
-                        let segs: Vec<&str> = prefix.split('.').collect();
-                        if segs.len() == 1 {
-                            out.insert(prefix.to_string(), json!({}));
-                        } else {
-                            let mut cur = &mut out;
-                            for seg in &segs[..segs.len() - 1] {
-                                if !cur.get(*seg).map(|v| v.is_object()).unwrap_or(false) {
-                                    cur.insert(seg.to_string(), Value::Object(Map::new()));
-                                }
-                                cur = cur.get_mut(*seg).unwrap().as_object_mut().unwrap();
-                            }
-                            cur.insert(segs[segs.len() - 1].to_string(), json!({}));
-                        }
+    // a `*` at a position also lets the match move past it
+    let close = |mut s: u128| {
+        loop {
+            let next = s | ((s & stars) << 1);
+            if next == s {
+                return s;
+            }
+            s = next;
+        }
+    };
+    let mut cur = close(1);
+    for &c in text {
+        let mut next = cur & stars;
+        for (i, &p) in pattern.iter().enumerate() {
+            if p == c && cur & (1 << i) != 0 {
+                next |= 1 << (i + 1);
+            }
+        }
+        if next == 0 {
+            return (false, false);
+        }
+        cur = close(next);
+    }
+    (cur & (1 << pattern.len()) != 0, true)
+}
+
+impl SourceFilter {
+    /// Whether a pattern names `path`.
+    fn matches(patterns: &[String], path: &str) -> bool {
+        patterns.iter().any(|p| run_pattern(p.as_bytes(), path.as_bytes()).0)
+    }
+
+    /// Whether a pattern can name a path that starts with `path`.
+    fn reaches(patterns: &[String], path: &str) -> bool {
+        patterns.iter().any(|p| run_pattern(p.as_bytes(), path.as_bytes()).1)
+    }
+
+    /// Filters an object at `path`; `all` is whether everything in it is included.
+    fn filter_map(&self, m: &Map<String, Value>, path: &str, all: bool) -> Map<String, Value> {
+        let mut out = Map::new();
+        for (key, v) in m {
+            let p = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+            if !all && !Self::reaches(&self.includes, &p) {
+                continue;
+            }
+            if Self::matches(&self.excludes, &p) {
+                continue;
+            }
+            let included = all || Self::matches(&self.includes, &p);
+            let mut inner = all;
+            let under = || format!("{p}.");
+            if included {
+                if self.excludes.is_empty() || !Self::reaches(&self.excludes, &under()) {
+                    out.insert(key.clone(), v.clone());
+                    continue;
+                }
+                inner = true;
+            }
+            match v {
+                Value::Object(child) => {
+                    if !inner && !Self::reaches(&self.includes, &under()) {
+                        continue;
+                    }
+                    let fm = self.filter_map(child, &p, inner);
+                    if included || !fm.is_empty() {
+                        out.insert(key.clone(), Value::Object(fm));
+                    }
+                }
+                Value::Array(items) => {
+                    let fl = self.filter_list(items, &p, inner);
+                    if included || !fl.is_empty() {
+                        out.insert(key.clone(), Value::Array(fl));
+                    }
+                }
+                _ => {
+                    if included {
+                        out.insert(key.clone(), v.clone());
                     }
                 }
             }
         }
+        out
     }
-    Value::Object(out)
+
+    /// Filters an array at `path`, dropping what filters down to nothing. A
+    /// value in it is kept only when everything is (`all`): an included key
+    /// is filtered with `all`.
+    fn filter_list(&self, items: &[Value], path: &str, all: bool) -> Vec<Value> {
+        let mut out = Vec::new();
+        let reached = all || Self::reaches(&self.includes, &format!("{path}."));
+        for v in items {
+            match v {
+                Value::Object(m) => {
+                    if !reached {
+                        continue;
+                    }
+                    let fm = self.filter_map(m, path, all);
+                    if !fm.is_empty() {
+                        out.push(Value::Object(fm));
+                    }
+                }
+                Value::Array(inner) => {
+                    let fl = self.filter_list(inner, path, all);
+                    if !fl.is_empty() {
+                        out.push(Value::Array(fl));
+                    }
+                }
+                _ => {
+                    if all {
+                        out.push(v.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
 }

@@ -300,6 +300,13 @@ fn doc_field_values_at(idx: &Index, doc: &Value, known_id: Option<&str>, field: 
                 vals.push(cv.clone());
             }
         }
+        // aggregations read the doc values: a keyword's or ip's (and text
+        // fielddata's terms) each once; the order counts for nothing here
+        let fielddata = ftype == "text" && def.get("fielddata").and_then(|v| v.as_bool()) == Some(true);
+        let set_as = if fielddata { "keyword" } else { ftype };
+        if crate::mapping::fields::sorted_set_type(set_as) {
+            vals = crate::mapping::fields::doc_value_order(set_as, vals);
+        }
     }
     vals
 }
@@ -2873,55 +2880,15 @@ fn th_cmp_opts(a: &Option<Value>, b: &Option<Value>, desc: bool) -> Ordering {
 }
 
 fn top_hits_source(doc: &Value, spec: Option<&Value>) -> Value {
-    let full = {
-        let mut m = doc.as_object().cloned().unwrap_or_default();
-        m.remove("_id");
-        m.remove("_index");
-        m
-    };
-    let mut includes: Vec<String> = vec![];
-    let mut excludes: Vec<String> = vec![];
+    let mut full = doc.as_object().cloned().unwrap_or_default();
+    full.remove("_id");
+    full.remove("_index");
+    let full = Value::Object(full);
     match spec {
-        None | Some(Value::Bool(_)) => return Value::Object(full),
-        Some(Value::String(s)) => includes.push(s.clone()),
-        Some(Value::Array(a)) => {
-            for e in a {
-                if let Some(s) = value_to_string(e) {
-                    includes.push(s);
-                }
-            }
-        }
-        Some(Value::Object(m)) => {
-            for (key, target) in [("includes", &mut includes), ("excludes", &mut excludes)] {
-                match m.get(key) {
-                    Some(Value::String(s)) => target.push(s.clone()),
-                    Some(Value::Array(a)) => {
-                        for e in a {
-                            if let Some(s) = value_to_string(e) {
-                                target.push(s);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => return Value::Object(full),
+        None | Some(Value::Bool(_)) => full,
+        // the same filtering as a hit's `_source`, objects in arrays included
+        Some(spec) => crate::search::source::filter_source(&full, spec),
     }
-    let mut out = Map::new();
-    if includes.is_empty() {
-        out = full.clone();
-    } else {
-        for f in &includes {
-            if let Some(v) = full.get(f) {
-                out.insert(f.clone(), v.clone());
-            }
-        }
-    }
-    for f in &excludes {
-        out.remove(f);
-    }
-    Value::Object(out)
 }
 
 fn parse_dv_names(raw: Option<&Value>) -> Vec<String> {
@@ -3119,6 +3086,11 @@ fn top_hits_agg(
                 .and_then(|dv| dv.get(f))
                 .map(crate::search::eval::array_values)
             {
+                let ftype = crate::mapping::mapping_field_def(idx, f)
+                    .and_then(|d| d.get("type"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let vals = crate::mapping::fields::doc_value_order(ftype, vals);
                 if !vals.is_empty() {
                     fields.insert(f.clone(), Value::Array(vals));
                 }
@@ -5707,6 +5679,7 @@ fn terms_agg<'a>(
             });
         }
     }
+    let mut doc_buckets: Vec<usize> = Vec::new();
     for d in docs.iter().filter(|_| !fast_done) {
         let join_handled: Option<(String, String)> = if script_src.is_none() {
             match agg_join_field(idx) {
@@ -5795,6 +5768,7 @@ fn terms_agg<'a>(
                 eff
             }
         };
+        doc_buckets.clear();
         for v in effective {
             let id = value_to_string(&v).unwrap_or_default();
             let bucket = *bucket_indices.entry(id).or_insert_with(|| {
@@ -5802,6 +5776,11 @@ fn terms_agg<'a>(
                 buckets.push(make_bucket(v));
                 i
             });
+            // a document counts once in a bucket, however often it holds the value
+            if doc_buckets.contains(&bucket) {
+                continue;
+            }
+            doc_buckets.push(bucket);
             let e = &mut buckets[bucket];
             e.count += 1;
             if collect_docs {
@@ -6177,7 +6156,10 @@ fn multi_terms_agg(
                 if ft == "date" || ft == "date_nanos" {
                     k = Value::String(kas.clone());
                 }
-                choices.push((k, kas));
+                // a document counts once in a bucket: each of its distinct terms once
+                if !choices.iter().any(|(_, s)| *s == kas) {
+                    choices.push((k, kas));
+                }
             }
             term_choices.push(choices);
         }
@@ -6314,6 +6296,7 @@ fn rare_terms_agg(
         docs: Vec<Value>,
     }
     let mut buckets: HashMap<String, Bucket> = HashMap::new();
+    // each doc value counts: a number a document repeats counts again
     for d in docs {
         for v in doc_field_values(idx, d, &field, prefix) {
             let (key, _kas) = term_key_and_string(&field_type, &v, "");
@@ -6555,14 +6538,10 @@ fn variable_width_histogram(
         .map(|f| f as usize)
         .unwrap_or(5000);
     let mut vals: Vec<(f64, usize)> = vec![];
+    // every value counts, a document's repeats too
     for (di, d) in docs.iter().enumerate() {
-        let mut prev: Option<f64> = None;
         for v in doc_field_values(idx, d, &field, prefix) {
             if let Some(x) = to_f64(&v) {
-                if prev.map(|p| p == x).unwrap_or(false) {
-                    continue;
-                }
-                prev = Some(x);
                 vals.push((x, di));
             }
         }
@@ -7241,9 +7220,18 @@ fn date_histogram(
         None
     };
     let mut counts: HashMap<i64, BucketMatches<'_>> = HashMap::new();
+    let mut doc_keys: Vec<i64> = Vec::new();
     for (i, &d) in docs.iter().enumerate() {
         let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
-        let mut collect = |ms| counts.entry(bstart(ms)).or_default().push(d, number, sub.is_some());
+        doc_keys.clear();
+        // a document counts once in each bucket its dates fall in
+        let mut collect = |ms| {
+            let k = bstart(ms);
+            if !doc_keys.contains(&k) {
+                doc_keys.push(k);
+                counts.entry(k).or_default().push(d, number, sub.is_some());
+            }
+        };
         if let Some(ms) = date_column
             .as_ref()
             .and_then(|(nums, dates)| dates.get(nums[i] as usize).copied().flatten())
@@ -7505,15 +7493,16 @@ fn auto_date_histogram(
         .max(1);
     let format = map_str(t, "format");
     let mut values: Vec<i64> = vec![];
-    let mut pairs: Vec<(i64, &Value)> = vec![];
+    // each document's dates; it counts once in each bucket they fall in
+    let mut doc_dates: Vec<(Vec<i64>, &Value)> = vec![];
     for d in docs {
-        for v in doc_field_values(idx, d, &field, prefix) {
-            if let Some(ms) = date_ms_of(&v) {
-                values.push(ms);
-                pairs.push((ms, d));
-            }
+        let ms: Vec<i64> = doc_field_values(idx, d, &field, prefix).iter().filter_map(date_ms_of).collect();
+        if !ms.is_empty() {
+            values.extend(&ms);
+            doc_dates.push((ms, d));
         }
     }
+    let docs_in = |lo: i64, hi: i64| doc_dates.iter().filter(move |(ms, _)| ms.iter().any(|&m| m >= lo && m < hi));
     if values.is_empty() {
         return Ok(json!({"buckets": [], "interval": "1s"}));
     }
@@ -7566,11 +7555,7 @@ fn auto_date_histogram(
         Pick::Fixed(step, label, a, b) => {
             let mut k = a;
             while k <= b {
-                let bd: Vec<&Value> = pairs
-                    .iter()
-                    .filter(|(ms, _)| ms.div_euclid(step) * step == k)
-                    .map(|(_, d)| *d)
-                    .collect();
+                let bd: Vec<&Value> = docs_in(k, k + step).map(|(_, d)| *d).collect();
                 let cnt = bd.len();
                 out.push(auto_key_block(&sub, idx, prefix, typed, k, cnt, &format, &bd)?);
                 k += step;
@@ -7583,7 +7568,7 @@ fn auto_date_histogram(
             let end = month_start_ms(me.div_euclid(12), me.rem_euclid(12) + 1);
             while k <= end {
                 let next = add_months_ms(k, n);
-                let cnt = values.iter().filter(|&&ms| ms >= k && ms < next).count();
+                let cnt = docs_in(k, next).count();
                 out.push(auto_key_block(&sub, idx, prefix, typed, k, cnt, &format, &[])?);
                 k = next;
             }
@@ -7595,7 +7580,7 @@ fn auto_date_histogram(
             while y <= y2 {
                 let k = month_start_ms(y, 1);
                 let next = month_start_ms(y + n, 1);
-                let cnt = values.iter().filter(|&&ms| ms >= k && ms < next).count();
+                let cnt = docs_in(k, next).count();
                 out.push(auto_key_block(&sub, idx, prefix, typed, k, cnt, &format, &[])?);
                 y += n;
             }
@@ -7795,17 +7780,15 @@ fn date_range_agg(
             docs: vec![],
         });
     }
+    let mut dates: Vec<i64> = Vec::new();
     for d in docs {
-        for v in doc_field_values(idx, d, &field, prefix) {
-            if let Some(ms) = date_ms_of(&v) {
-                for b in parsed.iter_mut() {
-                    let ok_from = b.from.map(|f| ms >= f).unwrap_or(true);
-                    let ok_to = b.to.map(|tt| ms < tt).unwrap_or(true);
-                    if ok_from && ok_to {
-                        b.docs.push(Value::clone(d));
-                        break;
-                    }
-                }
+        dates.clear();
+        dates.extend(doc_field_values(idx, d, &field, prefix).iter().filter_map(date_ms_of));
+        // a document is in each range any of its dates is in
+        for b in parsed.iter_mut() {
+            let in_range = |ms: &i64| b.from.is_none_or(|f| *ms >= f) && b.to.is_none_or(|tt| *ms < tt);
+            if dates.iter().any(in_range) {
+                b.docs.push(Value::clone(d));
             }
         }
     }
@@ -7999,7 +7982,10 @@ fn ip_range_agg(
         }
     }
     const V6_OFF: u128 = 1u128 << 32;
+    // a document is in each range any of its addresses is in
+    let mut in_range = vec![false; parsed.len()];
     for d in docs {
+        in_range.fill(false);
         for v in doc_field_values(idx, d, &field, prefix) {
             let raw = value_to_string(&v).unwrap_or_default();
             let ipv = match ip_numeric(&raw) {
@@ -8008,7 +7994,7 @@ fn ip_range_agg(
             };
             let num = if ipv.1 { ipv.0 + V6_OFF } else { ipv.0 };
             let mapped_num = if ipv.1 { ipv.0 } else { ipv.0 + V6_OFF };
-            for b in parsed.iter_mut() {
+            for (bi, b) in parsed.iter_mut().enumerate() {
                 let (num_cmp, bf, bt) = if b.from.is_none() && b.to.is_some() && !b.v6 {
                     (
                         mapped_num,
@@ -8024,7 +8010,8 @@ fn ip_range_agg(
                 };
                 let ok_from = bf.map(|f| num_cmp >= f).unwrap_or(true);
                 let ok_to = bt.map(|tt| num_cmp < tt).unwrap_or(true);
-                if ok_from && ok_to {
+                if ok_from && ok_to && !in_range[bi] {
+                    in_range[bi] = true;
                     b.docs.push(Value::clone(d));
                 }
             }
