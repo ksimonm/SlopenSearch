@@ -675,12 +675,16 @@ func formatCatBytes(n int64, unit string) string {
 	switch unit {
 	case "b":
 		return strconv.FormatInt(n, 10)
-	case "kb":
-		return strconv.FormatInt(n/1024, 10)
-	case "mb":
-		return strconv.FormatInt(n/(1024*1024), 10)
-	case "gb":
-		return strconv.FormatInt(n/(1024*1024*1024), 10)
+	case "k", "kb":
+		return strconv.FormatInt(n/(1<<10), 10)
+	case "m", "mb":
+		return strconv.FormatInt(n/(1<<20), 10)
+	case "g", "gb":
+		return strconv.FormatInt(n/(1<<30), 10)
+	case "t", "tb":
+		return strconv.FormatInt(n/(1<<40), 10)
+	case "p", "pb":
+		return strconv.FormatInt(n/(1<<50), 10)
 	}
 	if n < 1024 {
 		return strconv.FormatInt(n, 10) + "b"

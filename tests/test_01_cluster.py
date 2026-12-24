@@ -2057,9 +2057,15 @@ def test_cat_recovery_empty_store_values(client, env):
             "files": "0", "files_recovered": "0", "files_percent": "0.0%", "files_total": "0",
             "bytes": "0b", "bytes_recovered": "0b", "bytes_percent": "0.0%", "bytes_total": "0b",
             "translog_ops": "0", "translog_ops_recovered": "0", "translog_ops_percent": "100.0%"}
-    rows = client.get(f"/_cat/recovery/{env['green']}",
-                      params={"format": "json", "h": "bytes,bytes_recovered,bytes_total", "bytes": "b"}).json()
-    assert rows[0] == {"bytes": "0", "bytes_recovered": "0", "bytes_total": "0"}
+
+
+@pytest.mark.parametrize("unit", ["b", "k", "kb", "m", "mb", "g", "gb", "t", "tb", "p", "pb"])
+def test_cat_recovery_bytes_in_a_unit(client, env, unit):
+    columns = {"bytes": "0", "bytes_recovered": "0", "bytes_total": "0"}
+    r = client.get(f"/_cat/recovery/{env['green']}",
+                   params={"format": "json", "h": ",".join(columns), "bytes": unit})
+    assert r.status_code == 200, r.text
+    assert r.json() == [columns, columns]
 
 
 CAT_TIME_ENDPOINTS = ["recovery", "indices", "nodes", "tasks", "pending_tasks", "thread_pool", "shards", "health",

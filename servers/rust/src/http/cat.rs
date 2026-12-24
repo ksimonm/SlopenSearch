@@ -424,9 +424,11 @@ fn render_cat_json(cols: &[ReqCol], rows: &[CatRow], pretty: bool) -> Response {
 fn format_cat_bytes(n: i64, unit: &str) -> String {
     match unit {
         "b" => return n.to_string(),
-        "kb" => return (n / 1024).to_string(),
-        "mb" => return (n / (1024 * 1024)).to_string(),
-        "gb" => return (n / (1024 * 1024 * 1024)).to_string(),
+        "k" | "kb" => return (n / (1 << 10)).to_string(),
+        "m" | "mb" => return (n / (1 << 20)).to_string(),
+        "g" | "gb" => return (n / (1 << 30)).to_string(),
+        "t" | "tb" => return (n / (1 << 40)).to_string(),
+        "p" | "pb" => return (n / (1 << 50)).to_string(),
         _ => {}
     }
     if n < 1024 {
