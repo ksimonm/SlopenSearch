@@ -14,10 +14,7 @@ Tracked small fixes and cleanups deferred from PRs and reviews.
   - **Issue:** Only a leading `\n` is stripped (`TrimPrefix(..., "\n")` / `strip_prefix('\n')`); a body starting with `\r\n` turns line 0 into an empty header `{}` and shifts all subsequent header/body pairs.
   - **Fix:** Strip a leading `\r\n` before falling back to stripping `\n`.
 
-- **Go & Rust — `_search` URL param validation:**
-  - **Where:** `servers/go/internal/httpapi/search.go`, `servers/rust/src/http/search.rs`
-  - **Issue:** Noted in PR #13: `_search` does not yet validate `rest_total_hits_as_int`, `ccs_minimize_roundtrips`, `ignore_throttled`, or `pre_filter_shard_size` with the new `paramAsInt` / `paramAsBoolean` / `flagValue` helpers.
-  - **Fix:** Reuse the shared PR #13 helpers on `_search` (and check index options on `_cluster/health`, `_cat/*`, pathless `_alias`, and Go's `_rank_eval`).
+- **Go & Rust — index options on `_cluster/health`, `_cat/*`, and pathless `_alias`, plus Go's `_rank_eval`.**
 
 - **Go & Rust — `_field_caps` closed indices & `allow_no_indices=false` edge cases:**
   - **Where:** `servers/go/internal/httpapi/field_caps.go`, `servers/go/internal/httpapi/admin.go`, `servers/rust/src/http/search.rs`, `servers/rust/src/http/shared.rs`

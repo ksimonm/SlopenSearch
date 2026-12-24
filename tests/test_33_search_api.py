@@ -3281,6 +3281,49 @@ def test_invalid_param_values(client, corpus, params, etype, reason):
     assert err["reason"] == reason
 
 
+@pytest.mark.parametrize("param", ["rest_total_hits_as_int", "ccs_minimize_roundtrips", "ignore_throttled"])
+def test_search_invalid_boolean_url_parameter(client, corpus, param):
+    err = _err(_search(client, corpus, {"size": 0}, **{param: "maybe"}),
+               400, "illegal_argument_exception")
+    reason = "Failed to parse value [maybe] as only [true] or [false] are allowed."
+    if param == "ignore_throttled":
+        assert err["reason"] == "Could not convert [ignore_throttled] to boolean"
+        assert err["caused_by"] == {"type": "illegal_argument_exception", "reason": reason}
+    else:
+        assert err["reason"] == reason
+
+
+@pytest.mark.parametrize("param,value", [
+    ("batched_reduce_size", "maybe"),
+    ("pre_filter_shard_size", "maybe"),
+    ("pre_filter_shard_size", ""),
+    ("pre_filter_shard_size", "2147483648"),
+    ("max_concurrent_shard_requests", "maybe"),
+])
+def test_search_invalid_integer_url_parameter(client, corpus, param, value):
+    err = _err(_search(client, corpus, {"size": 0}, **{param: value}),
+               400, "illegal_argument_exception")
+    assert err["reason"] == f"Failed to parse int parameter [{param}] with value [{value}]"
+    assert err["caused_by"] == {"type": "number_format_exception", "reason": f'For input string: "{value}"'}
+
+
+@pytest.mark.parametrize("value,as_int", [("", True), (" ", False)])
+def test_search_rest_total_hits_as_int_empty_or_blank(client, corpus, value, as_int):
+    total = _s(client, corpus, {"size": 0}, rest_total_hits_as_int=value)["hits"]["total"]
+    assert total == (5 if as_int else {"value": 5, "relation": "eq"})
+
+
+def test_pit_search_rest_total_hits_as_int_url_parameter(client, corpus, pits):
+    pit = _open_pit(client, corpus, pits)["pit_id"]
+    body = {"pit": {"id": pit}, "size": 0}
+    path = "/_search"
+    err = _err(client.post(path, json=body, params={"rest_total_hits_as_int": "maybe"}),
+               400, "illegal_argument_exception")
+    assert err["reason"] == "Failed to parse value [maybe] as only [true] or [false] are allowed."
+    res = _ok(client.post(path, json=body, params={"rest_total_hits_as_int": ""}))
+    assert res["hits"]["total"] == 5
+
+
 def test_dfs_with_explain(client, corpus):
     res = _s(client, corpus, {"query": {"match": {"title": "fox"}}}, search_type="dfs_query_then_fetch", explain="true")
     assert all("_explanation" in h and h["_shard"] == f"[{corpus}][0]" for h in res["hits"]["hits"])

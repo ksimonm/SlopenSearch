@@ -1881,6 +1881,7 @@ fn apply_search_extras(
     store: &Store,
     names: &[String],
     body: &Value,
+    rest_total_hits_as_int: bool,
 ) -> Result<(), ApiError> {
     if let Some(t) = body.get("track_total_hits") {
         if let Some(s) = t.as_str() {
@@ -1928,7 +1929,7 @@ fn apply_search_extras(
         }
     } else if matches!(body_tth, Some(Value::Bool(true)))
         || url_tth == Some("true")
-        || req.param("rest_total_hits_as_int") == Some("true")
+        || rest_total_hits_as_int
     {
         None
     } else {
@@ -1953,29 +1954,8 @@ fn apply_search_extras(
             }
         }
     }
-    if req.param("rest_total_hits_as_int") == Some("true") {
-        if let Some(n) = body.get("track_total_hits").and_then(|t| t.as_i64()) {
-            return Err(ApiError::new(
-                "illegal_argument_exception",
-                &format!("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got {}", n),
-                400,
-            ));
-        }
-        let tracking_off = matches!(body.get("track_total_hits"), Some(Value::Bool(false)));
-        let hits = v.get_mut("hits").and_then(|h| h.as_object_mut());
-        if let Some(h) = hits {
-            let total = if tracking_off {
-                json!(-1)
-            } else {
-                let val = h
-                    .get("total")
-                    .and_then(|t| t.get("value"))
-                    .cloned()
-                    .unwrap_or(json!(0));
-                val
-            };
-            h.insert("total".to_string(), total);
-        }
+    if rest_total_hits_as_int {
+        format_search_total_as_int(v, body)?;
     }
     if let Some(idx_name) = names.first() {
         if let Some(idx) = store.indices.get(idx_name) {
@@ -2376,7 +2356,28 @@ fn no_handler_pit() -> Response {
     )
 }
 
-fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value) -> Response {
+fn format_search_total_as_int(response: &mut Value, body: &Value) -> Result<(), ApiError> {
+    if let Some(n) = body.get("track_total_hits").and_then(Value::as_i64) {
+        return Err(ApiError::bad(&format!(
+            "[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got {}",
+            n
+        )));
+    }
+    if let Some(hits) = response.get_mut("hits").and_then(Value::as_object_mut) {
+        let total = if body.get("track_total_hits") == Some(&Value::Bool(false)) {
+            json!(-1)
+        } else {
+            hits.get("total")
+                .and_then(|total| total.get("value"))
+                .cloned()
+                .unwrap_or(json!(0))
+        };
+        hits.insert("total".to_string(), total);
+    }
+    Ok(())
+}
+
+fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value, rest_total_hits_as_int: bool) -> Response {
     let id = body
         .get("pit")
         .and_then(|pit| pit.get("id"))
@@ -2432,6 +2433,12 @@ fn handle_pit_search(store: &mut Store, req: &Req, mut body: Value) -> Response 
             indices.get_mut(&name).unwrap(),
         );
     }
+    let result = result.and_then(|mut response| {
+        if rest_total_hits_as_int {
+            format_search_total_as_int(&mut response, &body)?;
+        }
+        Ok(response)
+    });
     let response = match result {
         Ok(mut v) => {
             if let Some(hits) = v
@@ -3140,22 +3147,15 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             ));
         }
     }
-    if let Some(v) = req.param("batched_reduce_size") {
-        if v.parse::<i64>().ok().map(|n| n < 2).unwrap_or(false) {
-            return err_response(ApiError::new(
-                "illegal_argument_exception",
-                "batchedReduceSize must be >= 2",
-                400,
-            ));
-        }
-    }
-    if let Some(v) = req.param("pre_filter_shard_size") {
-        if v.parse::<i64>().ok().map(|n| n < 1).unwrap_or(false) {
-            return err_response(ApiError::new(
-                "illegal_argument_exception",
-                "preFilterShardSize must be >= 1",
-                400,
-            ));
+    for (key, min, reason) in [
+        ("batched_reduce_size", 2, "batchedReduceSize must be >= 2"),
+        ("pre_filter_shard_size", 1, "preFilterShardSize must be >= 1"),
+        ("max_concurrent_shard_requests", 1, "maxConcurrentShardRequests must be >= 1"),
+    ] {
+        match shared::param_as_int(req, key) {
+            Ok(Some(n)) if n < min => return err_response(ApiError::bad(reason)),
+            Err(e) => return err_response(e),
+            _ => {}
         }
     }
     if let Some(op) = req.param("default_operator") {
@@ -3170,14 +3170,8 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             ));
         }
     }
-    if let Some(v) = req.param("max_concurrent_shard_requests") {
-        if v.parse::<i64>().ok().map(|n| n < 1).unwrap_or(false) {
-            return err_response(ApiError::new(
-                "illegal_argument_exception",
-                "maxConcurrentShardRequests must be >= 1",
-                400,
-            ));
-        }
+    if let Err(e) = shared::param_as_boolean(req, "ccs_minimize_roundtrips", true) {
+        return err_response(e);
     }
     let o = match shared::parse_resolve_params(
         req,
@@ -3189,6 +3183,11 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         Ok(o) => o,
         Err(e) => return err_response(e),
     };
+    if let Some(value) = req.param("ignore_throttled") {
+        if let Err(shown) = shared::flag_value(&json!(value), true) {
+            return err_response(shared::err_not_boolean("ignore_throttled", &shown));
+        }
+    }
     let names = match shared::resolve_spec2(st.get(), name, &o) {
         Ok(n) => n,
         Err(e) => {
@@ -3340,13 +3339,17 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             }
         }
     }
+    let rest_total_hits_as_int = match shared::param_as_boolean(req, "rest_total_hits_as_int", false) {
+        Ok(value) => value,
+        Err(e) => return err_response(e),
+    };
     if body.contains_key("pit") {
         if !name.is_empty() {
             return err_response(ApiError::validation(
                 "Validation Failed: 1: [indices] cannot be used with point in time;",
             ));
         }
-        return handle_pit_search(st.get_mut(), req, Value::Object(body));
+        return handle_pit_search(st.get_mut(), req, Value::Object(body), rest_total_hits_as_int);
     }
     if let Some(access) = &req.index_access {
         if let Err(e) = access.check_indices(&names) {
@@ -3507,7 +3510,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             if let Err(e) = crate::ingest::apply_search_response(&sp_state, &mut v) {
                 return err_response(e);
             }
-            if let Err(e) = apply_search_extras(&mut v, req, st.get(), &names, &body) {
+            if let Err(e) = apply_search_extras(&mut v, req, st.get(), &names, &body, rest_total_hits_as_int) {
                 return err_response(e);
             }
             if sp_state.verbose {

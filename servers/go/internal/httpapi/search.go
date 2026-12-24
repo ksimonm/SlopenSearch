@@ -264,7 +264,8 @@ var searchURLParams = map[string]bool{
 	"stored_fields": true, "docvalue_fields": true, "fields": true, "stats": true,
 	"batched_reduce_size": true, "max_concurrent_shard_requests": true,
 	"pre_filter_shard_size": true, "ccs_minimize_roundtrips": true,
-	"pretty": true, "human": true, "error_trace": true, "filter_path": true,
+	"ignore_throttled": true,
+	"pretty":           true, "human": true, "error_trace": true, "filter_path": true,
 }
 
 func validateSearchURLParams(r *http.Request) *apierr.Error {
@@ -333,6 +334,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	o, optErr := s.parseResolveParams(r, specOpts{closedError: true})
 	if optErr != nil {
 		writeError(w, optErr)
+		return
+	}
+	if _, shown, valid := flagValue(urlQuery.Get("ignore_throttled"), true); !valid {
+		writeError(w, errNotBoolean("ignore_throttled", shown))
 		return
 	}
 	lockTarget := name
@@ -418,13 +423,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		{"pre_filter_shard_size", 1, "preFilterShardSize must be >= 1"},
 		{"max_concurrent_shard_requests", 1, "maxConcurrentShardRequests must be >= 1"},
 	} {
-		if v := urlQuery.Get(spec.key); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < spec.min {
-				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: spec.msg})
-				return
-			}
+		n, present, err := paramAsInt(urlQuery, spec.key)
+		if err != nil {
+			writeError(w, err)
+			return
 		}
+		if present && n < spec.min {
+			writeError(w, apierr.BadRequest(spec.msg))
+			return
+		}
+	}
+	if _, err := paramAsBoolean(urlQuery, "ccs_minimize_roundtrips", true); err != nil {
+		writeError(w, err)
+		return
 	}
 	for _, tv := range []string{urlQuery.Get("timeout")} {
 		if tv == "" {
@@ -530,7 +541,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	scrollParam := urlQuery.Get("scroll")
-	restInt := urlQuery.Get("rest_total_hits_as_int") == "true"
+	restInt, restErr := paramAsBoolean(urlQuery, "rest_total_hits_as_int", false)
+	if restErr != nil {
+		writeError(w, restErr)
+		return
+	}
 	if scrollParam != "" {
 		if verr := validateScrollParams(r, body, from, size); verr != nil {
 			writeError(w, verr)
@@ -1690,7 +1705,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			trackExplicit = true
 		}
 	}
-	restInt = urlQuery.Get("rest_total_hits_as_int") == "true"
 	if restInt && trackExplicit && trackTotalVal >= 0 && trackTotalVal < total {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: fmt.Sprintf("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got %d", trackTotalVal)})
