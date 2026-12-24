@@ -16,10 +16,9 @@ Tracked small fixes and cleanups deferred from PRs and reviews.
 
 - **Go & Rust — index options on `_cluster/health`, `_cat/*`, and pathless `_alias`, plus Go's `_rank_eval`.**
 
-- **Go & Rust — `_field_caps` closed indices & `allow_no_indices=false` edge cases:**
+- **Go & Rust — `_field_caps` `allow_no_indices=false` edge cases:**
   - **Where:** `servers/go/internal/httpapi/field_caps.go`, `servers/go/internal/httpapi/admin.go`, `servers/rust/src/http/search.rs`, `servers/rust/src/http/shared.rs`
-  - **Issue:** Noted in PR #13: `_field_caps` includes closed indices (OpenSearch excludes them even when named), and `allow_no_indices=false` returns empty instead of 404 when every named index is missing/closed or a wildcard matches only closed/hidden indices or an exclusion leaves nothing.
-  - **Fix:** Filter closed indices out of `_field_caps` and align the remaining `allow_no_indices=false` empty-resolution cases with OpenSearch's 404 responses.
+  - **Issue:** OpenSearch returns an `index_not_found_exception` with `resource.type: index_expression` for a strict wildcard that matches only closed or hidden indices under the default expansion. A missing concrete index with `ignore_unavailable=true` can also return 404 when no indices resolve.
 
 ## Multi-valued doc values & `_source` filtering: follow-ups from PR #14
 

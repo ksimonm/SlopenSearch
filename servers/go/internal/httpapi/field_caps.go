@@ -9,6 +9,7 @@ import (
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/mapping"
+	"slopensearch/internal/model"
 	"slopensearch/internal/wildcard"
 )
 
@@ -128,6 +129,7 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 		writeError(w, apiErr)
 		return
 	}
+	indices = slices.DeleteFunc(indices, func(idx *model.Index) bool { return idx.Closed })
 	names := []any{}
 	perIndex := []map[string]map[string]any{}
 	union := map[string]bool{}

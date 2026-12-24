@@ -3856,6 +3856,7 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
         Ok(n) => n,
         Err(e) => return err_response(e),
     };
+    names.retain(|name| !store.indices[name].closed);
     names.sort_unstable();
     let mut fields_param = req.param("fields").unwrap_or("").to_string();
     if fields_param.is_empty() {

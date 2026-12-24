@@ -3945,6 +3945,28 @@ def test_field_caps_and_search_shards_expand_wildcards(client, wildcard_states, 
     assert sorted(i[len(p) + 1:] for i in res["indices"]) == expected
 
 
+@pytest.mark.parametrize("targets,params,expected", [
+    pytest.param("{p}-closed", {}, False, id="concrete"),
+    pytest.param("{p}-closed", {"allow_no_indices": "false"}, False, id="concrete-strict"),
+    pytest.param("{p}-alias", {}, False, id="alias"),
+    pytest.param("{p}-closed,{p}-open", {}, True, id="mixed"),
+    pytest.param("{p}-*", {"expand_wildcards": "closed"}, False, id="closed-wildcard"),
+    pytest.param("{p}-*", {"expand_wildcards": "all"}, True, id="all-wildcard"),
+])
+def test_field_caps_excludes_closed_indices(client, index_factory, targets, params, expected):
+    p = _uid("sa-caps-closed")
+    open_index = index_factory(name=f"{p}-open", settings=SINGLE,
+                               mappings={"properties": {"tag": {"type": "keyword"}}})
+    closed_index = index_factory(name=f"{p}-closed", settings=SINGLE, body={"aliases": {f"{p}-alias": {}}},
+                                 mappings={"properties": {"tag": {"type": "long"}}})
+    _ok(client.post(f"/{closed_index}/_close"))
+    path = f"/{targets.format(p=p)}/_field_caps"
+    res = _ok(client.get(path, params={"fields": "tag", **params}))
+    assert res["indices"] == ([open_index] if expected else [])
+    keyword = {"type": "keyword", "searchable": True, "aggregatable": True}
+    assert res["fields"] == ({"tag": {"keyword": keyword}} if expected else {})
+
+
 def _msearch_raw(client, payload, path="/_msearch", **params):
     return client.post(path, content=payload.encode(), headers=ND, params=params or None)
 
