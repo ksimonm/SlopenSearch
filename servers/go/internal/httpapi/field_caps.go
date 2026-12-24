@@ -117,9 +117,18 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 			Reason: "specified fields can't be null or empty"})
 		return
 	}
-	includeUnmapped := r.URL.Query().Get("include_unmapped") == "true"
 	defer s.lockAllIndicesRead()()
 	o, apiErr := s.parseResolveParams(r, specOpts{})
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	q := r.URL.Query()
+	if _, shown, valid := flagValue(q.Get("ignore_throttled"), true); !valid {
+		writeError(w, errNotBoolean("ignore_throttled", shown))
+		return
+	}
+	includeUnmapped, apiErr := paramAsBoolean(q, "include_unmapped", false)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return

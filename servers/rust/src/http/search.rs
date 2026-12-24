@@ -3848,16 +3848,6 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     if req.method != "GET" && req.method != "POST" {
         return crate::http::method_not_allowed(req, &["GET", "POST"]);
     }
-    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
-        Ok(o) => o,
-        Err(e) => return err_response(e),
-    };
-    let mut names = match shared::resolve_spec2(store, name, &o) {
-        Ok(n) => n,
-        Err(e) => return err_response(e),
-    };
-    names.retain(|name| !store.indices[name].closed);
-    names.sort_unstable();
     let mut fields_param = req.param("fields").unwrap_or("").to_string();
     if fields_param.is_empty() {
         if let Ok(b) = req.json_body() {
@@ -3881,7 +3871,25 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
             "specified fields can't be null or empty",
         ));
     }
-    let include_unmapped = req.param("include_unmapped") == Some("true");
+    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+        Ok(o) => o,
+        Err(e) => return err_response(e),
+    };
+    if let Some(value) = req.param("ignore_throttled") {
+        if let Err(shown) = shared::flag_value(&json!(value), true) {
+            return err_response(shared::err_not_boolean("ignore_throttled", &shown));
+        }
+    }
+    let include_unmapped = match shared::param_as_boolean(req, "include_unmapped", false) {
+        Ok(value) => value,
+        Err(e) => return err_response(e),
+    };
+    let mut names = match shared::resolve_spec2(store, name, &o) {
+        Ok(n) => n,
+        Err(e) => return err_response(e),
+    };
+    names.retain(|name| !store.indices[name].closed);
+    names.sort_unstable();
 
     let metadata = [
         ("_data_stream_timestamp", "_data_stream_timestamp", false, false),

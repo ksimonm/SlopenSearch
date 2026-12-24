@@ -2999,6 +2999,34 @@ def test_field_caps_wildcard(client, corpus):
     assert set(body["fields"]) == {"title", "title.raw", "tag"}
 
 
+@pytest.mark.parametrize("param", ["include_unmapped", "ignore_throttled"])
+def test_field_caps_invalid_boolean_url_parameter(client, corpus, param):
+    path = f"/{corpus}/_field_caps"
+    r = client.get(path, params={"fields": "tag", param: "maybe"})
+    err = _err(r, 400, "illegal_argument_exception")
+    reason = "Failed to parse value [maybe] as only [true] or [false] are allowed."
+    if param == "ignore_throttled":
+        assert err["reason"] == "Could not convert [ignore_throttled] to boolean"
+        assert err["caused_by"] == {"type": "illegal_argument_exception", "reason": reason}
+    else:
+        assert err["reason"] == reason
+    err = _err(client.get(path, params={param: "maybe"}), 400, "illegal_argument_exception")
+    assert err["reason"] == "specified fields can't be null or empty"
+
+
+@pytest.mark.parametrize("value,include_unmapped", [
+    pytest.param("", True, id="empty"),
+    pytest.param(" ", False, id="blank"),
+])
+def test_field_caps_include_unmapped_empty_or_blank(client, corpus, index_factory, value, include_unmapped):
+    other = index_factory(settings=SINGLE, mappings={"properties": {"other": {"type": "keyword"}}})
+    res = _ok(client.get(f"/{corpus},{other}/_field_caps", params={"fields": "tag", "include_unmapped": value}))
+    fields = res["fields"]["tag"]
+    assert set(fields) == ({"keyword", "unmapped"} if include_unmapped else {"keyword"})
+    if include_unmapped:
+        assert fields["unmapped"]["indices"] == [other]
+
+
 @pytest.mark.parametrize(("pattern", "expected"), [
     ("field?", {"field?"}),
     ("field?*", {"field?", "field?variant"}),
