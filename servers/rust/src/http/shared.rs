@@ -197,6 +197,7 @@ pub struct ResolveOpts2 {
     pub ignore_unavailable: bool,
     pub reject_alias: bool,
     pub closed_error: bool,
+    pub empty_expression_errors: bool,
 }
 
 pub fn default_expand() -> HashMap<String, bool> {
@@ -351,10 +352,14 @@ pub fn data_stream_indices(store: &Store, ds: &DataStreamInfo) -> Vec<String> {
 }
 
 pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<String>, ApiError> {
-    let spec = if spec.is_empty() { "*" } else { spec };
+    let spec = if spec.is_empty() { "_all" } else { spec };
     let empty_expand = default_expand();
     let expand = o.expand.as_ref().unwrap_or(&empty_expand);
     let allow_no = o.allow_no_indices.unwrap_or(true);
+    let strict_empty = !allow_no && o.empty_expression_errors;
+    let expand_patterns = !strict_empty
+        || expand.get("open") == Some(&true)
+        || expand.get("closed") == Some(&true);
     let mut seen: Vec<String> = vec![];
     let add = |name: &str, seen: &mut Vec<String>| {
         if !seen.iter().any(|n| n == name) {
@@ -362,46 +367,56 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
         }
     };
 
+    let single_expression = !spec.contains(',');
     for tok in spec.split(',') {
         let mut token = tok.trim().to_string();
         if token.is_empty() {
             continue;
         }
-        let exclude = token.starts_with('-');
+        let exclude = expand_patterns && token.starts_with('-');
         if exclude {
             token = token[1..].to_string();
         }
         let mut matched: Vec<String> = vec![];
         let mut api_err: Option<ApiError> = None;
-        if token == "_all" || token == "*" {
+        if expand_patterns && (token == "_all" || token == "*") {
             for name in sorted_index_names(store) {
                 let idx = &store.indices[&name];
                 if accept_class(idx, expand) {
                     matched.push(name);
                 }
             }
-        } else if token.contains('*') || token.contains('?') {
+        } else if expand_patterns && (token.contains('*') || token.contains('?')) {
+            let mut matched_name = false;
             for name in sorted_index_names(store) {
                 let idx = &store.indices[&name];
-                if glob_match(&token, &name) && accept_class(idx, expand) {
+                if !glob_match(&token, &name) {
+                    continue;
+                }
+                matched_name = true;
+                if accept_class(idx, expand) {
                     matched.push(name);
                 }
             }
             if matched.is_empty() {
                 for name in sorted_index_names(store) {
                     let idx = &store.indices[&name];
-                    if !accept_class(idx, expand) {
+                    let accepted = accept_class(idx, expand);
+                    if !accepted && !strict_empty {
                         continue;
                     }
                     for alias in idx.aliases.keys() {
                         if glob_match(&token, alias) {
-                            matched.push(name.clone());
+                            matched_name = true;
+                            if accepted {
+                                matched.push(name.clone());
+                            }
                             break;
                         }
                     }
                 }
             }
-            if matched.is_empty() && !allow_no {
+            if matched.is_empty() && !allow_no && !(strict_empty && matched_name) {
                 api_err = Some(err_index_not_found_named(&token));
             }
         } else if store.indices.contains_key(&token) {
@@ -433,6 +448,15 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
                     } else {
                         api_err = Some(err_index_not_found_named(&token));
                     }
+                } else if strict_empty
+                    && (o.ignore_unavailable && single_expression || !expand_patterns && !o.ignore_unavailable)
+                {
+                    let mut error = err_index_not_found_named(&token);
+                    error.fields.insert("resource.type".to_string(), serde_json::json!("index_expression"));
+                    if token == "_all" {
+                        error.reason = "no indices exist".to_string();
+                    }
+                    return Err(error);
                 } else if o.ignore_unavailable {
                     continue;
                 } else {
@@ -466,6 +490,20 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
                 add(&name, &mut seen);
             }
         }
+    }
+    if strict_empty && seen.is_empty() {
+        let mut error = ApiError::not_found("null");
+        if spec == "_all" {
+            error.reason = "no indices exist".to_string();
+        }
+        let resource_id = if single_expression {
+            serde_json::json!(spec)
+        } else {
+            serde_json::json!(spec.split(',').collect::<Vec<_>>())
+        };
+        error.fields.insert("resource.type".to_string(), serde_json::json!("index_expression"));
+        error.fields.insert("resource.id".to_string(), resource_id);
+        return Err(error);
     }
     seen.sort();
     Ok(seen)

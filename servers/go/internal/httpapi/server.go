@@ -88,7 +88,9 @@ func writeError(w http.ResponseWriter, e *apierr.Error) {
 		fields[k] = v
 	}
 	if e.Type == "index_not_found_exception" {
-		if _, ok := fields["index"]; !ok {
+		_, hasIndex := fields["index"]
+		_, hasResource := fields["resource.id"]
+		if !hasIndex && !hasResource {
 			name := e.Reason
 			if i := strings.Index(name, "["); i >= 0 {
 				end := strings.Index(name[i:], "]")

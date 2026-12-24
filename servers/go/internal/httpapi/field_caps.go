@@ -118,7 +118,7 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 		return
 	}
 	defer s.lockAllIndicesRead()()
-	o, apiErr := s.parseResolveParams(r, specOpts{})
+	o, apiErr := s.parseResolveParams(r, specOpts{emptyExpressionErrors: true})
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return

@@ -3995,6 +3995,29 @@ def test_field_caps_excludes_closed_indices(client, index_factory, targets, para
     assert res["fields"] == ({"tag": {"keyword": keyword}} if expected else {})
 
 
+@pytest.mark.parametrize("targets,expand,resource_type,named", [
+    pytest.param("{p}-closed*", "open", "index_expression", False, id="closed-wildcard"),
+    pytest.param("{p}-hidden*", "open", "index_expression", False, id="hidden-wildcard"),
+    pytest.param("{p}-open*,-{p}-open*", "open", "index_expression", False, id="exclude-all"),
+    pytest.param("{p}-missing", "open", "index_expression", True, id="missing-index"),
+    pytest.param("{p}-missing,{p}-absent", "open", "index_expression", False, id="missing-indices"),
+    pytest.param("{p}-missing*", "open", "index_or_alias", True, id="unmatched-wildcard"),
+    pytest.param("{p}-open*", "none", "index_expression", True, id="expansion-disabled"),
+])
+def test_field_caps_strict_empty_resolution(client, wildcard_states, targets, expand, resource_type, named):
+    targets = targets.format(p=wildcard_states)
+    params = {"fields": "tag", "allow_no_indices": "false", "ignore_unavailable": "true", "expand_wildcards": expand}
+    err = _err(client.get(f"/{targets}/_field_caps", params=params), 404, "index_not_found_exception")
+    assert err["resource.type"] == resource_type
+    assert err["resource.id"] == (targets.split(",") if "," in targets else targets)
+    assert err["reason"] == f"no such index [{targets if named else 'null'}]"
+    if named:
+        assert err["index"] == targets
+    else:
+        assert "index" not in err
+    assert err["root_cause"] == [{key: value for key, value in err.items() if key != "root_cause"}]
+
+
 def _msearch_raw(client, payload, path="/_msearch", **params):
     return client.post(path, content=payload.encode(), headers=ND, params=params or None)
 

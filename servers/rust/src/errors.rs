@@ -95,7 +95,10 @@ impl ApiError {
         err["reason"] = json!(reason);
 
         let mut fields = self.fields.clone();
-        if self.typ == "index_not_found_exception" && !fields.contains_key("index") {
+        if self.typ == "index_not_found_exception"
+            && !fields.contains_key("index")
+            && !fields.contains_key("resource.id")
+        {
             let mut name = self.reason.clone();
             if let Some(i) = name.find('[') {
                 let tail = &name[i..];

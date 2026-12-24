@@ -421,11 +421,12 @@ func settingsView(idx *model.Index, flat, includeDefaults bool, filter string) m
 // specOpts are the expand_wildcards / allow_no_indices / ignore_unavailable
 // options of resolveSpec.
 type specOpts struct {
-	expand            map[string]bool
-	allowNoIndices    *bool
-	ignoreUnavailable bool
-	rejectAlias       bool
-	closedError       bool
+	expand                map[string]bool
+	allowNoIndices        *bool
+	ignoreUnavailable     bool
+	rejectAlias           bool
+	closedError           bool
+	emptyExpressionErrors bool
 }
 
 func defaultExpand() map[string]bool { return map[string]bool{"open": true} }
@@ -586,7 +587,7 @@ func errIndexClosed(idx *model.Index) *apierr.Error {
 // aliases) according to OpenSearch semantics.
 func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.Error) {
 	if spec == "" {
-		spec = "*"
+		spec = "_all"
 	}
 	expand := o.expand
 	if expand == nil {
@@ -596,6 +597,8 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 	if o.allowNoIndices != nil {
 		allowNo = *o.allowNoIndices
 	}
+	strictEmpty := !allowNo && o.emptyExpressionErrors
+	expandPatterns := !strictEmpty || expand["open"] || expand["closed"]
 	seen := map[string]*model.Index{}
 	var order []string
 	add := func(idx *model.Index) {
@@ -608,47 +611,57 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 	remove = func(idx *model.Index) {
 		delete(seen, idx.Name)
 	}
-	for _, tok := range strings.Split(spec, ",") {
+	expressions := strings.Split(spec, ",")
+	for _, tok := range expressions {
 		token := strings.TrimSpace(tok)
 		if token == "" {
 			continue
 		}
 		exclude := false
-		if strings.HasPrefix(token, "-") {
+		if expandPatterns && strings.HasPrefix(token, "-") {
 			exclude = true
 			token = token[1:]
 		}
 		var matched []*model.Index
 		var apiErr2 *apierr.Error
-		if token == "_all" || token == "*" {
+		if expandPatterns && (token == "_all" || token == "*") {
 			for _, name := range sortedIndexNames(s) {
 				idx := s.Indices[name]
 				if acceptClass(idx, expand) {
 					matched = append(matched, idx)
 				}
 			}
-		} else if strings.ContainsAny(token, "*?") {
+		} else if expandPatterns && strings.ContainsAny(token, "*?") {
+			matchedName := false
 			for _, name := range sortedIndexNames(s) {
 				idx := s.Indices[name]
-				if wildcard.Match(token, name) && acceptClass(idx, expand) {
+				if !wildcard.Match(token, name) {
+					continue
+				}
+				matchedName = true
+				if acceptClass(idx, expand) {
 					matched = append(matched, idx)
 				}
 			}
 			if len(matched) == 0 {
 				for _, name := range sortedIndexNames(s) {
 					idx := s.Indices[name]
-					if !acceptClass(idx, expand) {
+					accepted := acceptClass(idx, expand)
+					if !accepted && !strictEmpty {
 						continue
 					}
 					for alias := range idx.Aliases {
 						if wildcard.Match(token, alias) {
-							matched = append(matched, idx)
+							matchedName = true
+							if accepted {
+								matched = append(matched, idx)
+							}
 							break
 						}
 					}
 				}
 			}
-			if len(matched) == 0 && !allowNo {
+			if len(matched) == 0 && !allowNo && !(strictEmpty && matchedName) {
 				apiErr2 = errIndexNotFoundNamed(token)
 			}
 		} else {
@@ -670,6 +683,13 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 				if !aliasHit {
 					if ds := s.resolveDataStream(token); ds != nil && !o.rejectAlias {
 						matched = s.dataStreamIndices(ds)
+					} else if strictEmpty && (o.ignoreUnavailable && len(expressions) == 1 || !expandPatterns && !o.ignoreUnavailable) {
+						err := errIndexNotFoundNamed(token)
+						err.Fields["resource.type"] = "index_expression"
+						if token == "_all" {
+							err.Reason = "no indices exist"
+						}
+						return nil, err
 					} else if o.ignoreUnavailable {
 						continue
 					} else {
@@ -710,6 +730,18 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 		if idx, ok := seen[name]; ok {
 			out = append(out, idx)
 		}
+	}
+	if strictEmpty && len(out) == 0 {
+		err := apierr.IndexNotFound("null")
+		var resourceID any = expressions
+		if len(expressions) == 1 {
+			resourceID = expressions[0]
+		}
+		if spec == "_all" {
+			err.Reason = "no indices exist"
+		}
+		err.Fields = map[string]any{"resource.type": "index_expression", "resource.id": resourceID}
+		return nil, err
 	}
 	return out, nil
 }

@@ -3871,7 +3871,10 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
             "specified fields can't be null or empty",
         ));
     }
-    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+    let o = match shared::parse_resolve_params(req, shared::ResolveOpts2 {
+        empty_expression_errors: true,
+        ..Default::default()
+    }) {
         Ok(o) => o,
         Err(e) => return err_response(e),
     };
