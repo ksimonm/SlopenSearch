@@ -299,6 +299,15 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 			return nil, apiErr
 		}
 		body, _ := bv.(map[string]any)
+		if template && body != nil {
+			_, hasSource := body["source"]
+			_, hasInline := body["inline"]
+			_, hasTemplate := body["template"]
+			_, hasID := body["id"]
+			if !hasSource && !hasInline && !hasTemplate && !hasID {
+				return nil, apierr.BadRequest("Malformed search template")
+			}
+		}
 		if !template {
 			if f, ok := body["from"]; ok {
 				if n, ok := jsonv.ToFloat(f); ok && n < 0 {

@@ -405,6 +405,14 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
             break;
         }
         let body = line(i + 1, true)?;
+        if template
+            && body.is_object()
+            && ["source", "inline", "template", "id"]
+                .iter()
+                .all(|key| body.get(*key).is_none())
+        {
+            return Err(ApiError::bad("Malformed search template"));
+        }
         if !template {
             if let Some(e) = body_has_negative_param(&body) {
                 return Err(e);

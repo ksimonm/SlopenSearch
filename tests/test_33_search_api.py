@@ -4022,6 +4022,13 @@ def _msearch_raw(client, payload, path="/_msearch", **params):
     return client.post(path, content=payload.encode(), headers=ND, params=params or None)
 
 
+@pytest.mark.parametrize("body", [{}, {"params": {}}])
+def test_msearch_template_object_without_script_rejects_batch(client, body):
+    payload = '{}\n{"source":{"size":0}}\n{}\n' + json.dumps(body) + "\n"
+    err = _err(_msearch_raw(client, payload, "/_msearch/template"), 400, "illegal_argument_exception")
+    assert err["reason"] == "Malformed search template"
+
+
 @pytest.mark.parametrize("path,params,payload,status,etype,reason", [
     # the URL is checked before the body is read, and its search type with the first header
     ("/_msearch", {"expand_wildcards": "foo"}, '{}\n{"size": 0}', 400, "illegal_argument_exception",
