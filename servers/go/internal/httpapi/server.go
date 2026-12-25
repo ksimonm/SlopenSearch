@@ -961,13 +961,17 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			}
 		case "_source":
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				methodNotAllowed(w, r, "GET", "HEAD")
+				methodNotAllowed(w, r, "HEAD", "GET")
 				return
 			}
 			s.handleGetSource(w, r, index, segs[2])
 		case "_termvectors":
 			s.handleTermVectors(w, r, index, segs[2])
 		case "_update":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w, r, "POST")
+				return
+			}
 			s.handleUpdateDoc(w, r, index, segs[2])
 		case "_explain":
 			s.handleExplain(w, r, index, segs[2])

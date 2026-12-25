@@ -2833,3 +2833,26 @@ def test_dotted_field_names_kept_flat_in_source(client, idx):
     _put(client, idx, "1", doc, refresh="true")
     assert _src(client, idx, "1").json() == doc
     assert _count(client, idx, {"term": {"a.b": 1}}) == 1
+
+
+def test_update_and_source_http_methods_and_bool_params(client, idx):
+    _put(client, idx, "1", {"a": 1}, refresh="true")
+    for method in ("GET", "PUT", "DELETE"):
+        r = client.request(method, f"/{idx}/_update/1", json={"doc": {"a": 2}} if method == "PUT" else None)
+        assert r.status_code == 405, r.text
+        assert r.json()["error"] == (
+            f"Incorrect HTTP method for uri [/{idx}/_update/1] and method [{method}], allowed: [POST]"
+        )
+    for method in ("POST", "DELETE"):
+        r = client.request(method, f"/{idx}/_source/1")
+        assert r.status_code == 405, r.text
+        assert r.json()["error"] == (
+            f"Incorrect HTTP method for uri [/{idx}/_source/1] and method [{method}], allowed: [HEAD, GET]"
+        )
+    for param in ("realtime", "refresh"):
+        r = client.get(f"/{idx}/_source/1", params={param: "bogus"})
+        assert r.status_code == 400, r.text
+        assert r.json()["error"]["type"] == "illegal_argument_exception"
+        assert r.json()["error"]["reason"] == (
+            "Failed to parse value [bogus] as only [true] or [false] are allowed."
+        )

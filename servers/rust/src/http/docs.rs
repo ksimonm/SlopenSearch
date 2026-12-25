@@ -1185,6 +1185,11 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
 }
 
 pub fn handle_get_source(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
+    for k in ["realtime", "refresh"] {
+        if let Err(e) = crate::http::shared::param_as_boolean(req, k, false) {
+            return err_response(e);
+        }
+    }
     // realtime=false reads the last refreshed versions, like a search
     if req.param("realtime") == Some("false") {
         return crate::model::visibility::with_view(store, |store| get_source_at(store, req, name, id));

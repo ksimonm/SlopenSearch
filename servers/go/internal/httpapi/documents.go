@@ -960,6 +960,13 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 }
 
 func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, id string) {
+	q := r.URL.Query()
+	for _, k := range []string{"realtime", "refresh"} {
+		if _, err := paramAsBoolean(q, k, false); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
 	defer s.lockGetViewForTarget(name, r)()
 	if err := unknownParams(r, getDocParams); err != nil {
 		writeError(w, err)

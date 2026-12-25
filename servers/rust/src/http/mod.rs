@@ -980,11 +980,16 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             },
             "_source" => {
                 if req.method != "GET" && req.method != "HEAD" {
-                    return method_not_allowed(req, &["GET", "HEAD"]);
+                    return method_not_allowed(req, &["HEAD", "GET"]);
                 }
                 docs::handle_get_source(store, req, index, &segs[2])
             }
-            "_update" => docs::handle_update_doc(store, req, index, &segs[2]),
+            "_update" => {
+                if req.method != "POST" {
+                    return method_not_allowed(req, &["POST"]);
+                }
+                docs::handle_update_doc(store, req, index, &segs[2])
+            }
             "_termvectors" => docs::handle_termvectors(store, req, index, Some(&segs[2])),
             "_explain" => docs::handle_explain(store, req, index, &segs[2]),
             "_search" if segs[2] == "template" => {
