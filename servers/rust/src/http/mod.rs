@@ -274,6 +274,20 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
     if let Some(resp) = memory_breaker::check(method.as_str(), uri.path(), announced.unwrap_or(0)) {
         return resp;
     }
+    // Under tight container memory limits (<= 128 MiB), gate concurrent heavy
+    // write bodies BEFORE reading them into RAM so multiple bulk clients stay
+    // in kernel TCP buffers instead of multiplying peak heap.
+    static WRITE_BODY_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _write_permit = {
+        let budget = memory_breaker::budget_bytes();
+        let is_bulk_like = matches!(method.as_str(), "POST" | "PUT") && uri.path().ends_with("_bulk");
+        if is_bulk_like && budget > 0 && budget <= (128 << 20) {
+            let sem = WRITE_BODY_SEM.get_or_init(|| tokio::sync::Semaphore::new(1));
+            sem.acquire().await.ok()
+        } else {
+            None
+        }
+    };
     let body = match axum::body::to_bytes(request.into_body(), MAX_CONTENT_LENGTH).await {
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
@@ -307,7 +321,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         path: uri.path().to_string(),
         query: parse_query(&uri),
         headers,
-        body: body.to_vec(),
+        body: Vec::from(body),
         cancel: cancel.clone(),
         index_access,
     };

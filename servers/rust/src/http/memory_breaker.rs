@@ -11,22 +11,50 @@ use crate::errors::{err_response, ApiError};
 static BREAKER: OnceLock<MemoryBreaker> = OnceLock::new();
 
 struct MemoryBreaker {
+    budget: u64,
     limit: u64,
     sample: Mutex<(Instant, u64)>,
     tripped: AtomicU64,
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" {
+    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// Returns freed heap pages back to the OS under glibc so segment flushes
+/// immediately lower anonymous RSS under tight container memory caps.
+pub(crate) fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
 pub(crate) fn configure() -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // M_ARENA_MAX = -8: cap glibc malloc arenas so per-thread arenas do not
+        // bloat anonymous RSS in tight 64-256 MiB containers.
+        let _ = mallopt(-8, 2);
+    }
     let raw = std::env::var("SLOP_MEMORY_LIMIT").unwrap_or_default();
     let budget = parse_limit(&raw)?.unwrap_or_else(detect_budget);
     if budget > 0 {
         let _ = BREAKER.set(MemoryBreaker {
+            budget,
             limit: budget - budget.div_ceil(20),
             sample: Mutex::new((Instant::now(), memory_used())),
             tripped: AtomicU64::new(0),
         });
     }
     Ok(())
+}
+
+/// Configured memory budget in bytes (0 when disabled/unknown).
+pub(crate) fn budget_bytes() -> u64 {
+    BREAKER.get().map(|b| b.budget).unwrap_or(0)
 }
 
 fn parse_limit(raw: &str) -> Result<Option<u64>, String> {
@@ -97,7 +125,11 @@ fn proc_kib(path: &str, key: &str) -> Option<u64> {
 }
 
 fn memory_used() -> u64 {
-    proc_kib("/proc/self/status", "VmRSS:").unwrap_or(0)
+    // Prefer anonymous RSS so reclaimable file-backed page cache / mmap pages
+    // do not falsely trip the memory circuit breaker.
+    proc_kib("/proc/self/status", "RssAnon:")
+        .or_else(|| proc_kib("/proc/self/status", "VmRSS:"))
+        .unwrap_or(0)
 }
 
 impl MemoryBreaker {

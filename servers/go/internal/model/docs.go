@@ -11,6 +11,17 @@ import "slopensearch/internal/jsonv"
 func (idx *Index) DocSource(id string) (map[string]any, bool) {
 	doc, live := idx.Docs[id]
 	if !live {
+		if idx.Segments != nil {
+			if seg, d, ok := idx.Segments.FindLive(id); ok {
+				if raw, err := seg.ReadSourceBytes(d); err == nil && len(raw) > 0 {
+					var m map[string]any
+					if err := jsonv.Unmarshal(raw, &m); err == nil && m != nil {
+						return m, true
+					}
+				}
+				return map[string]any{}, true
+			}
+		}
 		return nil, false
 	}
 	if doc != nil {

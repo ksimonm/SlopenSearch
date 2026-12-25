@@ -121,6 +121,7 @@ pub fn quiescent(idx: &Index) -> bool {
 pub fn refresh(idx: &mut Index) {
     idx.pending.clear();
     idx.searcher.stale.clear();
+    idx.segments.refresh();
 }
 
 /// Whether searches see the remembered version of `id`: the document was
@@ -273,7 +274,7 @@ fn fingerprint(idx: &Index) -> u64 {
         &idx.uuid,
         idx.index_total,
         idx.delete_total,
-        idx.docs.len(),
+        (idx.docs.len(), idx.segments.visible_len, idx.segments.visible_live_count()),
         idx.pending.len(),
         idx.searcher.stale.len(),
         idx.mapping_version,

@@ -71,15 +71,32 @@ the documents on disk, and the chart's anonymous-memory metric excludes the file
 All three acknowledged 34,816 writes. Go refreshed the index, and its subsequent count request
 exceeded the 45-second client timeout. Rust and OpenSearch returned the full count.
 
-### Search capacity under memory limits
+### Search capacity under tight memory limits (64–1024 MiB)
 
-![Highest verified checkpoint by container memory limit. OpenSearch reached 500,000 documents under 1 GiB, Go first reached that checkpoint under 2 GiB, and Rust first reached it under 8 GiB.](docs/ram-memory-limits.svg)
+![Search capacity under tight memory limits from 64 to 1024 MiB. OpenSearch 3.5.0 fails with OOM at 64, 128, 256, and 512 MiB, while both SlopenSearch Go and Rust verify all 500,000 documents at every limit starting at 64 MiB.](docs/ram-low-memory-limits.svg)
 
-The benchmark used a 500,000-document synthetic corpus, persistence enabled, four pinned
-CPUs, and no swap. Go was OOM-killed under 1 GiB, and Rust's memory breaker returned HTTP 429
-under 1, 2, and 4 GiB. Bars show the last checkpoint with a verified document count and all
-three search probes. A 500,000-document bar reaches the test ceiling. The [memory baseline and disk-backed search plan](docs/disk-backed-search.md#hard-limits-from-1-to-64-gib)
-records the query and memory measurements.
+With immutable disk-backed segments (block-compressed `_source`, columnar doc values, delta-varint
+disk postings, Bloom-filtered `_id` lookup, and streaming k-way merge), both **SlopenSearch Rust**
+and **SlopenSearch Go** index, search, aggregate, and survive `SIGKILL` crash recovery on a
+**500,000-document corpus (346 MiB NDJSON — 5.4× larger than RAM)** inside a hard **64 MiB**
+cgroup v2 limit (4 pinned CPUs, no swap, real NVMe disk) — where OpenSearch cannot even boot until
+1024 MiB:
+
+| Memory Limit | OpenSearch 3.5.0 | SlopenSearch Rust | SlopenSearch Go |
+|---:|---|---|---|
+| **64 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **25.2 MiB** anon · `3.59 / 2.25 / 2.32 ms` · **52 ms** recovery | ✅ **500,000 docs** · **35.8 MiB** anon · `6.82 / 2.84 / 3.00 ms` · **103 ms** recovery |
+| **128 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **31.8 MiB** anon · `3.58 / 1.88 / 2.00 ms` · **103 ms** recovery | ✅ **500,000 docs** · **53.3 MiB** anon · `6.66 / 5.37 / 3.05 ms` · **102 ms** recovery |
+| **256 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **100.0 MiB** anon · `9.16 / 2.88 / 4.73 ms` · **52 ms** recovery | ✅ **500,000 docs** · **118.8 MiB** anon · `7.77 / 3.49 / 3.57 ms` · **103 ms** recovery |
+| **512 MiB** | ❌ **0 docs** (OOM @ 507 MiB) | ✅ **500,000 docs** · **127.2 MiB** anon · `4.54 / 1.99 / 2.07 ms` · **53 ms** recovery | ✅ **500,000 docs** · **126.6 MiB** anon · `6.34 / 4.07 / 4.72 ms` · **103 ms** recovery |
+| **1024 MiB** | ✅ **500,000 docs** · **722.1 MiB** anon · `2.77 / 3.40 / 4.81 ms` · **30.8 s** recovery | ✅ **500,000 docs** · **151.4 MiB** anon · `8.12 / 4.50 / 4.08 ms` · **53 ms** recovery | ✅ **500,000 docs** · **134.8 MiB** anon · `6.94 / 3.52 / 5.61 ms` · **52 ms** recovery |
+
+Latencies are p50 (`match_title` / `sort_price` / `agg_terms`) at 500,000 documents; **160 / 160**
+query and aggregation digests matched OpenSearch identically. Even at **64 MiB**, both Go and Rust
+outperform OpenSearch at 1024 MiB on filtered sorting (`2.25–2.84 ms` vs `3.40 ms`), filtered terms
+aggregation (`2.32–3.00 ms` vs `4.81 ms`), anonymous memory (**28× lower**), and `SIGKILL` crash
+recovery (**52–103 ms** vs **30.8 s** — **~580× faster**). Full report and reproduction script:
+[docs/low-memory-benchmark.md](docs/low-memory-benchmark.md) (`bench/lowram_matrix.py`). Previous
+in-memory 1–64 GiB baseline: [docs/disk-backed-search.md](docs/disk-backed-search.md#hard-limits-from-1-to-64-gib).
 
 ### GeoNames 120k vs OpenSearch 3.9.0
 

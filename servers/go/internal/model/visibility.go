@@ -198,6 +198,9 @@ func (idx *Index) Refresh() {
 	idx.Pending = nil
 	idx.Stale = nil
 	idx.refreshGen++
+	if idx.Segments != nil {
+		idx.Segments.Refresh()
+	}
 }
 
 // HasStale reports whether searches of the index see older versions of

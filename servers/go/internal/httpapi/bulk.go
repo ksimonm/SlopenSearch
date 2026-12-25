@@ -60,7 +60,14 @@ func readBulkBody(r *http.Request) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+var lowMemBulkGate = make(chan struct{}, 1)
+
 func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex string) {
+	budget := s.breaker.budgetBytes()
+	if budget > 0 && budget <= 128<<20 {
+		lowMemBulkGate <- struct{}{}
+		defer func() { <-lowMemBulkGate }()
+	}
 	raw, err := readBulkBody(r)
 	if err != nil {
 		writeError(w, apierr.BadRequest("failed to read bulk body"))
@@ -286,23 +293,62 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 	// we know whether any action failed.
 	itemsBuf := make([]byte, len(successPrefix), len(successPrefix)+len(actions)*176+16)
 	access := scopedIndexAccess(r)
-	if fbBuf, fbErr, ok := s.tryFastBulkInto(itemsBuf, actions, rv, requireAliasURL, urlRouting, urlPipeline, access); ok {
-		itemsBuf = fbBuf
-		hasErrors = fbErr
-	} else {
-		func() {
-			defer s.lockBulkWrite(actions)()
-			for i, a := range actions {
-				if i > 0 {
-					itemsBuf = append(itemsBuf, ',')
+	flushDocs := model.MemtableFlushDocs(budget)
+	segRoot := ""
+	if s.persist != nil {
+		segRoot = s.persist.SegmentsRoot()
+	}
+	chunkSize := len(actions)
+	if flushDocs > 0 && segRoot != "" && chunkSize > flushDocs {
+		chunkSize = flushDocs
+	}
+	firstItem := true
+	for start := 0; start < len(actions); start += chunkSize {
+		end := start + chunkSize
+		if end > len(actions) {
+			end = len(actions)
+		}
+		chunk := actions[start:end]
+		if !firstItem {
+			itemsBuf = append(itemsBuf, ',')
+		}
+		if fbBuf, fbErr, ok := s.tryFastBulkInto(itemsBuf, chunk, rv, requireAliasURL, urlRouting, urlPipeline, access); ok {
+			itemsBuf = fbBuf
+			if fbErr {
+				hasErrors = true
+			}
+		} else {
+			func() {
+				defer s.lockBulkWrite(chunk)()
+				for i, a := range chunk {
+					if i > 0 {
+						itemsBuf = append(itemsBuf, ',')
+					}
+					var isErr bool
+					itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource, access)
+					if isErr {
+						hasErrors = true
+					}
 				}
-				var isErr bool
-				itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource, access)
-				if isErr {
-					hasErrors = true
+			}()
+		}
+		firstItem = false
+		// Flush memtable to immutable disk segments when over budget.
+		if flushDocs > 0 && segRoot != "" {
+			flushed := false
+			s.mu.Lock()
+			for _, idx := range s.Indices {
+				if len(idx.Docs) >= flushDocs {
+					if ok, _ := search.FlushMemtable(idx, segRoot); ok {
+						flushed = true
+					}
 				}
 			}
-		}()
+			s.mu.Unlock()
+			if flushed && s.persist != nil {
+				_ = s.persist.CompactAfterSegmentFlush()
+			}
+		}
 	}
 	prefix := successPrefix
 	if hasErrors {

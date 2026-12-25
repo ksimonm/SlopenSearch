@@ -8,6 +8,7 @@ pub(crate) mod contexts;
 pub(crate) mod inverted;
 pub(crate) mod knn_index;
 pub(crate) mod routing;
+pub(crate) mod segments;
 pub(crate) mod shared;
 pub(crate) mod tracked;
 pub(crate) mod visibility;
@@ -58,6 +59,8 @@ pub struct Index {
     pub inverted: inverted::SharedInverted,
     /// Compact float32 + HNSW vector index over `knn_vector` fields (derived, never persisted).
     pub knn_index: knn_index::SharedKnnIndex,
+    /// Immutable disk-backed segments (flushed from the memtable under memory budget).
+    pub segments: segments::SegmentSet,
 }
 
 impl Index {
@@ -129,7 +132,21 @@ impl Index {
             searcher: Default::default(),
             inverted: Default::default(),
             knn_index: Default::default(),
+            segments: Default::default(),
         }
+    }
+
+    pub fn has_live_doc(&self, id: &str) -> bool {
+        self.docs.contains_key(id) || self.segments.find_live(id).is_some()
+    }
+
+    pub fn live_doc_count(&self) -> usize {
+        self.docs.len() + self.segments.live_count()
+    }
+
+    pub fn visible_doc_count(&self) -> usize {
+        let mem_vis = self.docs.len().saturating_sub(self.pending.len());
+        mem_vis + self.segments.visible_live_count()
     }
 
     pub fn is_hidden(&self) -> bool {
@@ -162,10 +179,11 @@ impl Index {
     }
 
     pub fn store_bytes(&self) -> i64 {
-        if self.docs.is_empty() {
+        let n = self.live_doc_count();
+        if n == 0 {
             return 0;
         }
-        self.docs.len() as i64 * 64 + 64
+        n as i64 * 64 + 64
     }
 
     pub fn ensure_field_types(&mut self) {

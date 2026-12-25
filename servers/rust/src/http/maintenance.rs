@@ -28,13 +28,37 @@ pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Res
         total_shards += t;
         succ_shards += su;
     }
+    let seg_root = crate::storage::segments_root();
+    let mut flushed_any = false;
     for name in &names {
         let idx = store.indices.get_mut(name).unwrap();
         match op {
-            "refresh" => crate::model::visibility::refresh(idx),
+            "refresh" => {
+                crate::model::visibility::refresh(idx);
+                if let Some(ref root) = seg_root {
+                    if !idx.segments.is_empty() && !idx.docs.is_empty() {
+                        if crate::search::seg_search::flush_memtable(idx, root).unwrap_or(false) {
+                            flushed_any = true;
+                        }
+                    }
+                }
+            }
+            "flush" => {
+                if let Some(ref root) = seg_root {
+                    if !idx.docs.is_empty() && idx.pending.is_empty() {
+                        if crate::search::seg_search::flush_memtable(idx, root).unwrap_or(false) {
+                            flushed_any = true;
+                        }
+                    }
+                }
+            }
             "forcemerge" => idx.force_merged = true,
             _ => {}
         }
+    }
+    if flushed_any {
+        let _ = crate::storage::compact_after_segment_flush(store);
+        crate::http::memory_breaker::trim_allocator();
     }
     if op == "forcemerge" {
         for name in &names {

@@ -258,6 +258,40 @@ pub fn run_search(
         .param("preference")
         .and_then(|p| p.strip_prefix("_shards:"))
         .and_then(|n| n.parse::<i64>().ok());
+
+    // Fast disk-backed segment search path when all docs of the single target index
+    // live in immutable segments.
+    if names.len() == 1
+        && routing_tokens.is_none()
+        && pref_shard.is_none()
+        && req.param("scroll").is_none()
+        && req.param("typed_keys").is_none()
+    {
+        let idx = &store.indices[&names[0]];
+        if !idx.segments.is_empty()
+            && idx.docs.is_empty()
+            && search_alias_filter(idx, url_name).is_none()
+        {
+            let tth_cap = match bodym.get("track_total_hits") {
+                Some(Value::Bool(true)) => None,
+                Some(Value::Bool(false)) => Some(0usize),
+                Some(Value::Number(n)) => n.as_u64().map(|v| v as usize),
+                _ => Some(10_000usize),
+            };
+            let source_enabled = req.param("_source").map(|v| v != "false").unwrap_or(true);
+            if let Some(resp) = crate::search::seg_search::try_search_segments(
+                idx,
+                query,
+                &bodym,
+                from as usize,
+                size as usize,
+                tth_cap,
+                source_enabled,
+            ) {
+                return Ok(resp);
+            }
+        }
+    }
     let snap = crate::cluster::snapshot();
     if snap.multi_node {
         if let Some((ref _aw_attr, ref _zeros)) =

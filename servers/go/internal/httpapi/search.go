@@ -396,6 +396,42 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 	}
 
+	// Fast disk-backed segment search path when all docs of the single target index
+	// live in immutable disk segments.
+	if len(indices) == 1 && pitCtx == nil && pipe == nil &&
+		urlQuery.Get("routing") == "" && urlQuery.Get("preference") == "" &&
+		urlQuery.Get("scroll") == "" && urlQuery.Get("typed_keys") == "" &&
+		urlQuery.Get("q") == "" && urlQuery.Get("sort") == "" {
+		idx := indices[0]
+		if !idx.Segments.IsEmpty() && len(idx.Docs) == 0 && searchAliasFilter(idx, name) == nil {
+			fromVal, sizeVal := 0, 10
+			if f, ok := jsonv.ToFloat(body["from"]); ok {
+				fromVal = int(f)
+			}
+			if sz, ok := jsonv.ToFloat(body["size"]); ok {
+				sizeVal = int(sz)
+			}
+			tthCap := 10000
+			switch tv := body["track_total_hits"].(type) {
+			case bool:
+				if tv {
+					tthCap = -1
+				} else {
+					tthCap = 0
+				}
+			default:
+				if n, ok := jsonv.ToFloat(tv); ok {
+					tthCap = int(n)
+				}
+			}
+			srcEn := urlQuery.Get("_source") != "false"
+			if resp, ok := search.TrySearchSegments(idx, body, fromVal, sizeVal, tthCap, srcEn); ok {
+				writeJSON(w, 200, resp)
+				return
+			}
+		}
+	}
+
 	if st := urlQuery.Get("search_type"); st != "" {
 		switch st {
 		case "query_then_fetch", "dfs_query_then_fetch":

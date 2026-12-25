@@ -170,6 +170,22 @@ func Open(dir string, st *model.State, locks Locks, recovered func(*model.Index)
 // Dir is the data directory.
 func (p *Store) Dir() string { return p.dir }
 
+// SegmentsRoot is the directory where immutable disk segments live.
+func (p *Store) SegmentsRoot() string { return filepath.Join(p.dir, "go-seg") }
+
+// CompactAfterSegmentFlush writes a compact metadata snapshot and rotates the WAL.
+// Always acquires p.mu before Locks.State (matching appendChanges lock order).
+func (p *Store) CompactAfterSegmentFlush() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.Failure(); err != nil {
+		return err
+	}
+	p.locks.State.Lock()
+	defer p.locks.State.Unlock()
+	return p.compactLocked()
+}
+
 // Failure reports the first storage I/O error, which disables writes until restart.
 func (p *Store) Failure() error {
 	if err := p.failure.Load(); err != nil {
@@ -759,6 +775,12 @@ func (p *Store) load(recovered func(*model.Index)) error {
 		}
 		// recovery refreshes the shard: translog operations become searchable
 		idx.Pending = map[string]map[string]any{}
+		segDir := filepath.Join(p.dir, "go-seg", idx.UUID)
+		if _, err := os.Stat(filepath.Join(segDir, "manifest.json")); err == nil {
+			if segs, err := model.OpenSegmentSet(segDir); err == nil {
+				idx.Segments = segs
+			}
+		}
 		indices = append(indices, idx)
 	}
 	if recovered != nil {

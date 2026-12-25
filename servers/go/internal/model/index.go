@@ -67,6 +67,9 @@ type Index struct {
 	walDirtyDocs     map[string]struct{}
 	walDirtySeqCount int64
 	walOrderRebuilt  bool
+
+	// Immutable disk-backed segments flushed from the memtable.
+	Segments *SegmentSet
 }
 
 // NewIndex returns an empty index with every map allocated.
@@ -189,4 +192,38 @@ func (idx *Index) NumReplicas() int {
 		return v
 	}
 	return 1
+}
+
+// HasLiveDoc reports whether id exists in the memtable or any disk segment.
+func (idx *Index) HasLiveDoc(id string) bool {
+	if _, ok := idx.Docs[id]; ok {
+		return true
+	}
+	if idx.Segments != nil {
+		if _, _, ok := idx.Segments.FindLive(id); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// LiveDocCount returns the total live documents across memtable and disk segments.
+func (idx *Index) LiveDocCount() int {
+	n := len(idx.Docs)
+	if idx.Segments != nil {
+		n += idx.Segments.LiveCount()
+	}
+	return n
+}
+
+// VisibleDocCount returns the total refreshed live documents.
+func (idx *Index) VisibleDocCount() int {
+	n := len(idx.Docs) - len(idx.Pending)
+	if n < 0 {
+		n = 0
+	}
+	if idx.Segments != nil {
+		n += idx.Segments.VisibleLiveCount()
+	}
+	return n
 }

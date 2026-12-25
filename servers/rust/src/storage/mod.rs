@@ -230,6 +230,14 @@ fn recover(dir: &Path) -> Result<Store, String> {
             reusable_bytes = Some(len);
         }
     }
+    for (_, idx) in store.indices.iter_mut() {
+        let seg_dir = dir.join("rust-seg").join(&idx.uuid);
+        if seg_dir.join("manifest.json").exists() {
+            if let Ok(segs) = crate::model::segments::SegmentSet::open(seg_dir) {
+                idx.segments = segs;
+            }
+        }
+    }
     use rayon::prelude::*;
     let durable_changes = store.indices.par_iter_mut()
         .map(|(_, idx)| {
@@ -336,6 +344,30 @@ fn index_async_durability(idx: &Index) -> bool {
 
 pub fn enabled() -> bool {
     PERSISTER.get().is_some()
+}
+
+pub fn segments_root() -> Option<PathBuf> {
+    PERSISTER
+        .get()
+        .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).dir.join("rust-seg"))
+}
+
+/// Compacts the lightweight metadata snapshot and rotates the WAL after a memtable
+/// flush has durably persisted a new segment on disk, keeping WAL size and recovery
+/// memory strictly bounded.
+pub fn compact_after_segment_flush(store: &mut Store) -> io::Result<()> {
+    let Some(p) = PERSISTER.get() else { return Ok(()) };
+    let mut guard = p.lock().unwrap_or_else(|e| e.into_inner());
+    let next_gen = guard.gen + 1;
+    let new_journal = create_journal(&guard.dir, next_gen)?;
+    guard.write_snapshot(store, next_gen)?;
+    guard.gen = next_gen;
+    guard.journal = new_journal;
+    guard.journal_bytes = 0;
+    guard.dirty_unsynced = false;
+    CURRENT_GEN.store(next_gen, Ordering::Release);
+    remove_stale_journals(&guard.dir, next_gen);
+    Ok(())
 }
 
 pub fn failed() -> bool {

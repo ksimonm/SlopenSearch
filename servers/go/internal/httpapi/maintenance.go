@@ -7,46 +7,72 @@ import (
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/model"
+	"slopensearch/internal/search"
 )
 
 // ----------------------------------------------------------- refresh/flush
 
 func (s *Server) maintenanceOp(w http.ResponseWriter, r *http.Request, spec, op string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	o, optErr := s.parseResolveParams(r, specOpts{})
-	if optErr != nil {
-		writeError(w, optErr)
-		return
-	}
-	indices, apiErr2 := s.resolveSpec(spec, o)
-	if apiErr2 != nil {
-		writeError(w, apiErr2)
-		return
-	}
+	flushed := false
 	totalShards, succShards := 0, 0
-	for _, idx := range indices {
-		if idx.Closed {
-			writeError(w, errIndexClosed(idx))
-			return
+	ok := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		o, optErr := s.parseResolveParams(r, specOpts{})
+		if optErr != nil {
+			writeError(w, optErr)
+			return false
 		}
-		t, su := s.refreshShardCounts(idx)
-		totalShards += t
-		succShards += su
-		switch op {
-		case "refresh":
-			idx.Refresh()
-		case "forcemerge":
-			idx.ForceMerged = true
+		indices, apiErr2 := s.resolveSpec(spec, o)
+		if apiErr2 != nil {
+			writeError(w, apiErr2)
+			return false
 		}
-	}
-	if op == "forcemerge" {
-		// flush everything on forcemerge
+		segRoot := ""
+		if s.persist != nil {
+			segRoot = s.persist.SegmentsRoot()
+		}
 		for _, idx := range indices {
-			idx.Refresh()
+			if idx.Closed {
+				writeError(w, errIndexClosed(idx))
+				return false
+			}
+			t, su := s.refreshShardCounts(idx)
+			totalShards += t
+			succShards += su
+			switch op {
+			case "refresh":
+				idx.Refresh()
+				if segRoot != "" && !idx.Segments.IsEmpty() && len(idx.Docs) > 0 {
+					if did, _ := search.FlushMemtable(idx, segRoot); did {
+						flushed = true
+					}
+				}
+			case "flush":
+				if segRoot != "" && len(idx.Docs) > 0 && len(idx.Pending) == 0 {
+					if did, _ := search.FlushMemtable(idx, segRoot); did {
+						flushed = true
+					}
+				}
+			case "forcemerge":
+				idx.ForceMerged = true
+			}
 		}
+		if op == "forcemerge" {
+			// flush everything on forcemerge
+			for _, idx := range indices {
+				idx.Refresh()
+			}
+		}
+		s.bumpState()
+		return true
+	}()
+	if !ok {
+		return
 	}
-	s.bumpState()
+	if flushed && s.persist != nil {
+		_ = s.persist.CompactAfterSegmentFlush()
+	}
 	writeJSON(w, 200, map[string]any{
 		"_shards": map[string]any{"total": totalShards, "successful": succShards, "failed": 0},
 	})

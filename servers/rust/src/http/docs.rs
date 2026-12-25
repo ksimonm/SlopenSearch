@@ -1023,6 +1023,40 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if !realtime && idx.pending.contains(id) {
         return missing();
     }
+    let seg_hit = if !idx.docs.contains_key(id) {
+        idx.segments.find_live(id).and_then(|(seg, d)| {
+            let src = seg.read_source(d).ok()?;
+            Some((src, seg.version(d), seg.read_seq_no(d).unwrap_or(0)))
+        })
+    } else {
+        None
+    };
+    if let Some((seg_doc, seg_ver, seg_seq)) = seg_hit {
+        if let Some(v) = req.param("version") {
+            let want: i64 = v.parse().unwrap_or(-1);
+            if want != seg_ver {
+                return err_response(ApiError::new(
+                    "version_conflict_engine_exception",
+                    &format!(
+                        "[{}]: version conflict, current version [{}] is different than the one provided [{}]",
+                        id, seg_ver, want
+                    ),
+                    409,
+                ));
+            }
+        }
+        let mut resp = Map::new();
+        resp.insert("_index".into(), json!(idx.name));
+        resp.insert("_id".into(), json!(id));
+        resp.insert("_version".into(), json!(seg_ver));
+        resp.insert("_seq_no".into(), json!(seg_seq));
+        resp.insert("_primary_term".into(), json!(1));
+        resp.insert("found".into(), json!(true));
+        if req.param("_source").map(|v| v != "false").unwrap_or(true) {
+            resp.insert("_source".into(), seg_doc);
+        }
+        return json_response(200, Value::Object(resp));
+    }
     let Some(stored_doc) = idx.docs.get(id) else { return missing() };
     let version = idx.versions.get(id).copied().unwrap_or(1);
     if let Some(v) = req.param("version") {
@@ -3468,13 +3502,41 @@ pub(crate) fn try_fast_bulk(
     if !matches!(refresh_param, "" | "true" | "false" | "wait_for") {
         return None;
     }
+    // Under tight container memory limits (<= 256 MiB), limit concurrent bulk
+    // preparation so multiple clients do not simultaneously hold decoded batches.
+    struct BulkGateGuard(Option<&'static (std::sync::Mutex<usize>, std::sync::Condvar)>);
+    impl Drop for BulkGateGuard {
+        fn drop(&mut self) {
+            if let Some((mu, cv)) = self.0 {
+                let mut cur = mu.lock().unwrap_or_else(|e| e.into_inner());
+                *cur = cur.saturating_sub(1);
+                cv.notify_one();
+            }
+        }
+    }
+    static BULK_GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    let budget = crate::http::memory_breaker::budget_bytes();
+    let _gate_guard = if budget > 0 && budget <= (256 << 20) {
+        let max_inflight = if budget <= (96 << 20) { 1 } else { 2 };
+        let gate = BULK_GATE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mut cur = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *cur >= max_inflight {
+            cur = gate.1.wait(cur).unwrap_or_else(|e| e.into_inner());
+        }
+        *cur += 1;
+        BulkGateGuard(Some(gate))
+    } else {
+        BulkGateGuard(None)
+    };
+
     let raw = std::str::from_utf8(&req.body).ok()?;
     if raw.is_empty() || !raw.ends_with('\n') || raw.trim().is_empty() {
         return None;
     }
     let lines: Vec<&str> = raw.lines().collect();
     let mut target = path_index.to_string();
-    let mut parsed: Vec<(String, String, String, Map<String, Value>)> = Vec::with_capacity(lines.len() / 2);
+    // Pre-validate action lines and collect lightweight slices (no Value DOMs yet!)
+    let mut raw_entries: Vec<(String, String, String, &str)> = Vec::with_capacity(lines.len() / 2);
     let mut i = 0usize;
     while i < lines.len() {
         let aline = lines[i].trim();
@@ -3533,12 +3595,9 @@ pub(crate) fn try_fast_bulk(
         if doc_line.is_empty() || crate::mapping::nonstd_json::find(doc_line.as_bytes()).is_some() {
             return None;
         }
-        let Value::Object(source) = serde_json::from_str::<Value>(doc_line).ok()? else {
-            return None;
-        };
-        parsed.push((op, doc_id, routing, source));
+        raw_entries.push((op, doc_id, routing, doc_line));
     }
-    if parsed.is_empty() || target.is_empty() {
+    if raw_entries.is_empty() || target.is_empty() {
         return None;
     }
 
@@ -3549,7 +3608,7 @@ pub(crate) fn try_fast_bulk(
         if idx.closed
             || !idx.data_stream.is_empty()
             || crate::http::shared::write_block_error(idx).is_some()
-            || (routing_required(idx) && parsed.iter().any(|(_, _, routing, _)| routing.is_empty()))
+            || (routing_required(idx) && raw_entries.iter().any(|(_, _, routing, _)| routing.is_empty()))
         {
             return None;
         }
@@ -3579,178 +3638,218 @@ pub(crate) fn try_fast_bulk(
         (shell, idx.uuid.clone(), idx.mapping_version, orig_mappings, dyn_mode)
     };
 
-    // Compute doc values completely outside any store lock.
-    let mut prepared = Vec::with_capacity(parsed.len());
-    for (n, (op, doc_id, routing, mut source)) in parsed.into_iter().enumerate() {
-        let props = crate::mapping::ensure_properties(&mut shell.mappings);
-        if check_dynamic_strict(dynamic.clone(), props, &source).is_some() {
-            return None;
-        }
-        let tmp_id = if doc_id.is_empty() {
-            format!("__tmp_{n}")
-        } else {
-            doc_id.clone()
-        };
-        let (doc_values, ignored) =
-            crate::mapping::fields::compute_doc_values_detached(&mut shell, &tmp_id, &mut source).ok()?;
-        prepared.push(PreparedBulkItem {
-            op,
-            doc_id,
-            routing,
-            source,
-            doc_values,
-            ignored,
-        });
-    }
-    if *shell.mappings != *orig_mappings {
-        // Dynamic mapping changed; fall back so mapping merge & version bump run normally.
-        return None;
-    }
-
-    // Commit precomputed docs under a brief store write lock.
+    // Process in bounded sub-chunks so peak RAM stays tiny even on 64 MiB containers!
+    let flush_docs = crate::model::segments::memtable_flush_docs(budget);
+    let chunk_size = if flush_docs > 0 { flush_docs.min(2000).max(250) } else { 2000 };
     let refresh = refresh_param == "true";
     let refresh_after_bulk = refresh || refresh_param == "wait_for";
-    let mut items = Vec::with_capacity(prepared.len());
+    let mut items_json = String::with_capacity(raw_entries.len() * 140);
+    items_json.push('[');
+    let mut first_item = true;
     let mut has_errors = false;
-    let mut sync_tok = None;
-    {
-        let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.scrolls.is_empty() {
-            crate::http::search::materialize_scroll_snapshots(&mut guard);
+
+    for chunk in raw_entries.chunks(chunk_size) {
+        let mut prepared = Vec::with_capacity(chunk.len());
+        for (n, (op, doc_id, routing, doc_line)) in chunk.iter().enumerate() {
+            let Value::Object(mut source) = serde_json::from_str::<Value>(doc_line).ok()? else {
+                return None;
+            };
+            let props = crate::mapping::ensure_properties(&mut shell.mappings);
+            if check_dynamic_strict(dynamic.clone(), props, &source).is_some() {
+                return None;
+            }
+            let tmp_id = if doc_id.is_empty() {
+                format!("__tmp_{n}")
+            } else {
+                doc_id.clone()
+            };
+            let (doc_values, ignored) =
+                crate::mapping::fields::compute_doc_values_detached(&mut shell, &tmp_id, &mut source).ok()?;
+            prepared.push(PreparedBulkItem {
+                op: op.clone(),
+                doc_id: doc_id.clone(),
+                routing: routing.clone(),
+                source,
+                doc_values,
+                ignored,
+            });
         }
-        crate::model::visibility::scheduled_refresh(&mut guard);
-        let valid = guard.indices.get(&target).is_some_and(|idx| {
-            idx.uuid == orig_uuid
-                && idx.mapping_version == orig_mapping_version
-                && !idx.closed
-                && idx.data_stream.is_empty()
-                && crate::http::shared::write_block_error(idx).is_none()
-        });
-        if !valid {
+        if *shell.mappings != *orig_mappings {
             return None;
         }
-        let mut auto_ids: Vec<String> = Vec::new();
-        for item in &prepared {
-            if item.doc_id.is_empty() {
-                auto_ids.push(guard.next_id());
+
+        let mut sync_tok = None;
+        {
+            let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+            if !guard.scrolls.is_empty() {
+                crate::http::search::materialize_scroll_snapshots(&mut guard);
             }
-        }
-        let mut auto_it = auto_ids.into_iter();
-        let idx = guard.indices.get_mut(&target).unwrap();
-        let shards = idx.num_shards();
-        let alias_routing = alias_routing_for(idx, &target);
-        for p in prepared {
-            let doc_id = if p.doc_id.is_empty() {
-                auto_it.next().unwrap()
-            } else {
-                p.doc_id
-            };
-            let exists = idx.docs.contains_key(&doc_id);
-            if p.op == "create" && exists {
-                has_errors = true;
-                let cur = idx.versions.get(&doc_id).copied().unwrap_or(1);
-                items.push(bulk_err(
-                    "create",
-                    &target,
-                    &doc_id,
-                    409,
-                    "version_conflict_engine_exception",
-                    &format!("[{}]: version conflict, document already exists (current version [{}])", doc_id, cur),
-                ));
-                continue;
+            crate::model::visibility::scheduled_refresh(&mut guard);
+            let valid = guard.indices.get(&target).is_some_and(|idx| {
+                idx.uuid == orig_uuid
+                    && idx.mapping_version == orig_mapping_version
+                    && !idx.closed
+                    && idx.data_stream.is_empty()
+                    && crate::http::shared::write_block_error(idx).is_none()
+            });
+            if !valid {
+                return None;
             }
-            crate::model::visibility::before_write(idx, &doc_id);
-            let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
-            let planned = if exists || idx.versions.contains_key(&doc_id) {
-                old_ver + 1
-            } else {
-                1
-            };
-            if !exists {
-                crate::model::visibility::push_order(idx, &doc_id);
-            }
-            let seq = idx.index_total;
-            idx.versions.insert(doc_id.clone(), planned);
-            idx.seq_nos.insert(doc_id.clone(), seq);
-            idx.doc_values.insert(doc_id.clone(), p.doc_values);
-            if !p.ignored.is_empty() {
-                idx.doc_ignored.insert(doc_id.clone(), p.ignored);
-            } else {
-                idx.doc_ignored.remove(&doc_id);
-            }
-            idx.clear_raw_source(&doc_id);
-            idx.index_total += 1;
-            let routing = if !p.routing.is_empty() {
-                p.routing
-            } else {
-                alias_routing.clone()
-            };
-            if !routing.is_empty() {
-                idx.routing.insert(doc_id.clone(), routing);
-            }
-            if !refresh_after_bulk {
-                idx.pending.insert(doc_id.clone());
-            } else {
-                idx.pending.remove(&doc_id);
-            }
-            idx.docs.insert(doc_id.clone(), Value::Object(p.source));
-            let status = if exists { 200 } else { 201 };
-            let result = if exists { "updated" } else { "created" };
-            let mut item = Map::with_capacity(if refresh { 9 } else { 8 });
-            item.insert("_index".to_string(), json!(idx.name));
-            item.insert("_id".to_string(), Value::String(doc_id));
-            item.insert("_version".to_string(), json!(planned));
-            item.insert("result".to_string(), json!(result));
-            item.insert("_shards".to_string(), crate::http::cluster::doc_write_shards(idx));
-            item.insert("_seq_no".to_string(), json!(seq));
-            item.insert("_primary_term".to_string(), json!(1));
-            if refresh {
-                item.insert("forced_refresh".to_string(), json!(true));
-            }
-            item.insert("status".to_string(), json!(status));
-            let mut entry = Map::with_capacity(1);
-            entry.insert(p.op, Value::Object(item));
-            items.push(Value::Object(entry));
-        }
-        if refresh_after_bulk {
-            crate::model::visibility::refresh(idx);
-        }
-        if persist {
-            match crate::storage::record_request(&mut guard) {
-                Ok(tok) => sync_tok = tok,
-                Err(_) => {
-                    return Some(err_response(ApiError::new(
-                        "io_exception",
-                        "Storage journal is unavailable",
-                        503,
-                    )));
+            let mut auto_ids: Vec<String> = Vec::new();
+            for item in &prepared {
+                if item.doc_id.is_empty() {
+                    auto_ids.push(guard.next_id());
                 }
             }
+            let mut auto_it = auto_ids.into_iter();
+            let idx = guard.indices.get_mut(&target).unwrap();
+            let alias_routing = alias_routing_for(idx, &target);
+            let shards_json = serde_json::to_string(&crate::http::cluster::doc_write_shards(idx)).unwrap_or_else(|_| "{\"total\":1,\"successful\":1,\"failed\":0}".into());
+            for p in prepared {
+                let doc_id = if p.doc_id.is_empty() {
+                    auto_it.next().unwrap()
+                } else {
+                    p.doc_id
+                };
+                let exists = idx.has_live_doc(&doc_id);
+                if p.op == "create" && exists {
+                    has_errors = true;
+                    let cur = idx.versions.get(&doc_id).copied().unwrap_or(1);
+                    let err_item = bulk_err(
+                        "create",
+                        &target,
+                        &doc_id,
+                        409,
+                        "version_conflict_engine_exception",
+                        &format!("[{}]: version conflict, document already exists (current version [{}])", doc_id, cur),
+                    );
+                    if !first_item { items_json.push(','); }
+                    first_item = false;
+                    items_json.push_str(&serde_json::to_string(&err_item).unwrap_or_default());
+                    continue;
+                }
+                crate::model::visibility::before_write(idx, &doc_id);
+                let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
+                let planned = if exists || idx.versions.contains_key(&doc_id) {
+                    old_ver + 1
+                } else {
+                    1
+                };
+                if !exists {
+                    crate::model::visibility::push_order(idx, &doc_id);
+                }
+                let seq = idx.index_total;
+                idx.versions.insert(doc_id.clone(), planned);
+                idx.seq_nos.insert(doc_id.clone(), seq);
+                idx.doc_values.insert(doc_id.clone(), p.doc_values);
+                if !p.ignored.is_empty() {
+                    idx.doc_ignored.insert(doc_id.clone(), p.ignored);
+                } else {
+                    idx.doc_ignored.remove(&doc_id);
+                }
+                idx.clear_raw_source(&doc_id);
+                idx.index_total += 1;
+                let routing = if !p.routing.is_empty() {
+                    p.routing
+                } else {
+                    alias_routing.clone()
+                };
+                if !routing.is_empty() {
+                    idx.routing.insert(doc_id.clone(), routing);
+                }
+                if !refresh_after_bulk {
+                    idx.pending.insert(doc_id.clone());
+                } else {
+                    idx.pending.remove(&doc_id);
+                }
+                idx.docs.insert(doc_id.clone(), Value::Object(p.source));
+                let status = if exists { 200 } else { 201 };
+                let result = if exists { "updated" } else { "created" };
+                if !first_item { items_json.push(','); }
+                first_item = false;
+                let id_json = serde_json::to_string(&doc_id).unwrap_or_else(|_| "\"\"".into());
+                let idx_json = serde_json::to_string(&idx.name).unwrap_or_else(|_| "\"\"".into());
+                use std::fmt::Write as _;
+                let _ = write!(
+                    items_json,
+                    "{{\"{}\":{{\"_index\":{},\"_id\":{},\"_version\":{},\"result\":\"{}\",\"_shards\":{},\"_seq_no\":{},\"_primary_term\":1{}\"status\":{}}}}}",
+                    p.op,
+                    idx_json,
+                    id_json,
+                    planned,
+                    result,
+                    shards_json,
+                    seq,
+                    if refresh { ",\"forced_refresh\":true," } else { "," },
+                    status
+                );
+            }
+            if refresh_after_bulk {
+                crate::model::visibility::refresh(idx);
+            }
+            let flushed_seg = if flush_docs > 0 && idx.docs.len() >= flush_docs {
+                if let Some(seg_root) = crate::storage::segments_root() {
+                    crate::search::seg_search::flush_memtable(idx, &seg_root).unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if flushed_seg {
+                if persist {
+                    let _ = crate::storage::compact_after_segment_flush(&mut guard);
+                }
+                crate::http::memory_breaker::trim_allocator();
+            } else if persist {
+                match crate::storage::record_request(&mut guard) {
+                    Ok(tok) => sync_tok = tok,
+                    Err(_) => {
+                        return Some(err_response(ApiError::new(
+                            "io_exception",
+                            "Storage journal is unavailable",
+                            503,
+                        )));
+                    }
+                }
+            }
+            crate::model::visibility::scheduled_refresh(&mut guard);
         }
-        crate::model::visibility::scheduled_refresh(&mut guard);
-    }
-    if let Some(tok) = sync_tok {
-        if crate::storage::sync_to(tok).is_err() {
-            return Some(err_response(ApiError::new(
-                "io_exception",
-                "Storage journal is unavailable",
-                503,
-            )));
+        if let Some(tok) = sync_tok {
+            if crate::storage::sync_to(tok).is_err() {
+                return Some(err_response(ApiError::new(
+                    "io_exception",
+                    "Storage journal is unavailable",
+                    503,
+                )));
+            }
         }
     }
-    // Build inverted index postings under a shared read lock so concurrent
-    // searches on other indices run in parallel.
+    // Build inverted index postings under a shared read lock only when memtable has docs.
     {
         let guard = store.read().unwrap_or_else(|e| e.into_inner());
         if let Some(idx) = guard.indices.get(&target) {
-            crate::search::index::index_now(idx);
+            if !idx.docs.is_empty() {
+                crate::search::index::index_now(idx);
+            }
         }
     }
-    let mut resp = Map::with_capacity(3);
-    resp.insert("took".to_string(), json!(1));
-    resp.insert("errors".to_string(), Value::Bool(has_errors));
-    resp.insert("items".to_string(), Value::Array(items));
-    Some(json_response(200, Value::Object(resp)))
+    items_json.push(']');
+    let body_str = format!(
+        "{{\"took\":1,\"errors\":{},\"items\":{}}}",
+        if has_errors { "true" } else { "false" },
+        items_json
+    );
+    let mut resp = axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "application/json; charset=UTF-8")
+        .body(axum::body::Body::from(body_str))
+        .unwrap();
+    resp.headers_mut().insert(
+        "x-opensearch-version",
+        axum::http::HeaderValue::from_static("OpenSearch/3.9.0 (opensearch)"),
+    );
+    Some(resp)
 }
 
 // -------------------------------------------------------------- termvectors

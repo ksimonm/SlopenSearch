@@ -143,7 +143,11 @@ func ConfigureRuntimeMemoryLimit(explicitLimit uint64, disabled bool) int64 {
 		}
 		limit = detected
 	}
-	soft := limit * defaultGOMemLimitPct / 100
+	pct := uint64(defaultGOMemLimitPct)
+	if limit <= 256<<20 {
+		pct = 60
+	}
+	soft := limit * pct / 100
 	if soft == 0 || soft > math.MaxInt64 {
 		return 0
 	}
@@ -235,6 +239,13 @@ func breakerLimitFromTotal(total uint64) uint64 {
 		}
 	}
 	return total * defaultBreakerPercent / 100
+}
+
+func (b *memoryBreaker) budgetBytes() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.totalLimitBytes.Load()
 }
 
 func (b *memoryBreaker) sampleUsage(force bool) uint64 {

@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 928 452" width="928" height="452" role="img" aria-labelledby="title desc">
+<title id="title">Verified search capacity under tight memory limits (64 to 1024 MiB)</title>
+<desc id="desc">Under 64, 128, 256, and 512 MiB hard cgroup v2 memory limits with no swap, OpenSearch 3.5.0 fails with OOM (0 documents), while both SlopenSearch Go and SlopenSearch Rust index, search, and survive SIGKILL recovery on all 500,000 documents (346 MiB NDJSON). At 1024 MiB all three verify 500,000 documents, with Rust using 151 MiB and Go 135 MiB anonymous memory vs 722 MiB for OpenSearch.</desc>
+<defs><linearGradient id="background"><stop stop-color="#f4f8ff"/><stop offset="1" stop-color="#f2f7f6"/></linearGradient></defs>
+<rect x="0.5" y="0.5" width="927" height="451" rx="18" fill="url(#background)" stroke="#dce5ef"/>
+<g font-family="DejaVu Sans, Arial, sans-serif">
+<text x="34" y="44" font-size="27" font-weight="700" fill="#172438" text-anchor="start">Search capacity under tight memory limits (64–1024 MiB)</text>
+<text x="35" y="69" font-size="14" font-weight="400" fill="#4b6075" text-anchor="start">500,000-document corpus (346 MiB NDJSON) · disk-backed segments · 4 CPUs · no swap · SIGKILL recovery verified</text>
+<rect x="32" y="90" width="864" height="316" rx="12" fill="white" stroke="#dde6ef"/>
+<text x="54" y="119" font-size="14" font-weight="700" fill="#172438" text-anchor="start">Documents verified</text>
+<rect x="577" y="107" width="14" height="14" rx="3" fill="#0d7d6e"/>
+<text x="598" y="119" font-size="13" font-weight="700" fill="#172438" text-anchor="start">OpenSearch 3.5.0</text>
+<rect x="742" y="107" width="14" height="14" rx="3" fill="#2857cc"/>
+<text x="763" y="119" font-size="13" font-weight="700" fill="#172438" text-anchor="start">Go</text>
+<rect x="812" y="107" width="14" height="14" rx="3" fill="#b94c30"/>
+<text x="833" y="119" font-size="13" font-weight="700" fill="#172438" text-anchor="start">Rust</text>
+<path d="M103 332H872" stroke="#dbe5ee"/>
+<text x="91" y="336" font-size="13" font-weight="400" fill="#4b6075" text-anchor="end">0</text>
+<path d="M103 297.2H872" stroke="#dbe5ee"/>
+<text x="91" y="301.2" font-size="13" font-weight="400" fill="#4b6075" text-anchor="end">100k</text>
+<path d="M103 262.4H872" stroke="#dbe5ee"/>
+<text x="91" y="266.4" font-size="13" font-weight="400" fill="#4b6075" text-anchor="end">200k</text>
+<path d="M103 227.6H872" stroke="#dbe5ee"/>
+<text x="91" y="231.6" font-size="13" font-weight="400" fill="#4b6075" text-anchor="end">300k</text>
+<path d="M103 192.8H872" stroke="#dbe5ee"/>
+<text x="91" y="196.8" font-size="13" font-weight="400" fill="#4b6075" text-anchor="end">400k</text>
+<path d="M103 158H872" stroke="#dbe5ee" stroke-dasharray="4 4"/>
+<text x="91" y="162" font-size="13" font-weight="400" fill="#4b6075" text-anchor="end">500k</text>
+<text x="872" y="150" font-size="12" font-weight="400" fill="#4b6075" text-anchor="end">500k test ceiling</text>
+
+<!-- 64 MiB -->
+<text x="180" y="357" font-size="14" font-weight="700" fill="#172438" text-anchor="middle">64 MiB</text>
+<rect x="134" y="328" width="26" height="4" rx="2" fill="#0d7d6e" opacity="0.35"/>
+<text x="147" y="320" font-size="11" font-weight="700" fill="#0d7d6e" text-anchor="middle">OOM</text>
+<rect x="167" y="158" width="26" height="174" rx="3" fill="#2857cc"><title>Go, 64 MiB: 500,000 docs (35.8 MiB anon, 103 ms recovery)</title></rect>
+<rect x="200" y="158" width="26" height="174" rx="3" fill="#b94c30"><title>Rust, 64 MiB: 500,000 docs (25.2 MiB anon, 52 ms recovery)</title></rect>
+<text x="180" y="375" font-size="11" font-weight="400" fill="#4b6075" text-anchor="middle">anon: 36 / 25 MiB</text>
+
+<!-- 128 MiB -->
+<text x="334" y="357" font-size="14" font-weight="700" fill="#172438" text-anchor="middle">128 MiB</text>
+<rect x="288" y="328" width="26" height="4" rx="2" fill="#0d7d6e" opacity="0.35"/>
+<text x="301" y="320" font-size="11" font-weight="700" fill="#0d7d6e" text-anchor="middle">OOM</text>
+<rect x="321" y="158" width="26" height="174" rx="3" fill="#2857cc"><title>Go, 128 MiB: 500,000 docs (53.3 MiB anon, 102 ms recovery)</title></rect>
+<rect x="354" y="158" width="26" height="174" rx="3" fill="#b94c30"><title>Rust, 128 MiB: 500,000 docs (31.8 MiB anon, 103 ms recovery)</title></rect>
+<text x="334" y="375" font-size="11" font-weight="400" fill="#4b6075" text-anchor="middle">anon: 53 / 32 MiB</text>
+
+<!-- 256 MiB -->
+<text x="488" y="357" font-size="14" font-weight="700" fill="#172438" text-anchor="middle">256 MiB</text>
+<rect x="442" y="328" width="26" height="4" rx="2" fill="#0d7d6e" opacity="0.35"/>
+<text x="455" y="320" font-size="11" font-weight="700" fill="#0d7d6e" text-anchor="middle">OOM</text>
+<rect x="475" y="158" width="26" height="174" rx="3" fill="#2857cc"><title>Go, 256 MiB: 500,000 docs (118.8 MiB anon, 103 ms recovery)</title></rect>
+<rect x="508" y="158" width="26" height="174" rx="3" fill="#b94c30"><title>Rust, 256 MiB: 500,000 docs (100.0 MiB anon, 52 ms recovery)</title></rect>
+<text x="488" y="375" font-size="11" font-weight="400" fill="#4b6075" text-anchor="middle">anon: 119 / 100 MiB</text>
+
+<!-- 512 MiB -->
+<text x="642" y="357" font-size="14" font-weight="700" fill="#172438" text-anchor="middle">512 MiB</text>
+<rect x="596" y="328" width="26" height="4" rx="2" fill="#0d7d6e" opacity="0.35"/>
+<text x="609" y="320" font-size="11" font-weight="700" fill="#0d7d6e" text-anchor="middle">OOM</text>
+<rect x="629" y="158" width="26" height="174" rx="3" fill="#2857cc"><title>Go, 512 MiB: 500,000 docs (126.6 MiB anon, 103 ms recovery)</title></rect>
+<rect x="662" y="158" width="26" height="174" rx="3" fill="#b94c30"><title>Rust, 512 MiB: 500,000 docs (127.2 MiB anon, 53 ms recovery)</title></rect>
+<text x="642" y="375" font-size="11" font-weight="400" fill="#4b6075" text-anchor="middle">anon: 127 / 127 MiB</text>
+
+<!-- 1024 MiB -->
+<text x="796" y="357" font-size="14" font-weight="700" fill="#172438" text-anchor="middle">1024 MiB</text>
+<rect x="750" y="158" width="26" height="174" rx="3" fill="#0d7d6e"><title>OpenSearch 3.5.0, 1024 MiB: 500,000 docs (722.1 MiB anon, 30.8 s recovery)</title></rect>
+<rect x="783" y="158" width="26" height="174" rx="3" fill="#2857cc"><title>Go, 1024 MiB: 500,000 docs (134.8 MiB anon, 52 ms recovery)</title></rect>
+<rect x="816" y="158" width="26" height="174" rx="3" fill="#b94c30"><title>Rust, 1024 MiB: 500,000 docs (151.4 MiB anon, 53 ms recovery)</title></rect>
+<text x="796" y="375" font-size="11" font-weight="400" fill="#4b6075" text-anchor="middle">anon: 722 / 135 / 151 MiB</text>
+
+<text x="488" y="396" font-size="13" font-weight="400" fill="#4b6075" text-anchor="middle">cgroup v2 hard memory limit (MemoryMax, MemorySwapMax=0)</text>
+<text x="34" y="432" font-size="12" font-weight="400" fill="#4b6075" text-anchor="start">25 Dec 2026 · 160/160 exact query/aggregation digest matches · SIGKILL recovery: 52–103 ms (SlopenSearch) vs 30.8 s (OpenSearch @ 1024 MiB)</text>
+</g>
+</svg>

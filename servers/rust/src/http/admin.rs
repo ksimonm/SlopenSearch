@@ -357,6 +357,7 @@ pub fn create_index_internal(
         doc_values: Default::default(),
         inverted: Default::default(),
         knn_index: Default::default(),
+        segments: Default::default(),
         doc_ignored: std::collections::HashMap::new().into(),
         versions: std::collections::HashMap::new().into(),
         seq_nos: Default::default(),
