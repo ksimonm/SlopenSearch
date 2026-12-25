@@ -405,6 +405,10 @@ var errNoMsearchRequests = &apierr.Error{Type: "action_request_validation_except
 	Reason: "Validation Failed: 1: no requests added;"}
 
 func (s *Server) handleMsearch(w http.ResponseWriter, r *http.Request, pathIndex string) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "failed to read request body"})

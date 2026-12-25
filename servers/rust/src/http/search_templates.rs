@@ -744,7 +744,7 @@ fn resolve_header_names(store: &Store, req: &Req, h: &MsearchHeader, path: &str)
 
 pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) -> Response {
     if req.method != "POST" && req.method != "GET" {
-        let allowed = if template { TEMPLATE_METHODS } else { &["GET", "POST"] };
+        let allowed = if template { TEMPLATE_METHODS } else { &["POST", "GET"] };
         return crate::http::method_not_allowed(req, allowed);
     }
     if let Err(e) = check_msearch_url(req, template) {

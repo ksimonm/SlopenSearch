@@ -22,13 +22,29 @@ func rankEvalRating(ratings []any, index, id string) (any, bool) {
 }
 
 func (s *Server) handleRankEval(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
 	body, apiErr := readJSON(r)
 	if apiErr != nil {
+		if apiErr.Type == "parsing_exception" && apiErr.Reason == "Expected [START_OBJECT] but found [START_ARRAY]" {
+			apiErr = &apierr.Error{
+				Type:   "x_content_parse_exception",
+				Status: 400,
+				Reason: "[1:1] [rank_eval] Expected START_OBJECT but was: START_ARRAY",
+			}
+		}
 		writeError(w, apiErr)
 		return
 	}
 	requests, _ := body["requests"].([]any)
-	metric, _ := body["metric"].(map[string]any)
+	rawMetric, hasMetric := body["metric"]
+	if !hasMetric {
+		writeError(w, apierr.BadRequest("Required [metric]"))
+		return
+	}
+	metric, _ := rawMetric.(map[string]any)
 	metricName := ""
 	var metricOpts map[string]any
 	for k, v := range metric {

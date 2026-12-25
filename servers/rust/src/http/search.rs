@@ -4150,10 +4150,22 @@ pub fn handle_rank_eval(store: &mut Store, req: &Req, name: &str) -> Response {
     if req.method != "POST" && req.method != "GET" {
         return crate::http::method_not_allowed(req, &["POST", "GET"]);
     }
+    if let Ok(s) = std::str::from_utf8(&req.body) {
+        if s.trim_start().starts_with('[') {
+            return err_response(ApiError::new(
+                "x_content_parse_exception",
+                "[1:1] [rank_eval] Expected START_OBJECT but was: START_ARRAY",
+                400,
+            ));
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => Value::Object(b),
         Err(e) => return err_response(e),
     };
+    if body.get("metric").is_none() {
+        return err_response(ApiError::bad("Required [metric]"));
+    }
     let metric = body.get("metric").and_then(|v| v.as_object());
     let Some(metric) = metric else {
         let reason = "[rank_eval] failed to parse field [metric]";

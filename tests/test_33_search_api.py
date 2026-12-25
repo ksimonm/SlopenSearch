@@ -4626,3 +4626,27 @@ def test_search_misc_endpoints_wrong_method_405(client, method, path, allow, all
         "error": f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed_msg}]",
         "status": 405,
     }
+
+
+@pytest.mark.parametrize("method,path", [
+    ("PUT", "/_msearch"),
+    ("DELETE", "/_msearch"),
+    ("PUT", "/_rank_eval"),
+])
+def test_msearch_and_rank_eval_reject_wrong_method(client, method, path):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+def test_rank_eval_root_validation(client):
+    r = client.request("GET", "/_rank_eval", json={"requests": []})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "Required [metric]"
+
+    r = client.post("/_rank_eval", content="[]", headers={"Content-Type": "application/json"})
+    err = _err(r, 400, "x_content_parse_exception")
+    assert err["reason"] == "[1:1] [rank_eval] Expected START_OBJECT but was: START_ARRAY"

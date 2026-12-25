@@ -753,6 +753,7 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         }
         "_count" => return docs::handle_count(store, req, ""),
         "_field_caps" => return search::handle_field_caps(store, req, ""),
+        "_rank_eval" => return search::handle_rank_eval(store, req, ""),
         "_settings" => {
             let filter = segs[1..].join("/");
             if req.method != "GET" && req.method != "HEAD" {
