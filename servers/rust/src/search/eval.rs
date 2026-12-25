@@ -593,6 +593,24 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     validate_query(idx, f)?;
                 }
             }
+            "query_string" => {
+                if let Some(bm) = body.as_object() {
+                    if !bm.contains_key("query") {
+                        return Err(ApiError::parsing(
+                            "[query_string] must be provided with a [query]",
+                        ));
+                    }
+                }
+            }
+            "simple_query_string" => {
+                if let Some(bm) = body.as_object() {
+                    if !bm.contains_key("query") {
+                        return Err(ApiError::parsing(
+                            "[simple_query_string] query text missing",
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
     }

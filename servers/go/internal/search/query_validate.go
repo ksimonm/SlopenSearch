@@ -106,6 +106,22 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 						Clause: "more_like_this", ClauseEnd: true, NoCausedBy: true}
 				}
 			}
+		case "query_string":
+			if bm, ok := raw.(map[string]any); ok {
+				if _, has := bm["query"]; !has {
+					return &apierr.Error{Type: "parsing_exception", Status: 400,
+						Reason: "[query_string] must be provided with a [query]",
+						Clause: "query_string", NoCausedBy: true}
+				}
+			}
+		case "simple_query_string":
+			if bm, ok := raw.(map[string]any); ok {
+				if _, has := bm["query"]; !has {
+					return &apierr.Error{Type: "parsing_exception", Status: 400,
+						Reason: "[simple_query_string] query text missing",
+						Clause: "simple_query_string", NoCausedBy: true}
+				}
+			}
 		case "function_score":
 			if err := validateFunctionScore(idx, raw); err != nil {
 				return err

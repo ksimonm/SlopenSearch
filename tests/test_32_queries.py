@@ -2659,3 +2659,12 @@ def test_unmapped_field_queries_return_zero_hits(client, cq, query):
     res = _s(client, cq, query)
     assert res["hits"]["total"]["value"] == 0
     assert res["_shards"]["failed"] == 0
+
+
+@pytest.mark.parametrize("clause,reason", [
+    ("query_string", "[query_string] must be provided with a [query]"),
+    ("simple_query_string", "[simple_query_string] query text missing"),
+])
+def test_query_string_missing_query_errors(client, cq, clause, reason):
+    r = _raw(client, cq, {"query": {clause: {}}})
+    _parse_error(r, reason, etype="parsing_exception")
