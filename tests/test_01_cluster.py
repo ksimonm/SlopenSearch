@@ -812,6 +812,31 @@ def test_state_extra_path_segment_no_handler(client, env):
     }
 
 
+@pytest.mark.parametrize("path,params,etype,reason", [
+    ("/_cluster/state/version", {"local": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("/_cluster/state", {"flat_settings": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("/_cluster/state/version", {"wait_for_metadata_version": "bogus"}, "illegal_argument_exception",
+     "Failed to parse long parameter [wait_for_metadata_version] with value [bogus]"),
+    ("/_cluster/state/version", {"wait_for_metadata_version": "0"}, "illegal_argument_exception",
+     "provided waitForMetadataVersion should be >= 1, but instead is [0]"),
+    ("/_cluster/state/version", {"wait_for_metadata_version": "-1"}, "illegal_argument_exception",
+     "provided waitForMetadataVersion should be >= 1, but instead is [-1]"),
+    ("/_cluster/state/version", {"cluster_manager_timeout": "-2s"}, "illegal_argument_exception",
+     "failed to parse setting [cluster_manager_timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ("/_cluster/state/version", {"master_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("/_cluster/state/version", {"master_timeout": "1s", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+])
+def test_state_validates_query_params(client, path, params, etype, reason):
+    r = client.get(path, params=params)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == etype
+    assert _err_reason(r) == reason
+
+
 # ---------------------------------------------------------------- cluster stats
 
 

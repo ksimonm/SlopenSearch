@@ -698,6 +698,39 @@ pub fn handle_cluster_state(
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }
+    if let Err(e) = param_as_boolean(req, "local", false) {
+        return err_response(e);
+    }
+    for key in ["cluster_manager_timeout", "master_timeout"] {
+        let Some(value) = req.param(key) else { continue };
+        if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+            return err_response(ApiError::new(
+                "parse_exception",
+                "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                400,
+            ));
+        }
+        if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
+    if let Some(raw) = req.param("wait_for_metadata_version") {
+        match raw.parse::<i64>() {
+            Ok(v) if v < 1 => {
+                return err_response(ApiError::bad(&format!(
+                    "provided waitForMetadataVersion should be >= 1, but instead is [{}]",
+                    v
+                )));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return err_response(ApiError::bad(&format!(
+                    "Failed to parse long parameter [wait_for_metadata_version] with value [{}]",
+                    raw
+                )));
+            }
+        }
+    }
     let mut requested: Vec<String> = vec![];
     let metrics = if metrics.is_empty() { "_all" } else { metrics };
     if metrics == "_all" {
@@ -719,6 +752,11 @@ pub fn handle_cluster_state(
         }
     }
     let want = |m: &str| requested.iter().any(|r| r == m);
+    if want("metadata") {
+        if let Err(e) = param_as_boolean(req, "flat_settings", false) {
+            return err_response(e);
+        }
+    }
 
     let mut resp_headers: Vec<(&str, String)> = vec![];
     if want("master_node") {

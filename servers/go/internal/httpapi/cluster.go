@@ -470,6 +470,37 @@ func (s *Server) handleClusterState(w http.ResponseWriter, r *http.Request, metr
 		methodNotAllowed(w, r, "GET")
 		return
 	}
+	q := r.URL.Query()
+	if _, apiErr := paramAsBoolean(q, "local", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+		if !q.Has(key) {
+			continue
+		}
+		if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+			writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+				Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."})
+			return
+		}
+		if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
+	if q.Has("wait_for_metadata_version") {
+		raw := q.Get("wait_for_metadata_version")
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse long parameter [wait_for_metadata_version] with value ["+raw+"]"))
+			return
+		}
+		if v < 1 {
+			writeError(w, apierr.BadRequest(fmt.Sprintf("provided waitForMetadataVersion should be >= 1, but instead is [%d]", v)))
+			return
+		}
+	}
 	requested := map[string]bool{}
 	if metrics == "" {
 		metrics = "_all"
@@ -481,6 +512,12 @@ func (s *Server) handleClusterState(w http.ResponseWriter, r *http.Request, metr
 	} else {
 		for _, m := range strings.Split(metrics, ",") {
 			requested[m] = true
+		}
+	}
+	if requested["metadata"] {
+		if _, apiErr := paramAsBoolean(q, "flat_settings", false); apiErr != nil {
+			writeError(w, apiErr)
+			return
 		}
 	}
 	if requested["master_node"] {
