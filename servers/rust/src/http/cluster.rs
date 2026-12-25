@@ -155,19 +155,6 @@ fn validate_known_params(req: &Req, known: &[&str], req_path: &str) -> Option<Ap
     None
 }
 
-fn parse_timeout(v: &str) -> bool {
-    if v.is_empty() {
-        return true;
-    }
-    let units: [&str; 5] = ["ms", "s", "m", "h", "d"];
-    for u in units {
-        if let Some(rest) = v.strip_suffix(u) {
-            return rest.parse::<f64>().is_ok();
-        }
-    }
-    v.parse::<f64>().is_ok()
-}
-
 struct ShardHealth {
     status: String,
     primary_active: bool,
@@ -422,12 +409,15 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
             return err_response(ApiError::bad(&reason));
         }
     }
-    if !parse_timeout(req.param("timeout").unwrap_or("")) {
-        return err_response(ApiError::new(
-            "illegal_argument_exception",
-            &format!("failed to parse [{}]", req.param("timeout").unwrap_or("")),
-            400,
-        ));
+    let mut wait_duration = std::time::Duration::from_secs(5);
+    if let Some(timeout) = req.param("timeout") {
+        match crate::painless::decay::time_value_millis(timeout, "timeout") {
+            Ok(millis) if millis >= 0 => {
+                wait_duration = wait_duration.min(std::time::Duration::from_millis(millis as u64));
+            }
+            Ok(_) => {}
+            Err(reason) => return err_response(ApiError::bad(&reason)),
+        }
     }
     if let Some(v) = req.param("wait_for_status") {
         if !v.is_empty() {
@@ -559,21 +549,7 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     let mut snap = crate::cluster::snapshot();
     if snap.multi_node {
         if (!is_local && snap.manager_id.is_empty()) || !node_condition.satisfied(snap.nodes.len()) {
-            let wait_dur = req
-                .param("timeout")
-                .and_then(|t| {
-                    let t = t.trim();
-                    if let Some(n) = t.strip_suffix("ms") {
-                        n.parse::<u64>().ok().map(std::time::Duration::from_millis)
-                    } else if let Some(n) = t.strip_suffix('s') {
-                        n.parse::<u64>().ok().map(std::time::Duration::from_secs)
-                    } else {
-                        None
-                    }
-                })
-                .map(|d| d.min(std::time::Duration::from_secs(5)))
-                .unwrap_or_else(|| std::time::Duration::from_secs(5));
-            let deadline = std::time::Instant::now() + wait_dur;
+            let deadline = std::time::Instant::now() + wait_duration;
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 snap = crate::cluster::snapshot();

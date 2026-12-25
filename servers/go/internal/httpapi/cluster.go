@@ -146,11 +146,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			return
 		}
 	}
-	timeout, okTimeout := parseTimeout(q.Get("timeout"))
-	if !okTimeout {
-		writeError(w, &apierr.Error{Type: "illegal_argument_exception",
-			Reason: "failed to parse [" + q.Get("timeout") + "]", Status: 400})
-		return
+	waitDuration := 5 * time.Second
+	if q.Has("timeout") {
+		millis, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout")
+		if reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+		if millis >= 0 && millis < waitDuration.Milliseconds() {
+			waitDuration = time.Duration(millis) * time.Millisecond
+		}
 	}
 	if v := q.Get("wait_for_status"); v != "" {
 		up := strings.ToUpper(v)
@@ -254,11 +259,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	snap := s.clusterSnapshot()
 	if snap.MultiNode {
 		if (!isLocal && snap.ManagerID == "") || !nodeCondition.satisfied(len(snap.Nodes)) {
-			waitDur := 5 * time.Second
-			if timeout > 0 && timeout < waitDur {
-				waitDur = timeout
-			}
-			deadline := time.Now().Add(waitDur)
+			deadline := time.Now().Add(waitDuration)
 			for time.Now().Before(deadline) {
 				time.Sleep(100 * time.Millisecond)
 				snap = s.clusterSnapshot()

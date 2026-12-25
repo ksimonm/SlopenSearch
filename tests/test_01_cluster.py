@@ -602,6 +602,26 @@ def test_health_wait_for_nodes_comparisons(client, expression, status):
     assert r.json()["timed_out"] is (status == 408)
 
 
+@pytest.mark.parametrize("value,reason", [
+    ("1", "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("", "failed to parse setting [timeout] with value [] as a time value: unit is missing or unrecognized"),
+    ("1.5s", "failed to parse [1.5s], fractional time values are not supported"),
+    ("-2s", "failed to parse setting [timeout] with value [-2s] as a time value: negative durations are not supported"),
+])
+def test_health_rejects_invalid_timeout_values(client, value, reason):
+    r = client.get("/_cluster/health", params={"timeout": value})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+
+
+@pytest.mark.parametrize("value", ["1nanos", "1micros", "5MS", " 0s ", "0", "-1"])
+def test_health_accepts_timeout_units_and_special_values(client, value):
+    r = client.get("/_cluster/health", params={"timeout": value})
+    assert r.status_code == 200, r.text
+    assert r.json()["timed_out"] is False
+
+
 @pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
 def test_health_wrong_method_405(client, method):
     r = client.request(method, "/_cluster/health")
