@@ -4181,6 +4181,34 @@ def test_msearch_template_rejects_last_empty_script_field(client, body):
     assert err["reason"] == "Validation Failed: 1: template is missing;"
 
 
+@pytest.mark.parametrize("path", [
+    "/_search/template", "/unused/_search/template",
+    "/_render/template", "/_render/template/unused",
+    "/_msearch/template", "/unused/_msearch/template",
+])
+@pytest.mark.parametrize("method,status", [("PUT", 405), ("OPTIONS", 200)])
+def test_template_routes_report_allowed_methods(client, path, method, status):
+    r = client.request(method, path)
+    assert r.status_code == status, r.text
+    assert r.headers["allow"] == "POST,GET"
+    if method == "OPTIONS":
+        assert r.content == b""
+    else:
+        assert r.json() == {
+            "error": f"Incorrect HTTP method for uri [{path}] and method [PUT], allowed: [POST, GET]",
+            "status": 405,
+        }
+
+
+def test_template_routes_accept_get_with_body(client, corpus):
+    body = {"source": {"query": {"match_none": {}}, "size": 0}}
+    for path in ("/_search/template", f"/{corpus}/_search/template"):
+        r = client.request("GET", path, json=body)
+        assert _ok(r)["hits"]["total"] == {"value": 0, "relation": "eq"}
+    r = client.request("GET", "/_render/template", json=body)
+    assert _ok(r) == {"template_output": body["source"]}
+
+
 @pytest.mark.parametrize("endpoint,body", [
     ("_msearch", {"size": 0}),
     ("_msearch/template", {"source": {"size": 0}}),

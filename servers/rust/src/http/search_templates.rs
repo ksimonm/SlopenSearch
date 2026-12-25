@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::fmt::Write;
 
+const TEMPLATE_METHODS: &[&str] = &["POST", "GET"];
+
 fn mustache_script_error(src: &str, e: &MustacheError) -> ApiError {
     crate::scripting::mustache_error(src, e, &[])
 }
@@ -142,8 +144,8 @@ fn request_template_field_error(req: &Req, body: &Map<String, Value>) -> Option<
 }
 
 pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Response {
-    if req.method != "POST" {
-        return crate::http::method_not_allowed(req, &["POST"]);
+    if !TEMPLATE_METHODS.contains(&req.method.as_str()) {
+        return crate::http::method_not_allowed(req, TEMPLATE_METHODS);
     }
     let body = match req.json_body() {
         Ok(b) => b,
@@ -615,8 +617,8 @@ fn msearch_item_req(req: &Req, h: &MsearchHeader, target: &str, keys: &[&str]) -
 }
 
 pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Response {
-    if req.method != "POST" {
-        return crate::http::method_not_allowed(req, &["POST"]);
+    if !TEMPLATE_METHODS.contains(&req.method.as_str()) {
+        return crate::http::method_not_allowed(req, TEMPLATE_METHODS);
     }
     let body = match req.json_body() {
         Ok(b) => b,
@@ -729,7 +731,8 @@ fn resolve_header_names(store: &Store, req: &Req, h: &MsearchHeader, path: &str)
 
 pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) -> Response {
     if req.method != "POST" && req.method != "GET" {
-        return crate::http::method_not_allowed(req, &["GET", "POST"]);
+        let allowed = if template { TEMPLATE_METHODS } else { &["GET", "POST"] };
+        return crate::http::method_not_allowed(req, allowed);
     }
     if let Err(e) = check_msearch_url(req, template) {
         return err_response(e);

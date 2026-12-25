@@ -477,7 +477,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func methodNotAllowed(w http.ResponseWriter, r *http.Request, allowed ...string) {
 	allow := strings.Join(allowed, ",")
 	w.Header().Set("Allow", allow)
-	writeSimpleError(w, 405, fmt.Sprintf("Incorrect HTTP method for uri [%s] and method [%s], allowed: [%s]", r.URL.Path, r.Method, allow))
+	writeSimpleError(w, 405, fmt.Sprintf("Incorrect HTTP method for uri [%s] and method [%s], allowed: [%s]", r.URL.Path, r.Method, strings.Join(allowed, ", ")))
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {

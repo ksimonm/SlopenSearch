@@ -283,7 +283,23 @@ func (s *Server) executeTemplateSearch(r *http.Request, name string, tplBody map
 	return code, out, nil
 }
 
+func acceptTemplateMethod(w http.ResponseWriter, r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodGet:
+		return true
+	case http.MethodOptions:
+		w.Header().Set("Allow", "POST,GET")
+		w.WriteHeader(http.StatusOK)
+	default:
+		methodNotAllowed(w, r, http.MethodPost, http.MethodGet)
+	}
+	return false
+}
+
 func (s *Server) handleSearchTemplate(w http.ResponseWriter, r *http.Request, name string) {
+	if !acceptTemplateMethod(w, r) {
+		return
+	}
 	body, raw, apiErr := readJSONRaw(r)
 	if apiErr != nil {
 		writeError(w, apiErr)
@@ -309,8 +325,7 @@ func (s *Server) handleSearchTemplate(w http.ResponseWriter, r *http.Request, na
 }
 
 func (s *Server) handleRenderTemplate(w http.ResponseWriter, r *http.Request, id string) {
-	if r.Method != http.MethodPost && r.Method != http.MethodGet {
-		methodNotAllowed(w, r, "POST", "GET")
+	if !acceptTemplateMethod(w, r) {
 		return
 	}
 	body, raw, apiErr := readJSONRaw(r)
@@ -347,6 +362,9 @@ var msearchTemplateURLParams = map[string]bool{
 var msearchTemplateItemURLParams = []string{"rest_total_hits_as_int", "typed_keys", "routing", "search_type"}
 
 func (s *Server) handleMsearchTemplate(w http.ResponseWriter, r *http.Request, pathIndex string) {
+	if !acceptTemplateMethod(w, r) {
+		return
+	}
 	raw, err := ioReadAll(r)
 	if err != nil {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "failed to read request body"})
