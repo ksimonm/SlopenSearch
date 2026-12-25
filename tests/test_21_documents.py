@@ -2499,6 +2499,33 @@ def test_termvectors_filter_max_num_terms(client, tv_idx):
     assert len(terms) == 1
 
 
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_termvectors_wrong_method_405(client, tv_idx, method):
+    uri = f"/{tv_idx}/_termvectors/1"
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("param", [
+    "offsets",
+    "positions",
+    "payloads",
+    "field_statistics",
+    "term_statistics",
+    "realtime",
+])
+def test_termvectors_rejects_invalid_boolean_params(client, tv_idx, param):
+    r = client.get(f"/{tv_idx}/_termvectors/1", params={param: "bogus"})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == "Failed to parse value [bogus] as only [true] or [false] are allowed."
+
+
 def test_mtermvectors_docs_and_missing(client, tv_idx):
     r = client.post(f"/{tv_idx}/_mtermvectors", json={"docs": [{"_id": "3", "fields": ["t"]}, {"_id": "zz"}]})
     assert r.status_code == 200

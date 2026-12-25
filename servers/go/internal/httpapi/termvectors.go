@@ -269,6 +269,17 @@ func tvFields(r *http.Request, body map[string]any, idx *model.Index, doc map[st
 }
 
 func (s *Server) handleTermVectors(w http.ResponseWriter, r *http.Request, name, id string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
+	q := r.URL.Query()
+	for _, flag := range [...]string{"offsets", "positions", "payloads", "field_statistics", "term_statistics", "realtime"} {
+		if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+	}
 	defer s.lockAllIndicesRead()()
 	idx, apiErr := s.resolveReadTarget(name)
 	if apiErr != nil {

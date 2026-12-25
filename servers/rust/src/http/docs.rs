@@ -4270,6 +4270,21 @@ fn termvectors_one(
 }
 
 pub fn handle_termvectors(store: &mut Store, req: &Req, name: &str, id: Option<&str>) -> Response {
+    if req.method != "GET" && req.method != "POST" {
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
+    for flag in [
+        "offsets",
+        "positions",
+        "payloads",
+        "field_statistics",
+        "term_statistics",
+        "realtime",
+    ] {
+        if let Err(e) = crate::http::shared::param_as_boolean(req, flag, false) {
+            return err_response(e);
+        }
+    }
     let body = if req.method == "POST" || !req.body.is_empty() {
         match req.json_body() {
             Ok(m) => m,
