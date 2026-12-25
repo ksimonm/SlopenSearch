@@ -2720,3 +2720,17 @@ def test_leaf_queries_empty_and_range_relation_errors(client, cq, query, reason)
 def test_misc_query_validation_errors(client, cq, query, etype, reason):
     r = _raw(client, cq, {"query": query})
     _parse_error(r, reason, etype=etype)
+
+
+@pytest.mark.parametrize("query,etype,reason", [
+    ({"ids": {"values": 123}}, "parsing_exception", "[ids] values doesn't support values of type: VALUE_NUMBER"),
+    ({"dis_max": {"queries": [{"match_all": {}}], "tie_breaker": "bogus"}},
+     "number_format_exception", 'For input string: "bogus"'),
+    ({"nested": {"query": {"match_all": {}}}}, "illegal_argument_exception", "[nested] requires 'path' field"),
+    ({"nested": {"path": "color"}}, "illegal_argument_exception", "[nested] requires 'query' field"),
+    ({"nested": {"path": "color", "query": {"match_all": {}}, "score_mode": "bogus"}},
+     "illegal_argument_exception", "No score mode for child query [bogus] found"),
+])
+def test_ids_dis_max_and_nested_validation_errors(client, cq, query, etype, reason):
+    r = _raw(client, cq, {"query": query})
+    _parse_error(r, reason, etype=etype)

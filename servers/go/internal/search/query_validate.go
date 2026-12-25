@@ -88,8 +88,34 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 					return err
 				}
 			}
+		case "ids":
+			if bm, ok := raw.(map[string]any); ok {
+				if v, has := bm["values"]; has && v != nil {
+					switch v.(type) {
+					case []any, string:
+					default:
+						tok := "VALUE_NUMBER"
+						switch v.(type) {
+						case map[string]any:
+							tok = "START_OBJECT"
+						case bool:
+							tok = "VALUE_BOOLEAN"
+						}
+						return &apierr.Error{Type: "parsing_exception", Status: 400,
+							Reason: "[ids] values doesn't support values of type: " + tok,
+							Clause: "values", NoCausedBy: true}
+					}
+				}
+			}
 		case "dis_max":
 			if bm, ok := raw.(map[string]any); ok {
+				if tb, has := bm["tie_breaker"]; has && tb != nil {
+					if _, ok := jsonv.ToFloat(tb); !ok {
+						return &apierr.Error{Type: "number_format_exception", Status: 400,
+							Reason:   fmt.Sprintf("For input string: %q", mapping.PreviewValue(tb)),
+							ForceTop: true}
+					}
+				}
 				queries := AsQueryList(bm["queries"])
 				if len(queries) == 0 {
 					return &apierr.Error{Type: "parsing_exception", Status: 400, Clause: "queries",
@@ -224,7 +250,30 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 						fmt.Sprintf("expected field [%s] to be of type [percolator], but is of type [%s]", field, ftype))
 				}
 			}
-		case "script_score", "nested", "has_child", "has_parent", "wrapper":
+		case "nested":
+			if bm, ok := raw.(map[string]any); ok {
+				if p, _ := bm["path"].(string); p == "" {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "[nested] requires 'path' field", ForceTop: true}
+				}
+				if bm["query"] == nil {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "[nested] requires 'query' field", ForceTop: true}
+				}
+				if smRaw, has := bm["score_mode"]; has && smRaw != nil {
+					sm, _ := smRaw.(string)
+					switch strings.ToLower(sm) {
+					case "avg", "sum", "min", "max", "none":
+					default:
+						return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+							Reason: "No score mode for child query [" + mapping.PreviewValue(smRaw) + "] found", ForceTop: true}
+					}
+				}
+				if err := validateNestedQuery(idx, bm["query"]); err != nil {
+					return err
+				}
+			}
+		case "script_score", "has_child", "has_parent", "wrapper":
 			if bm, ok := raw.(map[string]any); ok {
 				if err := validateNestedQuery(idx, bm["query"]); err != nil {
 					return err

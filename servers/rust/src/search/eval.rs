@@ -659,7 +659,40 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
+            "ids" => {
+                if let Some(bm) = body.as_object() {
+                    if let Some(v) = bm.get("values") {
+                        if !v.is_null() && !v.is_array() && !v.is_string() {
+                            let tok = match v {
+                                Value::Number(_) => "VALUE_NUMBER",
+                                Value::Bool(_) => "VALUE_BOOLEAN",
+                                Value::Object(_) => "START_OBJECT",
+                                _ => "VALUE_STRING",
+                            };
+                            return Err(ApiError::parsing(&format!(
+                                "[ids] values doesn't support values of type: {}",
+                                tok
+                            )));
+                        }
+                    }
+                }
+            }
             "dis_max" => {
+                if let Some(bm) = body.as_object() {
+                    if let Some(tb) = bm.get("tie_breaker") {
+                        if !tb.is_null() && to_f64(tb).is_none() {
+                            let shown = tb
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| tb.to_string());
+                            return Err(ApiError::new(
+                                "number_format_exception",
+                                &format!("For input string: \"{}\"", shown),
+                                400,
+                            ));
+                        }
+                    }
+                }
                 if let Some(arr) = body.get("queries").and_then(|v| v.as_array()) {
                     for item in arr {
                         if let Some(sub) = item.as_object() {
@@ -759,7 +792,43 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
-            "nested" | "has_child" | "has_parent" => {
+            "nested" => {
+                if let Some(bm) = body.as_object() {
+                    let has_path = bm
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    if !has_path {
+                        return Err(ApiError::bad("[nested] requires 'path' field"));
+                    }
+                    if bm.get("query").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(ApiError::bad("[nested] requires 'query' field"));
+                    }
+                    if let Some(sm_val) = bm.get("score_mode") {
+                        if !sm_val.is_null() {
+                            let sm = sm_val.as_str().unwrap_or("");
+                            if !matches!(
+                                sm.to_ascii_lowercase().as_str(),
+                                "avg" | "sum" | "min" | "max" | "none"
+                            ) {
+                                let shown = sm_val
+                                    .as_str()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| sm_val.to_string());
+                                return Err(ApiError::bad(&format!(
+                                    "No score mode for child query [{}] found",
+                                    shown
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(f) = bm.get("query").and_then(|v| v.as_object()) {
+                        validate_query(idx, f)?;
+                    }
+                }
+            }
+            "has_child" | "has_parent" => {
                 if let Some(f) = body.get("query").and_then(|v| v.as_object()) {
                     validate_query(idx, f)?;
                 }
