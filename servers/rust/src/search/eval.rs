@@ -637,8 +637,26 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                 }
             }
             "function_score" => {
-                if let Some(f) = body.get("query").and_then(|v| v.as_object()) {
-                    validate_query(idx, f)?;
+                if let Some(bm) = body.as_object() {
+                    if let Some(sm) = bm.get("score_mode").and_then(|v| v.as_str()) {
+                        if !matches!(sm, "multiply" | "sum" | "avg" | "max" | "min" | "first") {
+                            return Err(ApiError::bad(&format!(
+                                "No enum constant org.opensearch.common.lucene.search.function.FunctionScoreQuery.ScoreMode.{}",
+                                sm.to_uppercase()
+                            )));
+                        }
+                    }
+                    if let Some(bmode) = bm.get("boost_mode").and_then(|v| v.as_str()) {
+                        if !matches!(bmode, "multiply" | "replace" | "sum" | "avg" | "max" | "min") {
+                            return Err(ApiError::bad(&format!(
+                                "No enum constant org.opensearch.common.lucene.search.function.CombineFunction.{}",
+                                bmode.to_uppercase()
+                            )));
+                        }
+                    }
+                    if let Some(f) = bm.get("query").and_then(|v| v.as_object()) {
+                        validate_query(idx, f)?;
+                    }
                 }
             }
             "dis_max" => {

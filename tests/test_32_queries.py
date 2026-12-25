@@ -1528,6 +1528,15 @@ def test_function_score_unknown_score_mode_errors(client, cq):
     _parse_error(r, "No enum constant", etype="illegal_argument_exception")
 
 
+def test_function_score_unknown_boost_mode_errors(client, cq):
+    r = _raw(client, cq, {"query": _fs([W3], boost_mode="bogus")})
+    _parse_error(
+        r,
+        "No enum constant org.opensearch.common.lucene.search.function.CombineFunction.BOGUS",
+        etype="illegal_argument_exception",
+    )
+
+
 def test_function_score_negative_weight_rejected(client, cq):
     r = _raw(client, cq, {"query": _fs([{"weight": -1}], boost_mode="replace")})
     _parse_error(r, "[weight] cannot be negative for a filtering function",

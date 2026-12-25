@@ -226,7 +226,7 @@ func validateFunctionScore(idx *model.Index, raw any) *apierr.Error {
 		case "multiply", "replace", "sum", "avg", "max", "min":
 		default:
 			return &apierr.Error{Type: "illegal_argument_exception", Status: 400, ForceTop: true,
-				Reason: "No enum constant org.opensearch.common.lucene.search.function.FunctionScoreQuery.BoostMode." +
+				Reason: "No enum constant org.opensearch.common.lucene.search.function.CombineFunction." +
 					strings.ToUpper(bmMode)}
 		}
 	}
