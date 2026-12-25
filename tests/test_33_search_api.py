@@ -3442,6 +3442,32 @@ def test_search_invalid_boolean_url_parameter(client, corpus, param):
         assert err["reason"] == reason
 
 
+@pytest.mark.parametrize("path", ["/_search", "/{corpus}/_search"])
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_search_wrong_method_405(client, corpus, path, method):
+    uri = path.format(corpus=corpus)
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("param", [
+    "explain",
+    "version",
+    "seq_no_primary_term",
+    "allow_partial_search_results",
+    "track_scores",
+])
+def test_search_rejects_invalid_boolean_flags(client, corpus, param):
+    err = _err(_search(client, corpus, {"size": 0}, **{param: "bogus"}),
+               400, "illegal_argument_exception")
+    assert err["reason"] == "Failed to parse value [bogus] as only [true] or [false] are allowed."
+
+
 @pytest.mark.parametrize("param,value", [
     ("batched_reduce_size", "maybe"),
     ("pre_filter_shard_size", "maybe"),

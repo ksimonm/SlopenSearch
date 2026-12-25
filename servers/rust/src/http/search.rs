@@ -3129,6 +3129,9 @@ impl StoreRef<'_> {
 }
 
 fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
+    if req.method != "GET" && req.method != "POST" {
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
     if let Some(resp) = crate::http::ccs_api::handle_ccs_search(st.get(), req, name) {
         return resp;
     }
@@ -3140,11 +3143,22 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         "_source_includes", "_source_excludes", "stored_fields", "allow_partial_search_results",
         "ignore_unavailable", "allow_no_indices", "expand_wildcards", "ignore_throttled",
         "typed_keys", "ccs_minimize_roundtrips", "num_reduce_phases", "source", "source_content_type",
-        "sequence_number_primary_term", "seq_no_primary_term", "version", "explain",
+        "sequence_number_primary_term", "seq_no_primary_term", "version", "explain", "track_scores",
         "profile", "min_score", "pretty", "human", "error_trace", "filter_path",
         "docvalue_fields", "fields", "stats", "include_named_queries_score",
         "search_pipeline", "verbose_pipeline",
     ];
+    for flag in [
+        "explain",
+        "version",
+        "seq_no_primary_term",
+        "allow_partial_search_results",
+        "track_scores",
+    ] {
+        if let Err(e) = shared::param_as_boolean(req, flag, false) {
+            return err_response(e);
+        }
+    }
     for (k, _) in &req.query {
         if !allowed_params.contains(&k.as_str()) {
             return err_response(ApiError::new(

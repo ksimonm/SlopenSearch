@@ -260,7 +260,7 @@ var searchURLParams = map[string]bool{
 	"allow_no_indices": true, "ignore_unavailable": true, "expand_wildcards": true,
 	"allow_partial_search_results": true, "typed_keys": true,
 	"rest_total_hits_as_int": true, "search_pipeline": true, "verbose_pipeline": true,
-	"scroll": true, "version": true, "seq_no_primary_term": true, "explain": true,
+	"scroll": true, "version": true, "seq_no_primary_term": true, "explain": true, "track_scores": true,
 	"stored_fields": true, "docvalue_fields": true, "fields": true, "stats": true,
 	"batched_reduce_size": true, "max_concurrent_shard_requests": true,
 	"pre_filter_shard_size": true, "ccs_minimize_roundtrips": true,
@@ -279,10 +279,20 @@ func validateSearchURLParams(r *http.Request) *apierr.Error {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
 	if s.handleCCSSearch(w, r, name) {
 		return
 	}
 	urlQuery := r.URL.Query()
+	for _, flag := range [...]string{"explain", "version", "seq_no_primary_term", "allow_partial_search_results", "track_scores"} {
+		if _, apiErr := paramAsBoolean(urlQuery, flag, false); apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+	}
 	if _, has := urlQuery["source"]; has && urlQuery.Get("source_content_type") == "" {
 		writeError(w, &apierr.Error{Type: "illegal_state_exception", Status: 500,
 			Reason: "source and source_content_type parameters are required"})
