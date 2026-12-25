@@ -187,7 +187,7 @@ func (s *Server) dataStreamView(ds *model.DataStream) map[string]any {
 
 func (s *Server) handleDataStream(w http.ResponseWriter, r *http.Request, spec string) {
 	switch r.Method {
-	case http.MethodPut, http.MethodPost:
+	case http.MethodPut:
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if ds := s.resolveDataStream(spec); ds != nil {
@@ -283,7 +283,7 @@ func (s *Server) handleDataStream(w http.ResponseWriter, r *http.Request, spec s
 		}
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 	default:
-		methodNotAllowed(w, r, "PUT", "GET", "DELETE")
+		methodNotAllowed(w, r, "PUT", "DELETE", "GET")
 	}
 }
 
@@ -298,6 +298,10 @@ func sortedDataStreamNames(s *Server) []string {
 
 // handleDataStreamStats renders GET /_data_stream/{name}/_stats.
 func (s *Server) handleDataStreamStats(w http.ResponseWriter, r *http.Request, spec string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, r, "GET")
+		return
+	}
 	defer s.lockAllIndicesRead()()
 	out := []any{}
 	count := 0

@@ -2275,6 +2275,34 @@ def test_data_stream_stats(client, ds_tpl):
     assert body["data_streams"][0]["maximum_timestamp"] == 1704067200000
 
 
+def test_data_stream_stats_all_endpoint(client, ds_tpl):
+    p = ds_tpl
+    client.put(f"/_data_stream/{p}-ds")
+    r = client.get("/_data_stream/_stats")
+    assert r.status_code == 200, r.text
+    names = [ds["data_stream"] for ds in r.json()["data_streams"]]
+    assert f"{p}-ds" in names
+
+
+@pytest.mark.parametrize("method,path,allow,allowed_msg", [
+    ("POST", "/_data_stream", "GET", "GET"),
+    ("PUT", "/_data_stream", "GET", "GET"),
+    ("DELETE", "/_data_stream", "GET", "GET"),
+    ("POST", "/_data_stream/myds", "PUT,DELETE,GET", "PUT, DELETE, GET"),
+    ("POST", "/_data_stream/_stats", "GET", "GET"),
+    ("PUT", "/_data_stream/_stats", "GET", "GET"),
+    ("DELETE", "/_data_stream/_stats", "GET", "GET"),
+])
+def test_data_stream_wrong_method_405(client, method, path, allow, allowed_msg):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == allow
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed_msg}]",
+        "status": 405,
+    }
+
+
 # --------------------------------------------------------------------------
 # refresh / flush / forcemerge / cache
 # --------------------------------------------------------------------------

@@ -362,7 +362,15 @@ func (s *Server) routeServerEndpoints(w http.ResponseWriter, r *http.Request, se
 		return true
 	case "_data_stream":
 		if len(segs) == 1 {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				methodNotAllowed(w, r, "GET")
+				return true
+			}
 			s.handleDataStream(w, r, "*")
+			return true
+		}
+		if len(segs) == 2 && segs[1] == "_stats" {
+			s.handleDataStreamStats(w, r, "*")
 			return true
 		}
 		if len(segs) == 2 {

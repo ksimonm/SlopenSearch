@@ -172,7 +172,7 @@ pub fn sorted_data_stream_names(store: &Store) -> Vec<String> {
 
 pub fn handle_data_stream(store: &mut Store, req: &Req, spec: &str) -> Response {
     match req.method.as_str() {
-        "PUT" | "POST" => {
+        "PUT" => {
             if store.data_streams.contains_key(spec) {
                 return err_response(ApiError::new(
                     "resource_already_exists_exception",
@@ -277,13 +277,13 @@ pub fn handle_data_stream(store: &mut Store, req: &Req, spec: &str) -> Response 
             }
             json_response(200, json!({"acknowledged": true}))
         }
-        _ => method_not_allowed(req, &["PUT", "GET", "DELETE"]),
+        _ => method_not_allowed(req, &["PUT", "DELETE", "GET"]),
     }
 }
 
 pub fn handle_data_stream_stats(store: &mut Store, req: &Req, spec: &str) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
-        return method_not_allowed(req, &["GET", "HEAD"]);
+        return method_not_allowed(req, &["GET"]);
     }
     let mut out: Vec<Value> = vec![];
     let mut count = 0;

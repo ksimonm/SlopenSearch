@@ -121,7 +121,16 @@ pub fn route_server_endpoints(store: &mut Store, req: &Req, segs: &[String]) -> 
         }
         "_data_stream" => {
             return Some(match segs.len() {
-                1 => crate::http::datastreams::handle_data_stream(store, req, "*"),
+                1 => {
+                    if req.method != "GET" && req.method != "HEAD" {
+                        crate::http::method_not_allowed(req, &["GET"])
+                    } else {
+                        crate::http::datastreams::handle_data_stream(store, req, "*")
+                    }
+                }
+                2 if segs[1] == "_stats" => {
+                    crate::http::datastreams::handle_data_stream_stats(store, req, "*")
+                }
                 2 => crate::http::datastreams::handle_data_stream(store, req, &segs[1]),
                 3 if segs[2] == "_stats" => {
                     crate::http::datastreams::handle_data_stream_stats(store, req, &segs[1])
