@@ -1245,6 +1245,30 @@ func parseQParamOpts(q, df, op string) (map[string]any, *apierr.Error) {
 }
 
 func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
+	q := r.URL.Query()
+	if q.Has("min_score") {
+		raw := q.Get("min_score")
+		if _, err := strconv.ParseFloat(raw, 64); err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse float parameter [min_score] with value ["+raw+"]"))
+			return
+		}
+	}
+	if q.Has("terminate_after") {
+		raw := q.Get("terminate_after")
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse int parameter [terminate_after] with value ["+raw+"]"))
+			return
+		}
+		if n < 0 {
+			writeError(w, apierr.BadRequest("terminateAfter must be > 0"))
+			return
+		}
+	}
 	if s.handleCCSCount(w, r, name) {
 		return
 	}

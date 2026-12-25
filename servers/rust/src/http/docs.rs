@@ -2315,6 +2315,28 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
     if req.method != "POST" && req.method != "GET" {
         return crate::http::method_not_allowed(req, &["POST", "GET"]);
     }
+    if let Some(raw) = req.param("min_score") {
+        if raw.parse::<f64>().is_err() {
+            return err_response(ApiError::bad(&format!(
+                "Failed to parse float parameter [min_score] with value [{}]",
+                raw
+            )));
+        }
+    }
+    if let Some(raw) = req.param("terminate_after") {
+        match raw.parse::<i32>() {
+            Ok(n) if n < 0 => {
+                return err_response(ApiError::bad("terminateAfter must be > 0"));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return err_response(ApiError::bad(&format!(
+                    "Failed to parse int parameter [terminate_after] with value [{}]",
+                    raw
+                )));
+            }
+        }
+    }
     let mut body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),

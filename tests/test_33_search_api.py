@@ -2750,6 +2750,32 @@ def test_count_min_score_param(client, corpus):
     assert _ok(r)["count"] == 2
 
 
+@pytest.mark.parametrize("path", ["/_count", "/{corpus}/_count"])
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_count_wrong_method_405(client, corpus, path, method):
+    uri = path.format(corpus=corpus)
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("params,reason", [
+    ({"min_score": "bogus"}, "Failed to parse float parameter [min_score] with value [bogus]"),
+    ({"min_score": ""}, "Failed to parse float parameter [min_score] with value []"),
+    ({"terminate_after": "bogus"}, "Failed to parse int parameter [terminate_after] with value [bogus]"),
+    ({"terminate_after": "2147483648"}, "Failed to parse int parameter [terminate_after] with value [2147483648]"),
+    ({"terminate_after": "-1"}, "terminateAfter must be > 0"),
+])
+def test_count_rejects_invalid_numeric_params(client, corpus, params, reason):
+    r = client.get(f"/{corpus}/_count", params=params)
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+
+
 # ---------------------------------------------------------------------------
 # _validate/query
 # ---------------------------------------------------------------------------
