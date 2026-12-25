@@ -2373,7 +2373,10 @@ pub fn handle_pit_route(store: &mut Store, req: &Req, rest: &[String]) -> Respon
         return json_response(200, json!({"pits": pits}));
     }
     if req.method == "GET" {
-        let all = rest.first().map(|s| s == "_all").unwrap_or(true);
+        if rest.is_empty() {
+            return crate::http::method_not_allowed(req, &["DELETE"]);
+        }
+        let all = rest.first().map(|s| s == "_all").unwrap_or(false);
         if !all {
             return no_handler_pit();
         }
@@ -2818,7 +2821,7 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
         return json_response(status, json!({"succeeded": true, "num_freed": freed}));
     }
     if req.method != "POST" && req.method != "GET" {
-        return crate::http::method_not_allowed(req, &["GET", "POST", "DELETE"]);
+        return crate::http::method_not_allowed(req, &["POST", "DELETE", "GET"]);
     }
     let body = req.json_body().unwrap_or_default();
     let id = rest
@@ -3938,7 +3941,7 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
         return resp;
     }
     if req.method != "GET" && req.method != "POST" {
-        return crate::http::method_not_allowed(req, &["GET", "POST"]);
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
     }
     let mut fields_param = req.param("fields").unwrap_or("").to_string();
     if fields_param.is_empty() {

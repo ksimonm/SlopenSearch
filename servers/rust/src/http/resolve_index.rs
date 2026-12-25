@@ -13,7 +13,7 @@ pub fn handle_resolve_index(store: &mut Store, req: &Req, spec: &str) -> Respons
         return resp;
     }
     if req.method != "GET" && req.method != "HEAD" {
-        return method_not_allowed(req, &["GET", "HEAD"]);
+        return method_not_allowed(req, &["GET"]);
     }
     let expand = match parse_resolve_params(req, ResolveOpts2::default()) {
         Ok(o) => o.expand.unwrap_or_else(default_expand),

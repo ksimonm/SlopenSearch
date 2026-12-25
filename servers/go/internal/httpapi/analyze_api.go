@@ -373,6 +373,10 @@ func tokenLimitError(limit int) *apierr.Error {
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
 	var idx *model.Index
 	if name != "" {
 		s.mu.RLock()

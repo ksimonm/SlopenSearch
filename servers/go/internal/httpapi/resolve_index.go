@@ -14,7 +14,7 @@ func (s *Server) handleResolveIndex(w http.ResponseWriter, r *http.Request, spec
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w, r, "GET", "HEAD")
+		methodNotAllowed(w, r, "GET")
 		return
 	}
 	defer s.lockAllIndicesRead()()

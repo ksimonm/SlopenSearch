@@ -108,7 +108,7 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		methodNotAllowed(w, r, "GET", "POST")
+		methodNotAllowed(w, r, "POST", "GET")
 		return
 	}
 	requested := fieldCapsFields(r)

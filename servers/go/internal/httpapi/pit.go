@@ -107,6 +107,10 @@ func (s *Server) getPit(id string) (*pitContext, bool) {
 func (s *Server) handlePitRoute(w http.ResponseWriter, r *http.Request, rest []string) {
 	switch r.Method {
 	case http.MethodGet:
+		if len(rest) == 0 {
+			methodNotAllowed(w, r, "DELETE")
+			return
+		}
 		s.pitMu.Lock()
 		pits := make([]any, 0, len(s.pits))
 		for id, p := range s.pits {

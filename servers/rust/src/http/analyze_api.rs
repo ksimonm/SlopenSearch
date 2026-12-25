@@ -183,7 +183,7 @@ fn spec_list(v: Option<&Value>, kind: &str) -> Result<Vec<Spec>, ApiError> {
 
 pub fn handle_analyze(store: &Store, req: &Req, name: &str) -> Response {
     if req.method != "POST" && req.method != "GET" {
-        return crate::http::method_not_allowed(req, &["GET", "POST"]);
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
     }
     let idx: Option<&Index> = if name.is_empty() {
         None

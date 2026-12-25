@@ -4605,3 +4605,24 @@ def test_script_doc_in_doc_value_order(client, doc_values_index):
 def test_fields_api_keeps_source_order(client, doc_values_index):
     res = _s(client, doc_values_index, {"fields": ["k", "n", "o.k"], "_source": False})
     assert res["hits"]["hits"][0]["fields"] == {"k": ["b", "a", "b"], "n": [5, -1, 5], "o.k": ["y", "x", "y"]}
+
+
+@pytest.mark.parametrize("method,path,allow,allowed_msg", [
+    ("PUT", "/_analyze", "POST,GET", "POST, GET"),
+    ("DELETE", "/_analyze", "POST,GET", "POST, GET"),
+    ("PUT", "/_field_caps", "POST,GET", "POST, GET"),
+    ("DELETE", "/_field_caps", "POST,GET", "POST, GET"),
+    ("POST", "/_resolve/index/*", "GET", "GET"),
+    ("PUT", "/_resolve/index/*", "GET", "GET"),
+    ("DELETE", "/_resolve/index/*", "GET", "GET"),
+    ("PUT", "/_search/scroll", "POST,DELETE,GET", "POST, DELETE, GET"),
+    ("GET", "/_search/point_in_time", "DELETE", "DELETE"),
+])
+def test_search_misc_endpoints_wrong_method_405(client, method, path, allow, allowed_msg):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == allow
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed_msg}]",
+        "status": 405,
+    }

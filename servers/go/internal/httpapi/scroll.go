@@ -134,7 +134,7 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 		return
 	case http.MethodGet, http.MethodPost:
 	default:
-		methodNotAllowed(w, r, "GET", "POST", "DELETE")
+		methodNotAllowed(w, r, "POST", "DELETE", "GET")
 		return
 	}
 	body, apiErr := readJSON(r)
