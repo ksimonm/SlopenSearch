@@ -1848,6 +1848,34 @@ def test_update_by_query_slices(client, seeded):
     assert sum(s["updated"] for s in body["slices"]) == 10
 
 
+@pytest.mark.parametrize("endpoint", ["_update_by_query", "_delete_by_query"])
+@pytest.mark.parametrize("params,etype,reason", [
+    ({"refresh": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"refresh": "wait_for"}, "illegal_argument_exception",
+     "Failed to parse value [wait_for] as only [true] or [false] are allowed."),
+    ({"slices": "bogus"}, "illegal_argument_exception",
+     '[slices] must be a positive integer or the string "auto", but was [bogus]'),
+    ({"slices": "0"}, "illegal_argument_exception",
+     '[slices] must be a positive integer or the string "auto", but was [0]'),
+    ({"max_docs": "bogus"}, "illegal_argument_exception",
+     "Failed to parse int parameter [max_docs] with value [bogus]"),
+    ({"max_docs": "-1"}, "illegal_argument_exception",
+     "[max_docs] parameter cannot be negative, found [-1]"),
+    ({"scroll_size": "bogus"}, "illegal_argument_exception",
+     "Failed to parse int parameter [scroll_size] with value [bogus]"),
+    ({"scroll_size": "0"}, "action_request_validation_exception",
+     "Validation Failed: 1: [size] cannot be [0] in a scroll context;"),
+    ({"conflicts": "bogus"}, "illegal_argument_exception",
+     'conflicts may only be "proceed" or "abort" but was [bogus]'),
+])
+def test_by_query_validates_query_params(client, endpoint, params, etype, reason):
+    r = client.post(f"/missing-by-query-idx/{endpoint}", params=params, json={"query": {"match_all": {}}})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == etype
+    assert r.json()["error"]["reason"] == reason
+
+
 def test_update_by_query_script_error(client, seeded):
     r = client.post(f"/{seeded}/_update_by_query", json={"script": {"source": "ctx._source.n = "}})
     assert r.status_code == 400

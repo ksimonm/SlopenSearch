@@ -57,16 +57,66 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 		writeError(w, err)
 		return
 	}
-	conflicts := r.URL.Query().Get("conflicts")
+	q := r.URL.Query()
+	conflicts := q.Get("conflicts")
 	if conflicts != "" && conflicts != "proceed" && conflicts != "abort" {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: fmt.Sprintf("conflicts may only be \"proceed\" or \"abort\" but was [%s]", conflicts)})
 		return
 	}
-	rv, rerr := refreshValue(r)
+	refreshFlag, rerr := paramAsBoolean(q, "refresh", false)
 	if rerr != nil {
 		writeError(w, rerr)
 		return
+	}
+	rv := "false"
+	if refreshFlag {
+		rv = "true"
+	}
+	if _, berr := paramAsBoolean(q, "wait_for_completion", true); berr != nil {
+		writeError(w, berr)
+		return
+	}
+	slicesNum := int64(1)
+	if q.Has("slices") {
+		raw := q.Get("slices")
+		if raw != "auto" {
+			n, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil || n <= 0 {
+				writeError(w, apierr.BadRequest(`[slices] must be a positive integer or the string "auto", but was [`+raw+"]"))
+				return
+			}
+			slicesNum = n
+		}
+	}
+	if q.Has("max_docs") {
+		raw := q.Get("max_docs")
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse int parameter [max_docs] with value ["+raw+"]"))
+			return
+		}
+		if n < 0 {
+			writeError(w, apierr.BadRequest("[max_docs] parameter cannot be negative, found ["+strconv.FormatInt(n, 10)+"]"))
+			return
+		}
+		if n < slicesNum {
+			writeError(w, apierr.BadRequest("[max_docs] should be >= [slices]"))
+			return
+		}
+	}
+	if q.Has("scroll_size") {
+		raw := q.Get("scroll_size")
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse int parameter [scroll_size] with value ["+raw+"]"))
+			return
+		}
+		if n == 0 {
+			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
+				Reason: "Validation Failed: 1: [size] cannot be [0] in a scroll context;"})
+			return
+		}
 	}
 	access := scopedIndexAccess(r)
 	writeAction := documentUpdateAction

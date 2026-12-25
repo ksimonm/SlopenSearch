@@ -29,7 +29,74 @@ fn target_options(req: &Req) -> Result<ResolveOpts2, ApiError> {
     parse_resolve_params(req, ResolveOpts2::default())
 }
 
+fn validate_by_query_params(req: &Req) -> Result<(), ApiError> {
+    if let Some(c) = req.param("conflicts").filter(|s| !s.is_empty()) {
+        if c != "proceed" && c != "abort" {
+            return Err(ApiError::bad(&format!(
+                "conflicts may only be \"proceed\" or \"abort\" but was [{}]",
+                c
+            )));
+        }
+    }
+    crate::http::shared::param_as_boolean(req, "refresh", false)?;
+    crate::http::shared::param_as_boolean(req, "wait_for_completion", true)?;
+    let mut slices_num: i32 = 1;
+    if let Some(raw) = req.param("slices") {
+        if raw != "auto" {
+            match raw.parse::<i32>() {
+                Ok(n) if n > 0 => slices_num = n,
+                _ => {
+                    return Err(ApiError::bad(&format!(
+                        "[slices] must be a positive integer or the string \"auto\", but was [{}]",
+                        raw
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(raw) = req.param("max_docs") {
+        match raw.parse::<i32>() {
+            Ok(n) if n < 0 => {
+                return Err(ApiError::bad(&format!(
+                    "[max_docs] parameter cannot be negative, found [{}]",
+                    n
+                )));
+            }
+            Ok(n) if n < slices_num => {
+                return Err(ApiError::bad("[max_docs] should be >= [slices]"));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(ApiError::bad(&format!(
+                    "Failed to parse int parameter [max_docs] with value [{}]",
+                    raw
+                )));
+            }
+        }
+    }
+    if let Some(raw) = req.param("scroll_size") {
+        match raw.parse::<i32>() {
+            Ok(0) => {
+                return Err(ApiError::validation(
+                    "Validation Failed: 1: [size] cannot be [0] in a scroll context;",
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(ApiError::bad(&format!(
+                    "Failed to parse int parameter [scroll_size] with value [{}]",
+                    raw
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run(store: &mut Store, req: &Req, name: &str, delete: bool) -> Response {
+    if let Err(e) = validate_by_query_params(req) {
+        return err_response(e);
+    }
     let one = |store: &mut Store, name: &str| {
         if delete {
             delete_by_query_one(store, req, name)
