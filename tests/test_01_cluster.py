@@ -622,6 +622,32 @@ def test_health_accepts_timeout_units_and_special_values(client, value):
     assert r.json()["timed_out"] is False
 
 
+@pytest.mark.parametrize("value,reason,caused_by", [
+    ("", "cannot parse ActiveShardCount[]", 'For input string: ""'),
+    ("ALL", "cannot parse ActiveShardCount[ALL]", 'For input string: "ALL"'),
+    ("2147483648", "cannot parse ActiveShardCount[2147483648]", 'For input string: "2147483648"'),
+    ("-2147483649", "cannot parse ActiveShardCount[-2147483649]", 'For input string: "-2147483649"'),
+    ("-1", "shard count cannot be a negative value", None),
+    ("-2147483648", "shard count cannot be a negative value", None),
+])
+def test_health_rejects_invalid_wait_for_active_shards(client, value, reason, caused_by):
+    r = client.get("/_cluster/health", params={"timeout": "0s", "wait_for_active_shards": value})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+    cb = r.json()["error"].get("caused_by")
+    if caused_by is None:
+        assert cb is None
+    else:
+        assert cb == {"type": "number_format_exception", "reason": caused_by}
+
+
+def test_health_accepts_signed_zero_wait_for_active_shards(client):
+    r = client.get("/_cluster/health", params={"timeout": "0s", "wait_for_active_shards": "+0"})
+    assert r.status_code == 200, r.text
+    assert r.json()["timed_out"] is False
+
+
 @pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
 def test_health_wrong_method_405(client, method):
     r = client.request(method, "/_cluster/health")

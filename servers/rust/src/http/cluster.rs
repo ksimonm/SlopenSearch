@@ -440,14 +440,30 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         }
     }
     if let Some(v) = req.param("wait_for_active_shards") {
-        if !v.is_empty() && v != "all" {
-            let ok = v.parse::<i64>().map(|n| n >= 0).unwrap_or(false);
-            if !ok {
-                return err_response(ApiError::new(
-                    "illegal_argument_exception",
-                    &format!("cannot parse ActiveShardCount[{}]", v),
-                    400,
-                ));
+        if v != "all" {
+            match v.parse::<i32>() {
+                Ok(n) if n < 0 => {
+                    return err_response(ApiError::new(
+                        "illegal_argument_exception",
+                        "shard count cannot be a negative value",
+                        400,
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return err_response(
+                        ApiError::new(
+                            "illegal_argument_exception",
+                            &format!("cannot parse ActiveShardCount[{}]", v),
+                            400,
+                        )
+                        .caused_by(ApiError::new(
+                            "number_format_exception",
+                            &format!("For input string: \"{}\"", v),
+                            400,
+                        )),
+                    );
+                }
             }
         }
     }

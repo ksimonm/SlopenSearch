@@ -171,11 +171,31 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			return
 		}
 	}
-	if v := q.Get("wait_for_active_shards"); v != "" && v != "all" {
-		if n, err := strconv.Atoi(v); err != nil || n < 0 {
-			writeError(w, &apierr.Error{Type: "illegal_argument_exception",
-				Reason: "cannot parse ActiveShardCount[" + v + "]", Status: 400})
-			return
+	if q.Has("wait_for_active_shards") {
+		v := q.Get("wait_for_active_shards")
+		if v != "all" {
+			n, err := strconv.ParseInt(v, 10, 32)
+			if err != nil {
+				writeError(w, &apierr.Error{
+					Type:   "illegal_argument_exception",
+					Reason: "cannot parse ActiveShardCount[" + v + "]",
+					Status: 400,
+					CausedBy: &apierr.Error{
+						Type:   "number_format_exception",
+						Reason: fmt.Sprintf("For input string: %q", v),
+						Status: 400,
+					},
+				})
+				return
+			}
+			if n < 0 {
+				writeError(w, &apierr.Error{
+					Type:   "illegal_argument_exception",
+					Reason: "shard count cannot be a negative value",
+					Status: 400,
+				})
+				return
+			}
 		}
 	}
 	if v := q.Get("wait_for_events"); v != "" {
