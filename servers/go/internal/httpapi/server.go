@@ -620,12 +620,15 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch segs[0] {
-	case "_refresh", "_flush", "_forcemerge":
+	case "_refresh", "_flush":
 		if r.Method != http.MethodPost && r.Method != http.MethodGet {
 			methodNotAllowed(w, r, "POST", "GET")
 			return
 		}
 		s.maintenanceOp(w, r, "*", strings.TrimPrefix(segs[0], "_"))
+		return
+	case "_forcemerge":
+		s.maintenanceOp(w, r, "*", "forcemerge")
 		return
 	case "_cache":
 		if len(segs) == 2 && segs[1] == "clear" {
@@ -843,12 +846,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			writeNoHandler(w, r)
 		case "_field_caps":
 			s.handleFieldCaps(w, r, index)
-		case "_refresh", "_flush", "_forcemerge":
+		case "_refresh", "_flush":
 			if r.Method != http.MethodPost && r.Method != http.MethodGet {
 				methodNotAllowed(w, r, "POST", "GET")
 				return
 			}
 			s.maintenanceOp(w, r, index, strings.TrimPrefix(segs[1], "_"))
+		case "_forcemerge":
+			s.maintenanceOp(w, r, index, "forcemerge")
 		case "_cache":
 			if len(segs) == 2 {
 				s.maintenanceOp(w, r, index, "cache")

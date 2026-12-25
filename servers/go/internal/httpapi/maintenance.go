@@ -13,6 +13,41 @@ import (
 // ----------------------------------------------------------- refresh/flush
 
 func (s *Server) maintenanceOp(w http.ResponseWriter, r *http.Request, spec, op string) {
+	if (op == "forcemerge" || op == "cache") && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	q := r.URL.Query()
+	switch op {
+	case "flush":
+		for _, flag := range [...]string{"force", "wait_if_ongoing"} {
+			if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+				writeError(w, apiErr)
+				return
+			}
+		}
+	case "forcemerge":
+		for _, flag := range [...]string{"only_expunge_deletes", "flush"} {
+			if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+				writeError(w, apiErr)
+				return
+			}
+		}
+		if q.Has("max_num_segments") {
+			raw := q.Get("max_num_segments")
+			if _, err := strconv.ParseInt(raw, 10, 32); err != nil {
+				writeError(w, apierr.BadRequest("Failed to parse int parameter [max_num_segments] with value ["+raw+"]"))
+				return
+			}
+		}
+	case "cache":
+		for _, flag := range [...]string{"fielddata", "query", "request"} {
+			if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+				writeError(w, apiErr)
+				return
+			}
+		}
+	}
 	flushed := false
 	totalShards, succShards := 0, 0
 	ok := func() bool {

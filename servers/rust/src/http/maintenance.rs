@@ -9,6 +9,41 @@ use crate::http::Req;
 // ----------------------------------------------------------- refresh/flush
 
 pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Response {
+    if (op == "forcemerge" || op == "cache") && req.method != "POST" {
+        return crate::http::method_not_allowed(req, &["POST"]);
+    }
+    match op {
+        "flush" => {
+            for flag in ["force", "wait_if_ongoing"] {
+                if let Err(e) = crate::http::shared::param_as_boolean(req, flag, false) {
+                    return err_response(e);
+                }
+            }
+        }
+        "forcemerge" => {
+            for flag in ["only_expunge_deletes", "flush"] {
+                if let Err(e) = crate::http::shared::param_as_boolean(req, flag, false) {
+                    return err_response(e);
+                }
+            }
+            if let Some(raw) = req.param("max_num_segments") {
+                if raw.parse::<i32>().is_err() {
+                    return err_response(ApiError::bad(&format!(
+                        "Failed to parse int parameter [max_num_segments] with value [{}]",
+                        raw
+                    )));
+                }
+            }
+        }
+        "cache" => {
+            for flag in ["fielddata", "query", "request"] {
+                if let Err(e) = crate::http::shared::param_as_boolean(req, flag, false) {
+                    return err_response(e);
+                }
+            }
+        }
+        _ => {}
+    }
     let o = match parse_resolve_params(req, ResolveOpts2::default()) {
         Ok(o) => o,
         Err(e) => return err_response(e),

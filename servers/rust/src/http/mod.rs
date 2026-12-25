@@ -760,13 +760,14 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             }
             return admin::get_settings_api(store, req, "*", &filter);
         }
-        "_refresh" | "_flush" | "_forcemerge" => {
+        "_refresh" | "_flush" => {
             if req.method != "POST" && req.method != "GET" {
                 return method_not_allowed(req, &["POST", "GET"]);
             }
             let op = segs[0].trim_start_matches('_');
             return maintenance::maintenance_op(store, req, "*", op);
         }
+        "_forcemerge" => return maintenance::maintenance_op(store, req, "*", "forcemerge"),
         "_cache" => {
             if segs.len() == 2 && segs[1] == "clear" {
                 return maintenance::maintenance_op(store, req, "*", "cache");
@@ -895,13 +896,14 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             "_msearch" => search_templates::handle_msearch(store, req, index, false),
             "_count" => docs::handle_count(store, req, index),
             "_field_caps" => search::handle_field_caps(store, req, index),
-            "_refresh" | "_flush" | "_forcemerge" => {
+            "_refresh" | "_flush" => {
                 if req.method != "POST" && req.method != "GET" {
                     return method_not_allowed(req, &["POST", "GET"]);
                 }
                 let op = segs[1].trim_start_matches('_');
                 maintenance::maintenance_op(store, req, index, op)
             }
+            "_forcemerge" => maintenance::maintenance_op(store, req, index, "forcemerge"),
             "_cache" => {
                 if segs.len() == 2 {
                     return maintenance::maintenance_op(store, req, index, "cache");

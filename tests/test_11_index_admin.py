@@ -2380,6 +2380,43 @@ def test_maintenance_ops_missing_index(client, pfx, method, path):
     assert _err(r) == "index_not_found_exception"
 
 
+@pytest.mark.parametrize("path", ["/_forcemerge", "/_cache/clear"])
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+def test_forcemerge_and_cache_clear_wrong_method_405(client, path, method):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [POST]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("method,path,params,reason", [
+    ("POST", "/_flush", {"force": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_flush", {"wait_if_ongoing": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_forcemerge", {"max_num_segments": "bogus"},
+     "Failed to parse int parameter [max_num_segments] with value [bogus]"),
+    ("POST", "/_forcemerge", {"only_expunge_deletes": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_forcemerge", {"flush": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_cache/clear", {"fielddata": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_cache/clear", {"query": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_cache/clear", {"request": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+])
+def test_maintenance_ops_validates_query_params(client, method, path, params, reason):
+    r = client.request(method, path, params=params)
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == reason
+
+
 def test_refresh_unmatched_wildcard(client, pfx):
     r = client.post(f"/{pfx}-zz*/_refresh")
     assert r.status_code == 200
