@@ -558,12 +558,33 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		writeError(w, err)
 		return
 	}
+	if err := validateWriteDocParams(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	q := r.URL.Query()
+	if _, err := paramAsBoolean(q, "require_alias", false); err != nil {
+		writeError(w, err)
+		return
+	}
+	if q.Has("version") {
+		raw := q.Get("version")
+		if _, err := strconv.ParseInt(raw, 10, 64); err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse long parameter [version] with value ["+raw+"]"))
+			return
+		}
+	}
 	rv, rerr := refreshValue(r)
 	if rerr != nil {
 		writeError(w, rerr)
 		return
 	}
-	if op := r.URL.Query().Get("op_type"); op != "" {
+	if op := q.Get("op_type"); op != "" {
+		if opType == "create" && op != "create" {
+			writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+				Reason: fmt.Sprintf("opType must be 'create', found: [%s]", op)})
+			return
+		}
 		opType = op
 	}
 	if opType != "create" && opType != "index" {

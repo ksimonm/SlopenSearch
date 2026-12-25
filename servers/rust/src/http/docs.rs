@@ -400,6 +400,28 @@ fn check_if_seq(req: &Req, idx: &Index, id: &str) -> Option<ApiError> {
 
 pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_type: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
+    if let Err(e) = validate_write_doc_params(req) { return err_response(e); }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "require_alias", false) {
+        return err_response(e);
+    }
+    if let Some(raw) = req.param("version") {
+        if raw.parse::<i64>().is_err() {
+            return err_response(ApiError::bad(&format!(
+                "Failed to parse long parameter [version] with value [{}]",
+                raw
+            )));
+        }
+    }
+    if op_type == "create" {
+        if let Some(op) = req.param("op_type") {
+            if !op.is_empty() && op != "create" {
+                return err_response(ApiError::bad(&format!(
+                    "opType must be 'create', found: [{}]",
+                    op
+                )));
+            }
+        }
+    }
     if let Some(r) = check_refresh(req) { return r; }
     if let Some(access) = &req.index_access {
         if let Err(e) = access.write_target(store, name, INDEX, false) {

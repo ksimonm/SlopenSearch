@@ -2872,3 +2872,18 @@ def test_mtermvectors_methods_and_empty_validation(client, idx):
         assert r.json()["error"]["reason"] == (
             "Validation Failed: 1: multi term vectors: no documents requested;"
         )
+
+
+@pytest.mark.parametrize("endpoint,params,reason", [
+    ("_doc/2", {"require_alias": "bogus"}, "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("_doc/2", {"timeout": "1"}, "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("_doc/2", {"version": "bogus"}, "Failed to parse long parameter [version] with value [bogus]"),
+    ("_doc/2", {"if_seq_no": "bogus"}, "Failed to parse long parameter [if_seq_no] with value [bogus]"),
+    ("_doc/2", {"if_primary_term": "bogus"}, "Failed to parse long parameter [if_primary_term] with value [bogus]"),
+    ("_create/3", {"op_type": "index"}, "opType must be 'create', found: [index]"),
+])
+def test_index_doc_validates_query_params(client, idx, endpoint, params, reason):
+    r = client.put(f"/{idx}/{endpoint}", params=params, json={"a": 1})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == reason
