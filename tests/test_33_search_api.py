@@ -4059,6 +4059,27 @@ def _msearch_raw(client, payload, path="/_msearch", **params):
     return client.post(path, content=payload.encode(), headers=ND, params=params or None)
 
 
+@pytest.mark.parametrize("body,location,reason", [
+    ('{"bogus":1,"source":{"size":0}}', "1:2", "unknown field [bogus]"),
+    ('{"source":{"query":{"term":{"bogus":"bogus"}}},"bogus":true}', "1:48", "unknown field [bogus]"),
+    (r'{"source":{"size":0},"\u0062ogus":true}', "1:22", "unknown field [bogus]"),
+    ('{"simulate":true,"foo":1}', "1:2", "unknown field [simulate] did you mean [template]?"),
+    ('{"source":{"size":0},"sourams":{}}', "1:22", "unknown field [sourams] did you mean any of [params, source]?"),
+])
+def test_msearch_template_unknown_field_rejects_batch(client, body, location, reason):
+    payload = '{}\n{"source":{"size":0}}\n{}\n' + body + "\n"
+    err = _err(_msearch_raw(client, payload, "/_msearch/template"), 400, "x_content_parse_exception")
+    assert err["reason"] == f"[{location}] [search_template] {reason}"
+
+
+@pytest.mark.parametrize("path", ["/_render/template", "/_search/template"])
+def test_single_template_unknown_field_reports_its_location(client, path):
+    body = '{\n  "source":{"profile":false},\n  "profi":true\n}'
+    r = client.post(path, content=body.encode(), headers={"Content-Type": "application/json"})
+    err = _err(r, 400, "x_content_parse_exception")
+    assert err["reason"] == "[3:3] [search_template] unknown field [profi] did you mean [profile]?"
+
+
 @pytest.mark.parametrize("endpoint,body", [
     ("_msearch", {"size": 0}),
     ("_msearch/template", {"source": {"size": 0}}),

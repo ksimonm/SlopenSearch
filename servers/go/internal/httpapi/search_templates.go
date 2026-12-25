@@ -95,7 +95,49 @@ func (s *Server) renderTemplateText(body map[string]any) (string, *apierr.Error)
 }
 
 var searchTemplateKeys = map[string]bool{"source": true, "inline": true, "template": true, "id": true, "params": true,
-	"explain": true, "profile": true, "file": true}
+	"explain": true, "profile": true}
+
+func validateTemplateFields(body map[string]any, raw string) *apierr.Error {
+	for key := range body {
+		if !searchTemplateKeys[key] {
+			return unknownTemplateField(raw)
+		}
+	}
+	return nil
+}
+
+// The decoded map is enough for valid input. For an unknown field, read the
+// original key tokens to find the first one and its position in the request.
+func unknownTemplateField(raw string) *apierr.Error {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	if _, err := decoder.Token(); err != nil {
+		return nil
+	}
+	for decoder.More() {
+		beforeKey := int(decoder.InputOffset())
+		token, err := decoder.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := token.(string)
+		if ok && !searchTemplateKeys[key] {
+			offset := len(raw) - len(strings.TrimLeft(raw[beforeKey:], ", \t\r\n"))
+			prefix := raw[:offset]
+			line := strings.Count(prefix, "\n") + strings.Count(prefix, "\r") - strings.Count(prefix, "\r\n") + 1
+			column := offset - strings.LastIndexAny(prefix, "\r\n")
+			reason := fmt.Sprintf("[%d:%d] [search_template] unknown field [%s]", line, column, key)
+			if suggestion := unknownNameSuggestion(key, searchTemplateKeys); suggestion != "" {
+				reason += " " + suggestion
+			}
+			return &apierr.Error{Type: "x_content_parse_exception", Status: 400, Reason: reason}
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil
+		}
+	}
+	return nil
+}
 
 // renderTemplateBody renders a search template into a search request body.
 func (s *Server) renderTemplateBody(body map[string]any) (map[string]any, *apierr.Error) {
@@ -157,13 +199,9 @@ func (s *Server) handleSearchTemplate(w http.ResponseWriter, r *http.Request, na
 		writeError(w, apiErr)
 		return
 	}
-	for _, k := range jsonv.SortedKeys(body) {
-		if !searchTemplateKeys[k] {
-			col := strings.Index(string(raw), `"`+k+`"`) + 1
-			writeError(w, &apierr.Error{Type: "x_content_parse_exception", Status: 400,
-				Reason: "[1:" + strconv.Itoa(col) + "] [search_template] unknown field [" + k + "]"})
-			return
-		}
+	if apiErr := validateTemplateFields(body, string(raw)); apiErr != nil {
+		writeError(w, apiErr)
+		return
 	}
 	code, out, apiErr := s.executeTemplateSearch(r, name, body)
 	if apiErr != nil {
@@ -185,8 +223,12 @@ func (s *Server) handleRenderTemplate(w http.ResponseWriter, r *http.Request, id
 		methodNotAllowed(w, r, "POST", "GET")
 		return
 	}
-	body, apiErr := readJSON(r)
+	body, raw, apiErr := readJSONRaw(r)
 	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if apiErr := validateTemplateFields(body, string(raw)); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}

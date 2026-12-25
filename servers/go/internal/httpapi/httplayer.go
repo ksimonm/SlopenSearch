@@ -290,36 +290,45 @@ func levenshteinSimilarity(a, b string) float64 {
 	return 1 - float64(p[n])/float64(mx)
 }
 
+func unknownNameSuggestion(name string, allowed map[string]bool) string {
+	type candidate struct {
+		score float64
+		name  string
+	}
+	var candidates []candidate
+	for allowedName := range allowed {
+		if score := levenshteinSimilarity(name, allowedName); score > 0.5 {
+			candidates = append(candidates, candidate{score, allowedName})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].name < candidates[j].name
+	})
+	switch len(candidates) {
+	case 0:
+		return ""
+	case 1:
+		return "did you mean [" + candidates[0].name + "]?"
+	default:
+		names := make([]string, len(candidates))
+		for i, candidate := range candidates {
+			names[i] = candidate.name
+		}
+		return "did you mean any of [" + strings.Join(names, ", ") + "]?"
+	}
+}
+
 // unrecognizedParamsReason formats OpenSearch's "unrecognized parameter" message.
 func unrecognizedParamsReason(path string, bad []string, allowed map[string]bool) string {
 	sort.Strings(bad)
 	parts := make([]string, 0, len(bad))
 	for _, k := range bad {
-		type cand struct {
-			score float64
-			name  string
-		}
-		var cands []cand
-		for a := range allowed {
-			if sc := levenshteinSimilarity(k, a); sc > 0.5 {
-				cands = append(cands, cand{sc, a})
-			}
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].score != cands[j].score {
-				return cands[i].score > cands[j].score
-			}
-			return cands[i].name < cands[j].name
-		})
 		s := "[" + k + "]"
-		if len(cands) == 1 {
-			s += " -> did you mean [" + cands[0].name + "]?"
-		} else if len(cands) > 1 {
-			names := make([]string, len(cands))
-			for i, c := range cands {
-				names[i] = c.name
-			}
-			s += " -> did you mean any of [" + strings.Join(names, ", ") + "]?"
+		if suggestion := unknownNameSuggestion(k, allowed); suggestion != "" {
+			s += " -> " + suggestion
 		}
 		parts = append(parts, s)
 	}

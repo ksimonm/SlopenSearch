@@ -238,23 +238,29 @@ pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], k
         }
         first = false;
         msg.push_str(&format!("[{}]", inv));
-        let mut scored: Vec<(f64, &str)> = candidates
-            .iter()
-            .map(|c| (levenshtein_similarity(inv, c), *c))
-            .filter(|(d, _)| *d > 0.5)
-            .collect();
-        scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal).then(x.1.cmp(y.1)));
-        if !scored.is_empty() {
-            msg.push_str(" -> did you mean ");
-            if scored.len() == 1 {
-                msg.push_str(&format!("[{}]?", scored[0].1));
-            } else {
-                let names: Vec<&str> = scored.iter().map(|x| x.1).collect();
-                msg.push_str(&format!("any of [{}]?", names.join(", ")));
-            }
+        if let Some(suggestion) = unknown_name_suggestion(inv, candidates) {
+            msg.push_str(" -> ");
+            msg.push_str(&suggestion);
         }
     }
     msg
+}
+
+pub fn unknown_name_suggestion(name: &str, candidates: &[&str]) -> Option<String> {
+    let mut scored: Vec<(f64, &str)> = candidates
+        .iter()
+        .map(|candidate| (levenshtein_similarity(name, candidate), *candidate))
+        .filter(|(score, _)| *score > 0.5)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    match scored.as_slice() {
+        [] => None,
+        [(_, name)] => Some(format!("did you mean [{name}]?")),
+        _ => {
+            let names: Vec<&str> = scored.iter().map(|(_, name)| *name).collect();
+            Some(format!("did you mean any of [{}]?", names.join(", ")))
+        }
+    }
 }
 
 /// Booleans.parseBoolean: only "true", "false" and the empty value are accepted.

@@ -3,6 +3,7 @@ use crate::model::Store;
 use crate::http::Req;
 use crate::mustache::{render_source, MustacheError};
 use axum::response::Response;
+use serde::de::IgnoredAny;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -45,6 +46,54 @@ fn inline_template_source(body: &Map<String, Value>) -> Option<&Value> {
         .or_else(|| body.get("template"))
 }
 
+const SEARCH_TEMPLATE_FIELDS: &[&str] = &["source", "inline", "template", "id", "params", "explain", "profile"];
+
+// Find the key in the original object without mistaking a nested key or value
+// for the outer field. The body was already parsed before we need its location.
+fn template_field_offset(raw: &str, field: &str) -> Option<usize> {
+    let mut rest = raw.trim_start().strip_prefix('{')?;
+    loop {
+        rest = rest.trim_start();
+        let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        if key.next()?.ok()? == field {
+            return Some(raw.len() - rest.len());
+        }
+        let value = rest[key.byte_offset()..].trim_start().strip_prefix(':')?;
+        let mut value_parser = serde_json::Deserializer::from_str(value).into_iter::<IgnoredAny>();
+        value_parser.next()?.ok()?;
+        rest = value[value_parser.byte_offset()..].trim_start().strip_prefix(',')?;
+    }
+}
+
+fn unknown_template_field(body: &Map<String, Value>, raw: &str) -> Option<ApiError> {
+    let key = body.keys().find(|key| !SEARCH_TEMPLATE_FIELDS.contains(&key.as_str()))?;
+    let (line, column) = match template_field_offset(raw, key) {
+        Some(offset) => {
+            let prefix = &raw[..offset];
+            let line = prefix.matches('\n').count() + prefix.matches('\r').count() - prefix.matches("\r\n").count() + 1;
+            let column = prefix.rfind(['\r', '\n']).map_or(offset + 1, |last| offset - last);
+            (line, column)
+        }
+        None => (1, 0),
+    };
+    let mut reason = format!("[{line}:{column}] [search_template] unknown field [{key}]");
+    if let Some(suggestion) = crate::errors::unknown_name_suggestion(key, SEARCH_TEMPLATE_FIELDS) {
+        reason.push(' ');
+        reason.push_str(&suggestion);
+    }
+    Some(ApiError::new("x_content_parse_exception", &reason, 400))
+}
+
+fn unknown_request_template_field(req: &Req, body: &Map<String, Value>) -> Option<ApiError> {
+    let body_text = String::from_utf8_lossy(&req.body);
+    let raw = if body_text.trim().is_empty() {
+        req.param("source").unwrap_or_default()
+    } else {
+        &body_text
+    };
+    unknown_template_field(body, raw)
+}
+
 pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Response {
     if req.method != "POST" {
         return crate::http::method_not_allowed(req, &["POST"]);
@@ -53,6 +102,9 @@ pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Res
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
+    if let Some(e) = unknown_request_template_field(req, &body) {
+        return err_response(e);
+    }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
     let source = match template_source(store, Some(&body), path_id) {
         Ok(source) => source,
@@ -471,6 +523,9 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
                 let column = raw_body.len() - raw_body.trim_start_matches([' ', '\r', '\t']).len() + 1;
                 return Err(msearch_template_object_error(column, token));
             }
+            if let Some(e) = body.as_object().and_then(|body| unknown_template_field(body, lines[i + 1])) {
+                return Err(e);
+            }
             let mut scripts = ["source", "inline", "template", "id"]
                 .into_iter()
                 .filter_map(|key| body.get(key));
@@ -534,28 +589,14 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
         return crate::http::method_not_allowed(req, &["POST"]);
     }
     let body = match req.json_body() {
-        Ok(b) => Value::Object(b),
+        Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    let allowed = ["source", "inline", "template", "id", "params", "explain", "profile"];
-    if let Some(m) = body.as_object() {
-        for k in m.keys() {
-            if !allowed.contains(&k.as_str()) {
-                let compact = serde_json::to_string(&body).unwrap_or_default();
-                let col = compact
-                    .find(&format!("\"{}\"", k))
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
-                return err_response(ApiError::new(
-                    "x_content_parse_exception",
-                    &format!("[1:{}] [search_template] unknown field [{}]", col, k),
-                    400,
-                ));
-            }
-        }
+    if let Some(e) = unknown_request_template_field(req, &body) {
+        return err_response(e);
     }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-    let source = match template_source(store, body.as_object(), None) {
+    let source = match template_source(store, Some(&body), None) {
         Ok(s) => s,
         Err(e) => return err_response(e),
     };
