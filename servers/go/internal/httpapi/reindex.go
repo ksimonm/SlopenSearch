@@ -42,6 +42,47 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, r, "POST")
 		return
 	}
+	q := r.URL.Query()
+	for _, flag := range [...]string{"refresh", "wait_for_completion"} {
+		if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+	}
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
+	slicesNum := int64(1)
+	if q.Has("slices") {
+		raw := q.Get("slices")
+		if raw != "auto" {
+			n, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil || n <= 0 {
+				writeError(w, apierr.BadRequest(`[slices] must be a positive integer or the string "auto", but was [`+raw+"]"))
+				return
+			}
+			slicesNum = n
+		}
+	}
+	if q.Has("max_docs") {
+		raw := q.Get("max_docs")
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse int parameter [max_docs] with value ["+raw+"]"))
+			return
+		}
+		if n < 0 {
+			writeError(w, apierr.BadRequest("[max_docs] parameter cannot be negative, found ["+strconv.FormatInt(n, 10)+"]"))
+			return
+		}
+		if n < slicesNum {
+			writeError(w, apierr.BadRequest("[max_docs] should be >= [slices]"))
+			return
+		}
+	}
 	body, apiErr2 := readJSON(r)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)

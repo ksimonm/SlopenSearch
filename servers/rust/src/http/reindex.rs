@@ -38,6 +38,50 @@ pub fn handle_reindex(store: &mut Store, req: &Req) -> Response {
     if req.method != "POST" {
         return method_not_allowed(req, &["POST"]);
     }
+    for flag in ["refresh", "wait_for_completion"] {
+        if let Err(e) = crate::http::shared::param_as_boolean(req, flag, false) {
+            return err_response(e);
+        }
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
+    let mut slices_num: i32 = 1;
+    if let Some(raw) = req.param("slices") {
+        if raw != "auto" {
+            match raw.parse::<i32>() {
+                Ok(n) if n > 0 => slices_num = n,
+                _ => {
+                    return err_response(ApiError::bad(&format!(
+                        "[slices] must be a positive integer or the string \"auto\", but was [{}]",
+                        raw
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(raw) = req.param("max_docs") {
+        match raw.parse::<i32>() {
+            Ok(n) if n < 0 => {
+                return err_response(ApiError::bad(&format!(
+                    "[max_docs] parameter cannot be negative, found [{}]",
+                    n
+                )));
+            }
+            Ok(n) if n < slices_num => {
+                return err_response(ApiError::bad("[max_docs] should be >= [slices]"));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return err_response(ApiError::bad(&format!(
+                    "Failed to parse int parameter [max_docs] with value [{}]",
+                    raw
+                )));
+            }
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),

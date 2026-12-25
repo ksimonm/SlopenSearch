@@ -2792,6 +2792,24 @@ def test_reindex_errors(client, rx, body, status, etype, reason_part):
     assert reason_part in _reason(r)
 
 
+@pytest.mark.parametrize("params,reason", [
+    ({"refresh": "bogus"}, "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"wait_for_completion": "bogus"}, "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"slices": "bogus"}, '[slices] must be a positive integer or the string "auto", but was [bogus]'),
+    ({"slices": "0"}, '[slices] must be a positive integer or the string "auto", but was [0]'),
+    ({"slices": "-1"}, '[slices] must be a positive integer or the string "auto", but was [-1]'),
+    ({"max_docs": "bogus"}, "Failed to parse int parameter [max_docs] with value [bogus]"),
+    ({"max_docs": "-1"}, "[max_docs] parameter cannot be negative, found [-1]"),
+    ({"max_docs": "0"}, "[max_docs] should be >= [slices]"),
+    ({"timeout": "1"}, "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+])
+def test_reindex_validates_query_params(client, params, reason):
+    r = client.post("/_reindex", params=params, json={})
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == reason
+
+
 def test_reindex_invalid_dest_name_reports_per_doc_failures(client, rx, pfx):
     src, _ = rx
     r = client.post("/_reindex", json={"source": {"index": src}, "dest": {"index": f"{pfx}-UP"}})
