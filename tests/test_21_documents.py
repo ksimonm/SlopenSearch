@@ -1070,6 +1070,27 @@ def test_mget_rejects_invalid_boolean_params(client, idx, param, value):
     assert r.json()["error"]["reason"] == f"Failed to parse value [{value}] as only [true] or [false] are allowed."
 
 
+@pytest.mark.parametrize("elem", [123, "a", None])
+def test_mget_docs_rejects_non_object_elements(client, idx, elem):
+    r = client.post(f"/{idx}/_mget", json={"docs": [elem]})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == "docs array element should include an object"
+
+
+@pytest.mark.parametrize("field,etype,reason", [
+    ("bogus", "parse_exception", "failed to parse multi get request. unknown field [bogus]"),
+    ("_routing", "parse_exception", "failed to parse multi get request. unknown field [_routing]"),
+    ("_type", "parse_exception", "failed to parse multi get request. unknown field [_type]"),
+    ("fields", "parsing_exception", "Unsupported field [fields] used, expected [stored_fields] instead"),
+])
+def test_mget_docs_rejects_unknown_fields(client, idx, field, etype, reason):
+    r = client.post(f"/{idx}/_mget", json={"docs": [{"_id": "1", field: "v"}]})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == etype
+    assert r.json()["error"]["reason"] == reason
+
+
 def test_mget_missing_index_in_path_returns_per_doc_error(client):
     name = _uniq("slopensearch-missing")
     r = client.post(f"/{name}/_mget", json={"ids": ["1"]})

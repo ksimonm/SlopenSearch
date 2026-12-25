@@ -1980,12 +1980,32 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
     }
     let path_idx = if name.is_empty() { None } else { Some(name) };
     for (i, d) in docs_spec.iter_mut().enumerate() {
-        if !d.is_object() {
+        let Some(obj) = d.as_object() else {
             return err_response(ApiError::new(
-                "action_request_validation_exception",
-                &format!("Validation Failed: 1: doc [{}] is not an object;", i),
+                "illegal_argument_exception",
+                "docs array element should include an object",
                 400,
             ));
+        };
+        for field in obj.keys() {
+            match field.as_str() {
+                "_index" | "_id" | "routing" | "stored_fields" | "_source" | "version"
+                | "version_type" => {}
+                "fields" => {
+                    return err_response(ApiError::new(
+                        "parsing_exception",
+                        "Unsupported field [fields] used, expected [stored_fields] instead",
+                        400,
+                    ));
+                }
+                _ => {
+                    return err_response(ApiError::new(
+                        "parse_exception",
+                        &format!("failed to parse multi get request. unknown field [{}]", field),
+                        400,
+                    ));
+                }
+            }
         }
         if d.get("_id").is_none_or(Value::is_null) {
             return err_response(ApiError::new(

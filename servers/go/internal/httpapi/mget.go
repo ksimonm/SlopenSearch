@@ -82,9 +82,22 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		for i, e := range arr {
 			m, ok := e.(map[string]any)
 			if !ok {
-				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-					Reason: fmt.Sprintf("Validation Failed: 1: id is missing for doc %d;", i)})
+				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+					Reason: "docs array element should include an object"})
 				return
+			}
+			for field := range m {
+				switch field {
+				case "_index", "_id", "routing", "stored_fields", "_source", "version", "version_type":
+				case "fields":
+					writeError(w, &apierr.Error{Type: "parsing_exception", Status: 400,
+						Reason: "Unsupported field [fields] used, expected [stored_fields] instead"})
+					return
+				default:
+					writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+						Reason: "failed to parse multi get request. unknown field [" + field + "]"})
+					return
+				}
 			}
 			if m["_id"] == nil {
 				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
