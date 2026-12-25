@@ -366,7 +366,7 @@ fn round_down(ms: i64, unit: u8) -> Option<i64> {
 }
 
 /// TimeValue.parseTimeValue(s, name).getMillis().
-fn time_value_millis(s: &str, name: &str) -> Result<i64, String> {
+pub(crate) fn time_value_millis(s: &str, name: &str) -> Result<i64, String> {
     let norm = s.trim().to_lowercase();
     let unit: Option<(&str, f64)> = if norm.ends_with("nanos") {
         Some(("nanos", 1e-6))
@@ -388,6 +388,9 @@ fn time_value_millis(s: &str, name: &str) -> Result<i64, String> {
     let Some((suffix, factor)) = unit else {
         if !norm.is_empty() && norm.trim_matches('0').is_empty() {
             return Ok(0);
+        }
+        if norm.strip_prefix('-').is_some_and(|number| number.trim_start_matches('0') == "1") {
+            return Ok(-1);
         }
         return Err(format!(
             "failed to parse setting [{}] with value [{}] as a time value: unit is missing or unrecognized",

@@ -104,8 +104,8 @@ func decayParamsFor(kind, curve string, a []any, off int) *decayParams {
 				"failed to parse date field ["+originS+"] with format [strict_date_optional_time||epoch_millis]")
 		}
 		name := "DecayDate" + curve
-		scale, err1 := decayTimeValueMillis(scaleS, name+".scale")
-		offset, err2 := decayTimeValueMillis(offsetS, name+".offset")
+		scale, err1 := ParseTimeValueMillis(scaleS, name+".scale")
+		offset, err2 := ParseTimeValueMillis(offsetS, name+".offset")
 		if err1 != "" {
 			p.err = decayRtErr(off, "illegal_argument_exception", err1)
 		} else if err2 != "" {
@@ -391,8 +391,8 @@ func parseDecayDate(s string) (int64, bool) {
 	return t.UnixMilli(), true
 }
 
-// decayTimeValueMillis is TimeValue.parseTimeValue(s, name).getMillis().
-func decayTimeValueMillis(s, name string) (int64, string) {
+// ParseTimeValueMillis is TimeValue.parseTimeValue(s, name).getMillis().
+func ParseTimeValueMillis(s, name string) (int64, string) {
 	norm := strings.TrimSpace(strings.ToLower(s))
 	type unit struct {
 		suffix string
@@ -418,6 +418,9 @@ func decayTimeValueMillis(s, name string) (int64, string) {
 	if u == nil {
 		if strings.Trim(norm, "0") == "" && norm != "" {
 			return 0, ""
+		}
+		if negative, ok := strings.CutPrefix(norm, "-"); ok && strings.TrimLeft(negative, "0") == "1" {
+			return -1, ""
 		}
 		return 0, "failed to parse setting [" + name + "] with value [" + s + "] as a time value: unit is missing or unrecognized"
 	}

@@ -368,6 +368,19 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         Ok(ensure) => ensure,
         Err(e) => return err_response(e),
     };
+    for key in ["cluster_manager_timeout", "master_timeout"] {
+        let Some(value) = req.param(key) else { continue };
+        if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+            return err_response(ApiError::new(
+                "parse_exception",
+                "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                400,
+            ));
+        }
+        if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     if !parse_timeout(req.param("timeout").unwrap_or("")) {
         return err_response(ApiError::new(
             "illegal_argument_exception",

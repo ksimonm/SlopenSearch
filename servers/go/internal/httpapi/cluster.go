@@ -13,6 +13,7 @@ import (
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
+	"slopensearch/internal/search"
 )
 
 var healthKnownParams = map[string]bool{
@@ -128,6 +129,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return
+	}
+	for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+		if !q.Has(key) {
+			continue
+		}
+		if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+			writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+				Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."})
+			return
+		}
+		if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
 	}
 	timeout, okTimeout := parseTimeout(q.Get("timeout"))
 	if !okTimeout {

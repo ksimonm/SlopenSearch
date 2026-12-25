@@ -543,6 +543,37 @@ def test_health_checks_status_before_wait_boolean(client):
     assert _err_reason(r) == "No enum constant org.opensearch.cluster.health.ClusterHealthStatus.PURPLE"
 
 
+@pytest.mark.parametrize("params,etype,reason", [
+    ({"cluster_manager_timeout": "junk"}, "illegal_argument_exception",
+     "failed to parse setting [cluster_manager_timeout] with value [junk] as a time value: unit is missing or unrecognized"),
+    ({"master_timeout": ""}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [] as a time value: unit is missing or unrecognized"),
+    ({"master_timeout": "-2s"}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ({"cluster_manager_timeout": "1.5s"}, "illegal_argument_exception",
+     "failed to parse [1.5s], fractional time values are not supported"),
+    ({"master_timeout": "1s", "cluster_manager_timeout": "oops"}, "illegal_argument_exception",
+     "failed to parse [oops]"),
+    ({"master_timeout": "junk", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+])
+def test_health_validates_cluster_manager_timeout(client, params, etype, reason):
+    r = client.get("/_cluster/health", params={"timeout": "0s", **params})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == etype
+    assert _err_reason(r) == reason
+
+
+@pytest.mark.parametrize("key,value", [
+    ("master_timeout", "0"), ("master_timeout", " -001 "),
+    ("cluster_manager_timeout", "1nanos"), ("cluster_manager_timeout", " 1MS "),
+])
+def test_health_accepts_valid_cluster_manager_timeout(client, key, value):
+    r = client.get("/_cluster/health", params={"timeout": "0s", key: value})
+    assert r.status_code == 200, r.text
+    assert r.json()["timed_out"] is False
+
+
 @pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
 def test_health_wrong_method_405(client, method):
     r = client.request(method, "/_cluster/health")
