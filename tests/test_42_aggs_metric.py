@@ -1916,3 +1916,16 @@ def test_top_hits_negative_size_or_from_rejected(client, sidx, field):
     err = _err(client, sidx, {"th": {"top_hits": {field: -1}}})
     assert err["type"] == "illegal_argument_exception"
     assert err["reason"] == f"[{field}] must be greater than or equal to 0. Found [-1] in [th]"
+
+
+@pytest.mark.parametrize("agg_type", ["missing", "value_count", "significant_terms", "rare_terms"])
+def test_aggs_missing_field_and_script_rejected(client, sidx, agg_type):
+    err = _err(client, sidx, {"a": {agg_type: {}}})
+    assert err["type"] == "illegal_argument_exception"
+    assert err["reason"] == "Required one of fields [field, script], but none were specified. "
+
+
+def test_filter_agg_empty_clause_rejected(client, sidx):
+    err = _err(client, sidx, {"a": {"filter": {}}})
+    assert err["type"] == "illegal_argument_exception"
+    assert err["reason"].startswith("query malformed, empty clause found")

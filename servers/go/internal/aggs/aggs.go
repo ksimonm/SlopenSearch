@@ -517,12 +517,20 @@ func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *mod
 		return termsAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed, nil)
 	}
 	if t, ok := def["significant_terms"].(map[string]any); ok {
+		if f, _ := jsonv.ToString(t["field"]); f == "" && t["script"] == nil {
+			return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, ForceTop: true,
+				Reason: "Required one of fields [field, script], but none were specified. "}
+		}
 		return significantAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed, false)
 	}
 	if t, ok := def["significant_text"].(map[string]any); ok {
 		return significantAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed, true)
 	}
 	if t, ok := def["rare_terms"].(map[string]any); ok {
+		if f, _ := jsonv.ToString(t["field"]); f == "" && t["script"] == nil {
+			return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, ForceTop: true,
+				Reason: "Required one of fields [field, script], but none were specified. "}
+		}
 		return rareTermsAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed)
 	}
 	if t, ok := def["date_histogram"].(map[string]any); ok {
@@ -538,6 +546,10 @@ func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *mod
 		return histogramAgg(name, field, t, docs, idx, pathPrefix, subAggsOf(def), typed)
 	}
 	if t, ok := def["filter"].(map[string]any); ok {
+		if len(t) == 0 {
+			return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, ForceTop: true,
+				Reason: "query malformed, empty clause found"}
+		}
 		return filterAgg(t, docs, idx, pathPrefix, subAggsOf(def), typed)
 	}
 	if t, ok := def["nested"].(map[string]any); ok {
@@ -616,6 +628,10 @@ func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *mod
 		if err := validateMetricParams("value_count", t, commonMetricParams); err != nil {
 			return nil, err
 		}
+		if f, _ := jsonv.ToString(t["field"]); f == "" && t["script"] == nil {
+			return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, ForceTop: true,
+				Reason: "Required one of fields [field, script], but none were specified. "}
+		}
 		return map[string]any{"value": countValues(t, docs, idx, pathPrefix)}, nil
 	}
 	if t, ok := def["stats"].(map[string]any); ok {
@@ -691,6 +707,10 @@ func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *mod
 	if _, ok := def["missing"].(map[string]any); ok {
 		t := def["missing"].(map[string]any)
 		field, _ := jsonv.ToString(t["field"])
+		if field == "" && t["script"] == nil {
+			return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, ForceTop: true,
+				Reason: "Required one of fields [field, script], but none were specified. "}
+		}
 		return missingAgg(field, docs, idx, pathPrefix, subAggsOf(def), typed)
 	}
 	if t, ok := def["global"].(map[string]any); ok {

@@ -1174,9 +1174,19 @@ fn eval_one(
         return multi_terms_agg(name, t, def, docs, idx, prefix, typed);
     }
     if let Some(t) = def.get("rare_terms").and_then(|v| v.as_object()) {
+        if map_str(t, "field").is_empty() && t.get("script").is_none() {
+            return Err(ApiError::bad(
+                "Required one of fields [field, script], but none were specified. ",
+            ));
+        }
         return rare_terms_agg(name, t, def, docs, idx, prefix, typed);
     }
     if let Some(t) = def.get("significant_terms").and_then(|v| v.as_object()) {
+        if map_str(t, "field").is_empty() && t.get("script").is_none() {
+            return Err(ApiError::bad(
+                "Required one of fields [field, script], but none were specified. ",
+            ));
+        }
         return significant_agg(t, def, docs, idx, prefix, typed, false);
     }
     if def.contains_key("significant_text") {
@@ -1209,6 +1219,9 @@ fn eval_one(
         return ip_range_agg(t, docs, idx, prefix, sub_aggs(def), typed);
     }
     if let Some(q) = def.get("filter").and_then(|v| v.as_object()) {
+        if q.is_empty() {
+            return Err(ApiError::bad("query malformed, empty clause found"));
+        }
         let bucket: Vec<&Value> = docs.iter().filter(|d| doc_matches(idx, d, q)).copied().collect();
         let mut res = Map::new();
         res.insert("doc_count".to_string(), json!(bucket.len()));
@@ -1226,6 +1239,11 @@ fn eval_one(
     }
     if let Some(t) = def.get("missing").and_then(|v| v.as_object()) {
         let field = map_str(t, "field");
+        if field.is_empty() && t.get("script").is_none() {
+            return Err(ApiError::bad(
+                "Required one of fields [field, script], but none were specified. ",
+            ));
+        }
         if let Some(reason) = field_fielddata_failure(&field, idx, true) {
             let o = json!({"type": "illegal_argument_exception", "reason": reason});
             let top = json!({"type": "illegal_argument_exception", "reason": reason, "caused_by": o});
