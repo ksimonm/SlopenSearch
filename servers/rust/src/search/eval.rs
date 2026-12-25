@@ -537,11 +537,46 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
+            "prefix" | "wildcard" | "regexp" => {
+                if let Some(m) = body.as_object() {
+                    if !m.keys().any(|k| k != "boost" && k != "_name") {
+                        return Err(ApiError::bad("field name is null or empty"));
+                    }
+                }
+            }
+            "fuzzy" => {
+                if let Some(m) = body.as_object() {
+                    if !m.keys().any(|k| k != "boost" && k != "_name") {
+                        return Err(ApiError::bad("field name cannot be null or empty"));
+                    }
+                }
+            }
             "range" => {
                 if let Some(m) = body.as_object() {
+                    if !m.keys().any(|k| k != "boost" && k != "_name" && k != "relation") {
+                        return Err(ApiError::bad("field name is null or empty"));
+                    }
                     for (field, spec) in m {
                         if field == "boost" || field == "_name" || field == "relation" {
                             continue;
+                        }
+                        if let Some(rel_val) = spec.get("relation") {
+                            if !rel_val.is_null() {
+                                let rel = rel_val.as_str().unwrap_or("");
+                                if !matches!(
+                                    rel.to_ascii_uppercase().as_str(),
+                                    "INTERSECTS" | "CONTAINS" | "WITHIN"
+                                ) {
+                                    let shown = rel_val
+                                        .as_str()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| rel_val.to_string());
+                                    return Err(ApiError::bad(&format!(
+                                        "{} is not a valid relation",
+                                        shown
+                                    )));
+                                }
+                            }
                         }
                         if let Some(tz) = spec.get("time_zone").and_then(|v| v.as_str()) {
                             if let Err(e) = crate::calendar::Zone::cached(tz) {

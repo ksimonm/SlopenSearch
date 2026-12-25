@@ -2679,3 +2679,16 @@ def test_query_string_missing_query_errors(client, cq, clause, reason):
 def test_term_query_malformed_errors(client, cq, term_body, etype, reason):
     r = _raw(client, cq, {"query": {"term": term_body}})
     _parse_error(r, reason, etype=etype)
+
+
+@pytest.mark.parametrize("query,reason", [
+    ({"range": {}}, "field name is null or empty"),
+    ({"range": {"n": {"gte": 1, "relation": "BOGUS"}}}, "BOGUS is not a valid relation"),
+    ({"prefix": {}}, "field name is null or empty"),
+    ({"wildcard": {}}, "field name is null or empty"),
+    ({"regexp": {}}, "field name is null or empty"),
+    ({"fuzzy": {}}, "field name cannot be null or empty"),
+])
+def test_leaf_queries_empty_and_range_relation_errors(client, cq, query, reason):
+    r = _raw(client, cq, {"query": query})
+    _parse_error(r, reason, etype="illegal_argument_exception")

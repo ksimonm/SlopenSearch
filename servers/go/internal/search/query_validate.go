@@ -56,6 +56,22 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 			if err := validateRangeQuery(idx, raw); err != nil {
 				return err
 			}
+		case "prefix", "wildcard", "regexp":
+			if m, ok := raw.(map[string]any); ok {
+				if _, _, has := singleEntry(m); !has {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason:   "field name is null or empty",
+						ForceTop: true}
+				}
+			}
+		case "fuzzy":
+			if m, ok := raw.(map[string]any); ok {
+				if _, _, has := singleEntry(m); !has {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason:   "field name cannot be null or empty",
+						ForceTop: true}
+				}
+			}
 		case "bool":
 			if bm, ok := raw.(map[string]any); ok {
 				for _, key := range []string{"must", "should", "filter", "must_not"} {
@@ -380,15 +396,29 @@ func validateRangeQuery(idx *model.Index, raw any) *apierr.Error {
 	}
 	field, condRaw, ok := singleEntry(m)
 	if !ok {
-		return nil
+		return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+			Reason:   "field name is null or empty",
+			ForceTop: true}
+	}
+	cond, condOK := condRaw.(map[string]any)
+	if condOK {
+		if relRaw, hasRel := cond["relation"]; hasRel && relRaw != nil {
+			rel, _ := relRaw.(string)
+			switch strings.ToUpper(rel) {
+			case "INTERSECTS", "CONTAINS", "WITHIN":
+			default:
+				return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+					Reason:   mapping.PreviewValue(relRaw) + " is not a valid relation",
+					ForceTop: true}
+			}
+		}
 	}
 	def, ok := mapping.FieldDef(idx, field)
 	if !ok {
 		return nil
 	}
 	ftype, _ := def["type"].(string)
-	cond, ok := condRaw.(map[string]any)
-	if !ok || ftype == "" {
+	if !condOK || ftype == "" {
 		return nil
 	}
 	tz, _ := cond["time_zone"].(string)
