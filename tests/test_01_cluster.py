@@ -354,6 +354,68 @@ def test_health_wildcard(client, env):
     assert set(r.json()["indices"]) == {env["green"]}
 
 
+def test_health_expands_open_closed_and_hidden_wildcards(client, env):
+    hidden = f"{env['prefix']}-hidden"
+    r = client.put(f"/{hidden}", json={"settings": {"index.hidden": True, "number_of_replicas": 0}})
+    assert r.status_code == 200, r.text
+    try:
+        opened = {env["green"], env["yellow"]}
+        for expand, names in [
+            (None, opened | {env["closed"], hidden}), ("open", opened),
+            ("closed", {env["closed"]}), ("open,hidden", opened | {hidden}),
+            ("none", set()),
+        ]:
+            params = {"level": "indices", "timeout": "0s"}
+            if expand is not None:
+                params["expand_wildcards"] = expand
+            r = client.get(f"/_cluster/health/{env['prefix']}-*", params=params)
+            assert r.status_code == 200, r.text
+            assert set(r.json()["indices"]) == names
+    finally:
+        client.delete(f"/{hidden}")
+
+
+def test_health_expand_wildcards_none_at_cluster_scope(client):
+    r = client.get("/_cluster/health", params={"level": "indices", "expand_wildcards": "none"})
+    assert r.status_code == 200, r.text
+    assert r.json()["indices"] == {}
+
+
+@pytest.mark.parametrize("path,params,reason", [
+    ("", {"expand_wildcards": "invalid", "wait_for_status": "bogus"}, "No valid expand wildcard value [invalid]"),
+    ("/missing-*", {"expand_wildcards": "invalid"}, "No valid expand wildcard value [invalid]"),
+    ("", {"ignore_unavailable": "bad"}, "Could not convert [ignore_unavailable] to boolean"),
+    ("", {"allow_no_indices": "TRUE"}, "Could not convert [allow_no_indices] to boolean"),
+    ("", {"ignore_throttled": "invalid"}, "Could not convert [ignore_throttled] to boolean"),
+])
+def test_health_validates_index_options(client, path, params, reason):
+    r = client.get(f"/_cluster/health{path}", params={"timeout": "0s", **params})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+
+
+def test_health_accepts_ignore_throttled(client):
+    r = client.get("/_cluster/health", params={"timeout": "0s", "ignore_throttled": "false"})
+    assert r.status_code == 200, r.text
+
+
+def test_health_missing_exact_index_times_out_even_with_index_options(client):
+    target = f"c01-missing-{uuid.uuid4().hex[:8]}"
+    params = {"timeout": "0s", "ignore_unavailable": "true", "allow_no_indices": "true"}
+    r = client.get(f"/_cluster/health/{target}", params=params)
+    assert r.status_code == 408, r.text
+    assert r.json()["timed_out"] is True
+    assert r.json()["status"] == "red"
+
+
+def test_health_missing_wildcard_allows_empty_resolution(client):
+    target = f"c01-missing-{uuid.uuid4().hex[:8]}*"
+    r = client.get(f"/_cluster/health/{target}", params={"timeout": "0s", "allow_no_indices": "false", "level": "indices"})
+    assert r.status_code == 200, r.text
+    assert r.json()["indices"] == {}
+
+
 def test_health_wildcard_no_match_is_green(client):
     r = client.get(f"/_cluster/health/c01-nomatch-{uuid.uuid4().hex[:8]}*")
     assert r.status_code == 200

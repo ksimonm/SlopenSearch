@@ -3,7 +3,8 @@ use serde_json::{json, Map, Number, Value};
 use crate::errors::{err_response, json_response, ApiError};
 use crate::http::method_not_allowed;
 use crate::http::shared::{
-    err_index_not_found_named, resolve_indices, settings_to_nested, sorted_index_names,
+    err_index_not_found_named, err_not_boolean, flag_value, parse_resolve_params, resolve_indices,
+    resolve_spec2, settings_to_nested, sorted_index_names, ResolveOpts2,
 };
 use crate::jsonv::to_f64;
 use crate::model::{CLUSTER_NAME, CLUSTER_UUID, Index, LUCENE_VERSION, NODE_ID, NODE_NAME, NODE_VERSION, Store, VERSION_CREATED, now_millis};
@@ -124,6 +125,7 @@ const HEALTH_KNOWN_PARAMS: &[&str] = &[
     "expand_wildcards",
     "ignore_unavailable",
     "allow_no_indices",
+    "ignore_throttled",
     "filter_path",
     "pretty",
     "format",
@@ -345,6 +347,19 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }
+    let defaults = ResolveOpts2 {
+        expand: Some(["open", "closed", "hidden"].into_iter().map(|state| (state.to_string(), true)).collect()),
+        ..Default::default()
+    };
+    let mut options = match parse_resolve_params(req, defaults) {
+        Ok(options) => options,
+        Err(e) => return err_response(e),
+    };
+    if let Some(value) = req.param("ignore_throttled") {
+        if let Err(shown) = flag_value(&Value::String(value.to_string()), true) {
+            return err_response(err_not_boolean("ignore_throttled", &shown));
+        }
+    }
     if let Some(e) = validate_known_params(req, HEALTH_KNOWN_PARAMS, "/_cluster/health") {
         return err_response(e);
     }
@@ -416,24 +431,13 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
 
     let level = req.param("level").unwrap_or("").to_string();
     let include_indices = level == "indices" || level == "shards";
-    let mut missing = false;
-    let mut indices: Vec<&Index> = vec![];
-    let ignore_unavailable = req.param("ignore_unavailable") == Some("true");
-    let allow_no_indices = req.param("allow_no_indices") == Some("true");
-    if !index_spec.is_empty() {
-        match resolve_indices(store, index_spec, true, true, true) {
-            Ok(v) => indices = v,
-            Err(_) => {
-                missing = true;
-                if ignore_unavailable || allow_no_indices {
-                    missing = false;
-                    indices = vec![];
-                }
-            }
-        }
-    } else {
-        indices = resolve_indices(store, "*", false, true, false).unwrap_or_default();
-    }
+    // Health waits for named indices to exist. Unmatched wildcards contribute no indices.
+    options.ignore_unavailable = false;
+    options.allow_no_indices = None;
+    let (names, missing) = match resolve_spec2(store, index_spec, &options) {
+        Ok(names) => (names, false),
+        Err(_) => (Vec::new(), true),
+    };
 
     let mut status = "green".to_string();
     let mut total_prim: i64 = 0;
@@ -443,7 +447,7 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         status = "red".to_string();
     }
     let mut per_index: Vec<(String, IndexHealth)> = vec![];
-    for idx in &indices {
+    for idx in names.iter().filter_map(|name| store.indices.get(name)) {
         let h = compute_index_health_alloc(store, idx);
         status = worst_status(&status, &h.status);
         total_prim += h.active_primary;

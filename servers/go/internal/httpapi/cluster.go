@@ -20,7 +20,7 @@ var healthKnownParams = map[string]bool{
 	"wait_for_nodes": true, "wait_for_events": true, "wait_for_no_relocating_shards": true,
 	"wait_for_no_initializing_shards": true, "timeout": true, "cluster_manager_timeout": true,
 	"master_timeout": true, "local": true, "human": true, "expand_wildcards": true,
-	"ignore_unavailable": true, "allow_no_indices": true, "filter_path": true,
+	"ignore_unavailable": true, "allow_no_indices": true, "ignore_throttled": true, "filter_path": true,
 	"pretty": true, "format": true, "error_trace": true,
 	"ensure_node_weighed_in": true,
 }
@@ -109,6 +109,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 		methodNotAllowed(w, r, "GET")
 		return
 	}
+	q := r.URL.Query()
+	options, apiErr := s.parseResolveParams(r, specOpts{expand: map[string]bool{"open": true, "closed": true, "hidden": true}})
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if _, shown, valid := flagValue(q.Get("ignore_throttled"), true); !valid {
+		writeError(w, errNotBoolean("ignore_throttled", shown))
+		return
+	}
 	if err := validateKnownParams(r, healthKnownParams, "/_cluster/health"); err != nil {
 		writeError(w, err)
 		return
@@ -131,7 +141,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			return
 		}
 	}
-	q := r.URL.Query()
 	if v := q.Get("wait_for_status"); v != "" {
 		up := strings.ToUpper(v)
 		if up != "GREEN" && up != "YELLOW" && up != "RED" {
@@ -165,21 +174,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 
 	level := q.Get("level")
 	includeIndices := level == "indices" || level == "shards"
-	missing := false
-	var indices []*model.Index
-	if indexSpec != "" {
-		var err *apierr.Error
-		indices, err = s.resolveIndices(indexSpec, resolveOpts{missing404: true, wildcardClosed: true, namedClosed: true})
-		if err != nil {
-			missing = true
-			if q.Get("ignore_unavailable") == "true" || q.Get("allow_no_indices") == "true" {
-				missing = false
-				indices = nil
-			}
-		}
-	} else {
-		indices, _ = s.resolveIndices("*", resolveOpts{wildcardClosed: true})
-	}
+	// Health waits for named indices to exist, while unmatched wildcards
+	// contribute no indices regardless of the request's availability flags.
+	options.ignoreUnavailable = false
+	options.allowNoIndices = nil
+	indices, resolutionError := s.resolveSpec(indexSpec, options)
+	missing := resolutionError != nil
 
 	status := "green"
 	totalPrim, totalActive, totalUnassigned := 0, 0, 0

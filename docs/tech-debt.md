@@ -14,7 +14,7 @@ Tracked small fixes and cleanups deferred from PRs and reviews.
   - **Issue:** Only a leading `\n` is stripped (`TrimPrefix(..., "\n")` / `strip_prefix('\n')`); a body starting with `\r\n` turns line 0 into an empty header `{}` and shifts all subsequent header/body pairs.
   - **Fix:** Strip a leading `\r\n` before falling back to stripping `\n`.
 
-- **Go & Rust — index options on `_cluster/health`, `_cat/*`, and pathless `_alias`, plus Go's `_rank_eval`.**
+- **Go & Rust — index options on `_cat/*` and pathless `_alias`, plus Go's `_rank_eval`.**
 
 ## Multi-valued doc values & `_source` filtering: follow-ups from PR #14
 
