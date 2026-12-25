@@ -236,6 +236,53 @@ func checkMsearchShardParams(q url.Values) *apierr.Error {
 var errMsearchNewline = &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 	Reason: "The msearch request must be terminated by a newline [\n]"}
 
+// msearchBody takes source from the URL only when there is no HTTP body.
+// Both URL parameters are consumed together so they pass the later URL check.
+func msearchBody(raw []byte, query url.Values) ([]byte, *apierr.Error) {
+	if len(raw) != 0 {
+		return raw, nil
+	}
+	if !query.Has("source") {
+		return nil, &apierr.Error{Type: "parse_exception", Status: 400,
+			Reason: "request body or source parameter is required"}
+	}
+	if !query.Has("source_content_type") {
+		return nil, &apierr.Error{Type: "illegal_state_exception", Status: 500,
+			Reason: "source and source_content_type parameters are required"}
+	}
+	source := query.Get("source")
+	contentType := query.Get("source_content_type")
+	mediaType, _, hasParameters := strings.Cut(contentType, ";")
+	if hasParameters {
+		mediaType = strings.TrimRight(mediaType, " \t")
+	}
+	category, subtype, hasSlash := strings.Cut(mediaType, "/")
+	if !hasSlash || category == "" || subtype == "" || strings.Contains(subtype, "/") || strings.TrimSpace(mediaType) != mediaType {
+		return nil, apierr.BadRequest("invalid Content-Type header [" + contentType + "]")
+	}
+	switch strings.ToLower(mediaType) {
+	case "application/json", "application/x-ndjson", "application/*",
+		"application/vnd.opensearch+json", "application/vnd.opensearch+x-ndjson":
+	case "application/yaml", "application/vnd.opensearch+yaml":
+		return nil, &apierr.Error{Type: "unsupported_operation_exception", Status: 500,
+			Reason: "yaml does not support stream parsing..."}
+	case "application/cbor", "application/vnd.opensearch+cbor":
+		return nil, &apierr.Error{Type: "x_content_parse_exception", Status: 400,
+			Reason: "cbor does not support stream parsing..."}
+	case "application/smile", "application/vnd.opensearch+smile":
+		// The Smile separator is a raw 0xff byte, which a UTF-8 URL value cannot carry.
+		if source != "" {
+			return nil, errMsearchNewline
+		}
+	default:
+		return nil, &apierr.Error{Type: "illegal_state_exception", Status: 500,
+			Reason: "Unknown value for source_content_type [" + contentType + "]"}
+	}
+	query.Del("source")
+	query.Del("source_content_type")
+	return []byte(source), nil
+}
+
 func msearchTemplateObjectError(column int, token string) *apierr.Error {
 	return &apierr.Error{Type: "x_content_parse_exception", Status: 400,
 		Reason: fmt.Sprintf("[1:%d] [search_template] Expected START_OBJECT but was: %s", column, token)}
@@ -255,10 +302,6 @@ type msearchItem struct {
 // body or a rest_total_hits_as_int it refuses fails the whole request, and so
 // does reaching a last line with no newline.
 func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, *apierr.Error) {
-	if len(raw) == 0 {
-		return nil, &apierr.Error{Type: "parse_exception", Status: 400,
-			Reason: "request body or source parameter is required"}
-	}
 	lines := strings.Split(strings.TrimPrefix(string(raw), "\n"), "\n")
 	// what follows the last newline is a line with no newline, unless empty
 	unfinished := lines[len(lines)-1] != ""
@@ -379,6 +422,11 @@ func (s *Server) handleMsearch(w http.ResponseWriter, r *http.Request, pathIndex
 		return
 	}
 	q := r.URL.Query()
+	raw, apiErr := msearchBody(raw, q)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	pairs, apiErr := parseMsearchItems(q, raw, false)
 	if apiErr != nil {
 		writeError(w, apiErr)
@@ -390,7 +438,7 @@ func (s *Server) handleMsearch(w http.ResponseWriter, r *http.Request, pathIndex
 			return
 		}
 	}
-	if apiErr := unknownParams(r, msearchURLParams); apiErr != nil {
+	if apiErr := unknownQueryParams(r.URL.Path, q, msearchURLParams); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}

@@ -4059,6 +4059,43 @@ def _msearch_raw(client, payload, path="/_msearch", **params):
     return client.post(path, content=payload.encode(), headers=ND, params=params or None)
 
 
+@pytest.mark.parametrize("endpoint,body", [
+    ("_msearch", {"size": 0}),
+    ("_msearch/template", {"source": {"size": 0}}),
+])
+@pytest.mark.parametrize("content_type", ["application/json", "application/json ; charset=UTF-8", "application/x-ndjson"])
+def test_msearch_reads_url_source(client, corpus, endpoint, body, content_type):
+    payload = "{}\n" + json.dumps(body) + "\n"
+    r = client.get(f"/{corpus}/{endpoint}", params={"source": payload, "source_content_type": content_type})
+    item, = _ok(r)["responses"]
+    assert item["status"] == 200
+    assert item["hits"]["total"] == {"value": len(DOCS), "relation": "eq"}
+    assert item["hits"]["hits"] == []
+
+
+@pytest.mark.parametrize("content_type,etype,status,reason", [
+    (None, "illegal_state_exception", 500, "source and source_content_type parameters are required"),
+    ("", "illegal_argument_exception", 400, "invalid Content-Type header []"),
+    ("text/plain", "illegal_state_exception", 500, "Unknown value for source_content_type [text/plain]"),
+])
+def test_msearch_checks_url_source_content_type(client, content_type, etype, status, reason):
+    params = {"source": '{}\n{"size":0}\n'}
+    if content_type is not None:
+        params["source_content_type"] = content_type
+    assert _err(client.get("/_msearch", params=params), status, etype)["reason"] == reason
+
+
+def test_msearch_empty_url_source_has_no_requests(client):
+    r = client.get("/_msearch", params={"source": "", "source_content_type": "application/json"})
+    assert _err(r, 400, "action_request_validation_exception")["reason"] == "Validation Failed: 1: no requests added;"
+
+
+def test_msearch_with_body_rejects_unused_url_source(client):
+    r = _msearch_raw(client, '{}\n{"size":0}\n', source="ignored", source_content_type="application/json")
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "request [/_msearch] contains unrecognized parameters: [source], [source_content_type]"
+
+
 @pytest.mark.parametrize("body", [{}, {"params": {}}])
 def test_msearch_template_object_without_script_rejects_batch(client, body):
     payload = '{}\n{"source":{"size":0}}\n{}\n' + json.dumps(body) + "\n"

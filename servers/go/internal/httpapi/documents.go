@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,8 +42,12 @@ func (s *Server) resolveOrCreateWriteTarget(name string) (*model.Index, *apierr.
 }
 
 func unknownParams(r *http.Request, allowed map[string]bool) *apierr.Error {
+	return unknownQueryParams(r.URL.Path, r.URL.Query(), allowed)
+}
+
+func unknownQueryParams(path string, query url.Values, allowed map[string]bool) *apierr.Error {
 	var bad []string
-	for k := range r.URL.Query() {
+	for k := range query {
 		if !allowed[k] {
 			bad = append(bad, k)
 		}
@@ -51,7 +56,7 @@ func unknownParams(r *http.Request, allowed map[string]bool) *apierr.Error {
 		return nil
 	}
 	return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-		Reason: unrecognizedParamsReason(r.URL.Path, bad, allowed)}
+		Reason: unrecognizedParamsReason(path, bad, allowed)}
 }
 
 func refreshValue(r *http.Request) (string, *apierr.Error) {

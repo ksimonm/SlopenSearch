@@ -223,12 +223,18 @@ func (s *Server) handleMsearchTemplate(w http.ResponseWriter, r *http.Request, p
 		writeError(w, apiErr)
 		return
 	}
-	pairs, apiErr := parseMsearchItems(r.URL.Query(), raw, true)
+	query := r.URL.Query()
+	raw, apiErr := msearchBody(raw, query)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}
-	if apiErr := unknownParams(r, msearchTemplateURLParams); apiErr != nil {
+	pairs, apiErr := parseMsearchItems(query, raw, true)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if apiErr := unknownQueryParams(r.URL.Path, query, msearchTemplateURLParams); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}

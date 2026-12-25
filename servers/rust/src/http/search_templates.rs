@@ -4,6 +4,7 @@ use crate::http::Req;
 use crate::mustache::{render_source, MustacheError};
 use axum::response::Response;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::fmt::Write;
 
 fn mustache_script_error(src: &str, e: &MustacheError) -> ApiError {
@@ -362,6 +363,47 @@ fn err_msearch_newline() -> ApiError {
     ApiError::bad("The msearch request must be terminated by a newline [\n]")
 }
 
+fn msearch_url_source(req: &Req) -> Result<&str, ApiError> {
+    let source = req.param("source").ok_or_else(|| {
+        ApiError::new("parse_exception", "request body or source parameter is required", 400)
+    })?;
+    let content_type = req.param("source_content_type").ok_or_else(|| {
+        ApiError::new("illegal_state_exception", "source and source_content_type parameters are required", 500)
+    })?;
+    let media_type = content_type
+        .split_once(';')
+        .map_or(content_type, |(media_type, _)| media_type.trim_end_matches([' ', '\t']));
+    let valid_media_type = media_type.split_once('/').is_some_and(|(category, subtype)| {
+        !category.is_empty() && !subtype.is_empty() && !subtype.contains('/')
+    });
+    if !valid_media_type || media_type.trim() != media_type {
+        return Err(ApiError::bad(&format!("invalid Content-Type header [{content_type}]")));
+    }
+    match media_type.to_ascii_lowercase().as_str() {
+        "application/json" | "application/x-ndjson" | "application/*"
+        | "application/vnd.opensearch+json" | "application/vnd.opensearch+x-ndjson" => Ok(source),
+        "application/yaml" | "application/vnd.opensearch+yaml" => Err(ApiError::new(
+            "unsupported_operation_exception", "yaml does not support stream parsing...", 500,
+        )),
+        "application/cbor" | "application/vnd.opensearch+cbor" => Err(ApiError::new(
+            "x_content_parse_exception", "cbor does not support stream parsing...", 400,
+        )),
+        // A UTF-8 URL value cannot carry Smile's raw 0xff separator.
+        "application/smile" | "application/vnd.opensearch+smile" => {
+            if source.is_empty() {
+                Ok(source)
+            } else {
+                Err(err_msearch_newline())
+            }
+        }
+        _ => Err(ApiError::new(
+            "illegal_state_exception",
+            &format!("Unknown value for source_content_type [{content_type}]"),
+            500,
+        )),
+    }
+}
+
 fn msearch_template_object_error(column: usize, token: &str) -> ApiError {
     ApiError::new(
         "x_content_parse_exception",
@@ -377,9 +419,6 @@ fn msearch_template_object_error(column: usize, token: &str) -> ApiError {
 /// rest_total_hits_as_int it refuses fails the whole request, and so does
 /// reaching a last line with no newline.
 fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<MsearchItem>, ApiError> {
-    if raw.is_empty() {
-        return Err(ApiError::new("parse_exception", "request body or source parameter is required", 400));
-    }
     let mut lines: Vec<&str> = raw.strip_prefix('\n').unwrap_or(raw).split('\n').collect();
     // what follows the last newline is a line with no newline, unless empty
     let unfinished = lines.last().is_some_and(|l| !l.is_empty());
@@ -629,7 +668,15 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
     if let Err(e) = check_msearch_url(req, template) {
         return err_response(e);
     }
-    let raw = String::from_utf8_lossy(&req.body).to_string();
+    let source_in_url = req.body.is_empty();
+    let raw = if source_in_url {
+        match msearch_url_source(req) {
+            Ok(source) => Cow::Borrowed(source),
+            Err(e) => return err_response(e),
+        }
+    } else {
+        String::from_utf8_lossy(&req.body)
+    };
     let items = match parse_msearch_items(req, &raw, template) {
         Ok(items) => items,
         Err(e) => return err_response(e),
@@ -640,7 +687,19 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
         }
     }
     let url_params = if template { MSEARCH_TEMPLATE_URL_PARAMS } else { MSEARCH_URL_PARAMS };
-    if let Some(e) = crate::errors::unknown_params(&req.path, &req.query, url_params) {
+    let remaining_query;
+    let query = if source_in_url {
+        remaining_query = req
+            .query
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "source" | "source_content_type"))
+            .cloned()
+            .collect::<Vec<_>>();
+        remaining_query.as_slice()
+    } else {
+        &req.query
+    };
+    if let Some(e) = crate::errors::unknown_params(&req.path, query, url_params) {
         return err_response(e);
     }
     if items.is_empty() {
