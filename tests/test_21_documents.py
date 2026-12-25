@@ -1115,6 +1115,21 @@ def test_mget_empty_ids_without_path_index_reports_no_documents(client):
     assert r.json()["error"]["reason"] == "Validation Failed: 1: no documents to get;"
 
 
+@pytest.mark.parametrize("body,reason", [
+    ({"docs": [{}]}, "Validation Failed: 1: index is missing for doc 0;2: id is missing for doc 0;"),
+    (
+        {"docs": [{}, {"_index": "idx"}]},
+        "Validation Failed: 1: index is missing for doc 0;2: id is missing for doc 0;3: id is missing for doc 1;",
+    ),
+    ({"ids": ["1", "2"]}, "Validation Failed: 1: index is missing for doc 0;2: index is missing for doc 1;"),
+])
+def test_mget_accumulates_all_missing_index_and_id_errors(client, body, reason):
+    r = client.post("/_mget", json=body)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "action_request_validation_exception"
+    assert r.json()["error"]["reason"] == reason
+
+
 def test_mget_missing_index_in_path_returns_per_doc_error(client):
     name = _uniq("slopensearch-missing")
     r = client.post(f"/{name}/_mget", json={"ids": ["1"]})

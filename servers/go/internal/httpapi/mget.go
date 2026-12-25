@@ -79,12 +79,7 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 	var entries []map[string]any
 	if raw, ok := body["docs"]; ok {
 		arr, _ := raw.([]any)
-		if len(arr) == 0 {
-			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-				Reason: "Validation Failed: 1: no documents to get;"})
-			return
-		}
-		for i, e := range arr {
+		for _, e := range arr {
 			m, ok := e.(map[string]any)
 			if !ok {
 				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
@@ -104,11 +99,6 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 					return
 				}
 			}
-			if m["_id"] == nil {
-				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-					Reason: fmt.Sprintf("Validation Failed: 1: id is missing for doc %d;", i)})
-				return
-			}
 			if spec, ok := m["_source"].(map[string]any); ok {
 				includes, excludes, _ := sourceSpecFromValue(spec)
 				if err := validateMgetSourceFilters(includes, excludes); err != nil {
@@ -116,27 +106,10 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 					return
 				}
 			}
-			if pathIndex == "" {
-				if _, ok := m["_index"]; !ok {
-					writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-						Reason: fmt.Sprintf("Validation Failed: 1: index is missing for doc %d;", i)})
-					return
-				}
-			}
 			entries = append(entries, m)
 		}
 	} else if raw, ok := body["ids"]; ok {
 		arr, _ := raw.([]any)
-		if len(arr) == 0 {
-			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-				Reason: "Validation Failed: 1: no documents to get;"})
-			return
-		}
-		if pathIndex == "" {
-			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-				Reason: "Validation Failed: 1: index is missing for doc 0;"})
-			return
-		}
 		for _, e := range arr {
 			id, ok := jsonv.ScalarString(e)
 			if !ok {
@@ -146,9 +119,29 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 			}
 			entries = append(entries, map[string]any{"_id": id})
 		}
-	} else {
+	}
+	if len(entries) == 0 {
 		writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 			Reason: "Validation Failed: 1: no documents to get;"})
+		return
+	}
+	var validationErrs []string
+	for i, m := range entries {
+		if pathIndex == "" && m["_index"] == nil {
+			validationErrs = append(validationErrs, fmt.Sprintf("index is missing for doc %d", i))
+		}
+		if m["_id"] == nil {
+			validationErrs = append(validationErrs, fmt.Sprintf("id is missing for doc %d", i))
+		}
+	}
+	if len(validationErrs) > 0 {
+		var sb strings.Builder
+		sb.WriteString("Validation Failed: ")
+		for idxErr, msg := range validationErrs {
+			fmt.Fprintf(&sb, "%d: %s;", idxErr+1, msg)
+		}
+		writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
+			Reason: sb.String()})
 		return
 	}
 	urlOmit := params.Get("_source") == "false"

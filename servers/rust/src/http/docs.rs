@@ -1989,6 +1989,7 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
         ));
     }
     let path_idx = if name.is_empty() { None } else { Some(name) };
+    let mut validation_errs: Vec<String> = Vec::new();
     for (i, d) in docs_spec.iter_mut().enumerate() {
         let Some(obj) = d.as_object() else {
             return err_response(ApiError::new(
@@ -2017,29 +2018,32 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 }
             }
         }
-        if d.get("_id").is_none_or(Value::is_null) {
-            return err_response(ApiError::new(
-                "action_request_validation_exception",
-                &format!("Validation Failed: 1: id is missing for doc {};", i),
-                400,
-            ));
-        }
         if let Some(spec) = d.get("_source").filter(|spec| spec.is_object()) {
             if let Some(error) = mget_source_filter_error(spec) {
                 return err_response(error);
             }
         }
-        if d.get("_index").is_none() {
+        if d.get("_index").is_none_or(Value::is_null) {
             if let Some(pi) = path_idx {
                 d.as_object_mut().unwrap().insert("_index".to_string(), json!(pi));
             } else {
-                return err_response(ApiError::new(
-                    "action_request_validation_exception",
-                    &format!("Validation Failed: 1: index is missing for doc {};", i),
-                    400,
-                ));
+                validation_errs.push(format!("index is missing for doc {}", i));
             }
         }
+        if d.get("_id").is_none_or(Value::is_null) {
+            validation_errs.push(format!("id is missing for doc {}", i));
+        }
+    }
+    if !validation_errs.is_empty() {
+        let mut reason = String::from("Validation Failed: ");
+        for (idx_err, msg) in validation_errs.iter().enumerate() {
+            reason.push_str(&format!("{}: {};", idx_err + 1, msg));
+        }
+        return err_response(ApiError::new(
+            "action_request_validation_exception",
+            &reason,
+            400,
+        ));
     }
     let url_source = (req.param("_source") != Some("false")).then_some(url_source_spec);
     let url_source_explicit = ["_source", "_source_includes", "_source_excludes"]
