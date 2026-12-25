@@ -3231,3 +3231,25 @@ def test_index_admin_validates_query_params(client, pfx, method, suffix, params,
     assert r.status_code == 400, r.text
     assert _err(r) == "illegal_argument_exception"
     assert _reason(r) == reason
+
+
+@pytest.mark.parametrize("path", ["/_stats", "/_segments", "/_recovery", "/_shard_stores"])
+def test_index_inspection_endpoints_reject_post(client, path):
+    r = client.post(path)
+    assert r.status_code == 405, r.text
+    assert r.json()["error"] == (
+        f"Incorrect HTTP method for uri [{path}] and method [POST], allowed: [GET]"
+    )
+
+
+@pytest.mark.parametrize("path,param", [
+    ("/_stats", "include_segment_file_sizes"),
+    ("/_segments", "verbose"),
+    ("/_recovery", "detailed"),
+    ("/_recovery", "active_only"),
+])
+def test_index_inspection_endpoints_validate_bool_params(client, path, param):
+    r = client.get(path, params={param: "bogus"})
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == "Failed to parse value [bogus] as only [true] or [false] are allowed."

@@ -227,6 +227,13 @@ func (s *Server) indexMetrics(idx *model.Index, requested map[string]bool) map[s
 }
 
 func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, metrics string) {
+	q := r.URL.Query()
+	for _, k := range []string{"include_segment_file_sizes", "include_unloaded_segments", "forbid_closed_indices"} {
+		if _, err := paramAsBoolean(q, k, false); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
 	defer s.lockAllIndicesRead()()
 	var requested map[string]bool
 	if metrics != "" && strings.TrimSpace(metrics) != "_all" {
@@ -405,6 +412,10 @@ func mergeMetrics(dst, src map[string]any) {
 // --------------------------------------------------------------- segments
 
 func (s *Server) handleSegmentsAPI(w http.ResponseWriter, r *http.Request, spec string) {
+	if _, err := paramAsBoolean(r.URL.Query(), "verbose", false); err != nil {
+		writeError(w, err)
+		return
+	}
 	defer s.lockAllIndicesRead()()
 	o, optErr := s.parseResolveParams(r, specOpts{})
 	if optErr != nil {
@@ -462,8 +473,18 @@ func (s *Server) handleSegmentsAPI(w http.ResponseWriter, r *http.Request, spec 
 // --------------------------------------------------------------- recovery
 
 func (s *Server) handleRecoveryAPI(w http.ResponseWriter, r *http.Request, spec string) {
+	q := r.URL.Query()
+	activeOnly, err := paramAsBoolean(q, "active_only", false)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if _, err := paramAsBoolean(q, "detailed", false); err != nil {
+		writeError(w, err)
+		return
+	}
 	defer s.lockAllIndicesRead()()
-	if paramBool(r, "active_only") {
+	if activeOnly {
 		writeJSON(w, 200, map[string]any{})
 		return
 	}

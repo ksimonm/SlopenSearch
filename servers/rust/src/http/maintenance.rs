@@ -253,6 +253,15 @@ pub(crate) fn merge_metrics(dst: &mut Map<String, Value>, src: &Map<String, Valu
 }
 
 pub fn handle_stats_api(store: &mut Store, req: &Req, spec: &str, metrics: &str) -> Response {
+    for k in [
+        "include_segment_file_sizes",
+        "include_unloaded_segments",
+        "forbid_closed_indices",
+    ] {
+        if let Err(e) = crate::http::shared::param_as_boolean(req, k, false) {
+            return err_response(e);
+        }
+    }
     let mut requested: Option<Vec<String>> = None;
     if !metrics.is_empty() && metrics.trim() != "_all" {
         if metrics.split(',').any(|m| m.trim() == "_all") {
@@ -404,6 +413,9 @@ pub fn handle_stats_api(store: &mut Store, req: &Req, spec: &str, metrics: &str)
 // --------------------------------------------------------------- segments
 
 pub fn handle_segments_api(store: &mut Store, req: &Req, spec: &str) -> Response {
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "verbose", false) {
+        return err_response(e);
+    }
     let o = match parse_resolve_params(req, ResolveOpts2::default()) {
         Ok(o) => o,
         Err(e) => return err_response(e),
@@ -457,7 +469,14 @@ pub fn handle_segments_api(store: &mut Store, req: &Req, spec: &str) -> Response
 // --------------------------------------------------------------- recovery
 
 pub fn handle_recovery_api(store: &mut Store, req: &Req, spec: &str) -> Response {
-    if req.bool_param("active_only") {
+    let active_only = match crate::http::shared::param_as_boolean(req, "active_only", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "detailed", false) {
+        return err_response(e);
+    }
+    if active_only {
         return json_response(200, json!({}));
     }
     let o = match parse_resolve_params(req, ResolveOpts2::default()) {

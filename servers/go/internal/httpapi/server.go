@@ -641,8 +641,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleMget(w, r, "")
 		return
 	case "_stats":
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w, r, "GET", "HEAD")
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
 			return
 		}
 		metrics := ""
@@ -652,12 +652,24 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleStatsAPI(w, r, "*", metrics)
 		return
 	case "_segments":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
 		s.handleSegmentsAPI(w, r, "*")
 		return
 	case "_recovery":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
 		s.handleRecoveryAPI(w, r, "*")
 		return
 	case "_shard_stores":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
 		s.handleShardStoresAPI(w, r, "*")
 		return
 	case "_dangling":
@@ -861,16 +873,28 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			}
 			writeNoHandler(w, r)
 		case "_stats":
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				methodNotAllowed(w, r, "GET", "HEAD")
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, r, "GET")
 				return
 			}
 			s.handleStatsAPI(w, r, index, "")
 		case "_segments":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, r, "GET")
+				return
+			}
 			s.handleSegmentsAPI(w, r, index)
 		case "_recovery":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, r, "GET")
+				return
+			}
 			s.handleRecoveryAPI(w, r, index)
 		case "_shard_stores":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, r, "GET")
+				return
+			}
 			s.handleShardStoresAPI(w, r, index)
 		case "_rollover":
 			s.handleRollover(w, r, index, "")
@@ -971,8 +995,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			}
 			s.getSettingsAPI(w, r, index, segs[2])
 		case "_stats":
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				methodNotAllowed(w, r, "GET", "HEAD")
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, r, "GET")
 				return
 			}
 			s.handleStatsAPI(w, r, index, segs[2])

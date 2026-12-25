@@ -775,15 +775,30 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             return no_handler(&req.method, &req.path);
         }
         "_stats" => {
-            if req.method != "GET" && req.method != "HEAD" {
-                return method_not_allowed(req, &["GET", "HEAD"]);
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
             }
             let metrics = segs[1..].join(",");
             return maintenance::handle_stats_api(store, req, "*", &metrics);
         }
-        "_segments" => return maintenance::handle_segments_api(store, req, "*"),
-        "_recovery" => return maintenance::handle_recovery_api(store, req, "*"),
-        "_shard_stores" => return maintenance::handle_shard_stores_api(store, req, "*"),
+        "_segments" => {
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
+            return maintenance::handle_segments_api(store, req, "*");
+        }
+        "_recovery" => {
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
+            return maintenance::handle_recovery_api(store, req, "*");
+        }
+        "_shard_stores" => {
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
+            return maintenance::handle_shard_stores_api(store, req, "*");
+        }
         "_dangling" => {
             return json_response(
                 200,
@@ -911,14 +926,29 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
                 no_handler(&req.method, &req.path)
             }
             "_stats" => {
-                if req.method != "GET" && req.method != "HEAD" {
-                    return method_not_allowed(req, &["GET", "HEAD"]);
+                if req.method != "GET" {
+                    return method_not_allowed(req, &["GET"]);
                 }
                 maintenance::handle_stats_api(store, req, index, "")
             }
-            "_segments" => maintenance::handle_segments_api(store, req, index),
-            "_recovery" => maintenance::handle_recovery_api(store, req, index),
-            "_shard_stores" => maintenance::handle_shard_stores_api(store, req, index),
+            "_segments" => {
+                if req.method != "GET" {
+                    return method_not_allowed(req, &["GET"]);
+                }
+                maintenance::handle_segments_api(store, req, index)
+            }
+            "_recovery" => {
+                if req.method != "GET" {
+                    return method_not_allowed(req, &["GET"]);
+                }
+                maintenance::handle_recovery_api(store, req, index)
+            }
+            "_shard_stores" => {
+                if req.method != "GET" {
+                    return method_not_allowed(req, &["GET"]);
+                }
+                maintenance::handle_shard_stores_api(store, req, index)
+            }
             "_rollover" => rollover::handle_rollover(store, req, index, ""),
             "_close" => admin::handle_close_open(store, req, index, true),
             "_open" => admin::handle_close_open(store, req, index, false),
@@ -987,8 +1017,8 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
                 admin::get_settings_api(store, req, index, &segs[2])
             }
             "_stats" => {
-                if req.method != "GET" && req.method != "HEAD" {
-                    return method_not_allowed(req, &["GET", "HEAD"]);
+                if req.method != "GET" {
+                    return method_not_allowed(req, &["GET"]);
                 }
                 maintenance::handle_stats_api(store, req, index, &segs[2])
             }
