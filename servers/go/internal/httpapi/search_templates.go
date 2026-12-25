@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -221,6 +222,21 @@ func (s *Server) handleMsearchTemplate(w http.ResponseWriter, r *http.Request, p
 	}
 	if len(pairs) == 0 {
 		writeError(w, errNoMsearchRequests)
+		return
+	}
+	emptyTemplates := 0
+	for _, pair := range pairs {
+		if pair.emptyTemplate {
+			emptyTemplates++
+		}
+	}
+	if emptyTemplates > 0 {
+		var reason strings.Builder
+		reason.WriteString("Validation Failed: ")
+		for n := 1; n <= emptyTemplates; n++ {
+			fmt.Fprintf(&reason, "%d: template is missing;", n)
+		}
+		writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400, Reason: reason.String()})
 		return
 	}
 	responses := []any{}

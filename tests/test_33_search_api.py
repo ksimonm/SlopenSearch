@@ -4029,6 +4029,25 @@ def test_msearch_template_object_without_script_rejects_batch(client, body):
     assert err["reason"] == "Malformed search template"
 
 
+@pytest.mark.parametrize("field", ["source", "inline", "template", "id"])
+def test_msearch_template_empty_script_rejects_batch(client, field):
+    r = _msearch(client, [{}, {"source": {"size": 0}}, {}, {field: ""}], path="/_msearch/template")
+    err = _err(r, 400, "action_request_validation_exception")
+    assert err["reason"] == "Validation Failed: 1: template is missing;"
+
+
+def test_msearch_template_reports_each_empty_script(client):
+    r = _msearch(client, [{}, {"source": ""}, {}, {"id": ""}], path="/_msearch/template")
+    err = _err(r, 400, "action_request_validation_exception")
+    assert err["reason"] == "Validation Failed: 1: template is missing;2: template is missing;"
+
+
+def test_msearch_template_checks_url_before_rejecting_empty_script(client):
+    r = _msearch(client, [{}, {"source": ""}], path="/_msearch/template", unexpected="1")
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "request [/_msearch/template] contains unrecognized parameter: [unexpected]"
+
+
 @pytest.mark.parametrize("path,params,payload,status,etype,reason", [
     # the URL is checked before the body is read, and its search type with the first header
     ("/_msearch", {"expand_wildcards": "foo"}, '{}\n{"size": 0}', 400, "illegal_argument_exception",

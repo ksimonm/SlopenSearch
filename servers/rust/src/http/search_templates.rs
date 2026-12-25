@@ -4,6 +4,7 @@ use crate::http::Req;
 use crate::mustache::{render_source, MustacheError};
 use axum::response::Response;
 use serde_json::{json, Value};
+use std::fmt::Write;
 
 fn mustache_script_error(src: &str, e: &MustacheError) -> ApiError {
     crate::scripting::mustache_error(src, e, &[])
@@ -351,6 +352,7 @@ fn check_msearch_shard_params(req: &Req) -> Result<(), ApiError> {
 struct MsearchItem {
     header: MsearchHeader,
     body: Value,
+    empty_template: bool,
 }
 
 fn json_parse_error(e: serde_json::Error) -> ApiError {
@@ -405,13 +407,15 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
             break;
         }
         let body = line(i + 1, true)?;
-        if template
-            && body.is_object()
-            && ["source", "inline", "template", "id"]
-                .iter()
-                .all(|key| body.get(*key).is_none())
-        {
-            return Err(ApiError::bad("Malformed search template"));
+        let mut empty_template = false;
+        if template && body.is_object() {
+            let mut scripts = ["source", "inline", "template", "id"]
+                .into_iter()
+                .filter_map(|key| body.get(key));
+            let Some(script) = scripts.next() else {
+                return Err(ApiError::bad("Malformed search template"));
+            };
+            empty_template = script.as_str() == Some("") && scripts.next().is_none();
         }
         if !template {
             if let Some(e) = body_has_negative_param(&body) {
@@ -430,7 +434,7 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
                 }
             }
         }
-        items.push(MsearchItem { header, body });
+        items.push(MsearchItem { header, body, empty_template });
     }
     Ok(items)
 }
@@ -619,8 +623,18 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
     if items.is_empty() {
         return err_response(ApiError::validation("Validation Failed: 1: no requests added;"));
     }
+    if template {
+        let empty_templates = items.iter().filter(|item| item.empty_template).count();
+        if empty_templates > 0 {
+            let mut reason = String::from("Validation Failed: ");
+            for n in 1..=empty_templates {
+                let _ = write!(reason, "{n}: template is missing;");
+            }
+            return err_response(ApiError::validation(&reason));
+        }
+    }
     let mut responses: Vec<Value> = Vec::new();
-    for MsearchItem { header: h, mut body } in items {
+    for MsearchItem { header: h, mut body, .. } in items {
         if template {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
             let source = match template_source(store, &body) {

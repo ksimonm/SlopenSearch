@@ -238,8 +238,9 @@ var errMsearchNewline = &apierr.Error{Type: "illegal_argument_exception", Status
 
 // msearchItem is one header and body of an msearch request.
 type msearchItem struct {
-	header msearchHeader
-	body   map[string]any
+	header        msearchHeader
+	body          map[string]any
+	emptyTemplate bool
 }
 
 // parseMsearchItems reads the body of an msearch request (an _msearch/template
@@ -299,14 +300,21 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 			return nil, apiErr
 		}
 		body, _ := bv.(map[string]any)
+		item := msearchItem{header: h, body: body}
 		if template && body != nil {
-			_, hasSource := body["source"]
-			_, hasInline := body["inline"]
-			_, hasTemplate := body["template"]
-			_, hasID := body["id"]
-			if !hasSource && !hasInline && !hasTemplate && !hasID {
+			scriptFields := 0
+			emptyScript := false
+			for _, key := range [...]string{"source", "inline", "template", "id"} {
+				if value, exists := body[key]; exists {
+					scriptFields++
+					text, isString := value.(string)
+					emptyScript = isString && text == ""
+				}
+			}
+			if scriptFields == 0 {
 				return nil, apierr.BadRequest("Malformed search template")
 			}
+			item.emptyTemplate = scriptFields == 1 && emptyScript
 		}
 		if !template {
 			if f, ok := body["from"]; ok {
@@ -326,7 +334,7 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 				return nil, apierr.BadRequest(fmt.Sprintf("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got %d", int64(n)))
 			}
 		}
-		items = append(items, msearchItem{header: h, body: body})
+		items = append(items, item)
 	}
 	return items, nil
 }
