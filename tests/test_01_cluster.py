@@ -1469,6 +1469,27 @@ def test_nodes_stats_bad_metric_400(client, path, reason):
     assert _err_reason(r) == reason
 
 
+@pytest.mark.parametrize("path,params,reason", [
+    ("/_nodes", {"flat_settings": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("/_nodes", {"timeout": "-2s"},
+     "failed to parse setting [NodesInfoRequest.timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ("/_nodes", {"timeout": "1"},
+     "failed to parse setting [NodesInfoRequest.timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("/_nodes/stats", {"include_segment_file_sizes": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("/_nodes/stats", {"timeout": "-2s"},
+     "failed to parse setting [NodesStatsRequest.timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ("/_nodes/stats", {"timeout": "1"},
+     "failed to parse setting [NodesStatsRequest.timeout] with value [1] as a time value: unit is missing or unrecognized"),
+])
+def test_nodes_validates_query_params(client, path, params, reason):
+    r = client.get(path, params=params)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+
+
 def test_nodes_stats_level_indices(client, env):
     r = client.get("/_nodes/stats/indices/docs", params={
         "level": "indices", "filter_path": f"nodes.*.indices.indices.{env['green']}.docs"})

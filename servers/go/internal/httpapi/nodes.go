@@ -12,6 +12,7 @@ import (
 	"slopensearch/internal/cluster"
 	"slopensearch/internal/ingest"
 	"slopensearch/internal/model"
+	"slopensearch/internal/search"
 	"slopensearch/internal/wildcard"
 )
 
@@ -331,6 +332,17 @@ func (s *Server) writeNodeInfo(w http.ResponseWriter, r *http.Request, selector,
 		methodNotAllowed(w, r, "GET")
 		return
 	}
+	q := r.URL.Query()
+	if _, apiErr := paramAsBoolean(q, "flat_settings", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "NodesInfoRequest.timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
 	snap := s.clusterSnapshot()
 	selected := cluster.SelectNodes(snap.Nodes, snap.Local.ID, snap.ManagerID, selector)
 	if len(selected) == 0 {
@@ -408,6 +420,17 @@ func (s *Server) writeNodeInfo(w http.ResponseWriter, r *http.Request, selector,
 }
 
 func (s *Server) handleNodeStats(w http.ResponseWriter, r *http.Request, selector, metric, indexMetric string) {
+	q := r.URL.Query()
+	if _, apiErr := paramAsBoolean(q, "include_segment_file_sizes", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "NodesStatsRequest.timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
 	if selector != "" && !nodesSelectorMatches(selector) {
 		writeJSON(w, 200, emptyNodesResponse())
 		return

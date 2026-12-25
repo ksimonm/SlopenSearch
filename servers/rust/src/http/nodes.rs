@@ -392,6 +392,14 @@ fn write_node_info(req: &Req, selector: &str, metric: &str) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "flat_settings", false) {
+        return err_response(e);
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "NodesInfoRequest.timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     let snap = crate::cluster::snapshot();
     let selected = crate::cluster::select_nodes(&snap.nodes, &snap.local.id, &snap.manager_id, selector);
     if selected.is_empty() {
@@ -511,6 +519,14 @@ fn handle_node_stats(
     metric: &str,
     index_metric: &str,
 ) -> Response {
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "include_segment_file_sizes", false) {
+        return err_response(e);
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "NodesStatsRequest.timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     if !selector.is_empty() && !nodes_selector_matches(selector) {
         return json_response(200, empty_nodes_response());
     }
