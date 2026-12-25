@@ -2838,6 +2838,11 @@ def test_search_template_inline_object(client, corpus):
     assert res["hits"]["total"] == {"value": 2, "relation": "eq"}
 
 
+def test_search_template_legacy_source_alias(client, corpus):
+    body = {"template": '{"query":{"term":{"tag":"{{tag}}"}}}', "params": {"tag": "a"}}
+    assert set(_ids(_ok(client.post(f"/{corpus}/_search/template", json=body)))) == {"1", "3"}
+
+
 def test_search_template_tojson(client, corpus):
     r = client.post(f"/{corpus}/_search/template", json={
         "source": '{"query":{"terms":{"tag":{{#toJson}}tags{{/toJson}}}}}', "params": {"tags": ["a", "c"]}})
@@ -2886,6 +2891,11 @@ def test_render_template_inline(client):
         "source": {"query": {"term": {"tag": "{{t}}"}}, "size": "{{s}}"}, "params": {"t": "a", "s": 1}})
     # numbers substituted into a quoted placeholder stay strings
     assert _ok(r) == {"template_output": {"query": {"term": {"tag": "a"}}, "size": "1"}}
+
+
+def test_render_template_legacy_source_alias(client):
+    r = client.post("/_render/template", json={"template": {"tag": "{{tag}}"}, "params": {"tag": "a"}})
+    assert _ok(r) == {"template_output": {"tag": "a"}}
 
 
 def test_render_template_functions(client):
@@ -3619,6 +3629,13 @@ def test_msearch_template_header_index_options(client, corpus):
     assert res["responses"][1]["error"]["type"] == "index_not_found_exception"
     assert res["responses"][2]["status"] == 200
     assert res["responses"][2]["hits"]["total"]["value"] == 0
+
+
+def test_msearch_template_legacy_source_alias(client, corpus):
+    body = {"template": {"query": {"term": {"tag": "{{tag}}"}}}, "params": {"tag": "a"}}
+    item, = _ok(_msearch(client, [{"index": corpus}, body], path="/_msearch/template"))["responses"]
+    assert item["status"] == 200
+    assert set(_ids(item)) == {"1", "3"}
 
 
 def test_msearch_template_header_bad_index_option_fails_the_request(client, corpus):

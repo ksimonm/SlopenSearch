@@ -18,12 +18,15 @@ import (
 )
 
 // resolveTemplate finds the template text of a render / search template
-// request: an inline source (which wins), the legacy "inline" key or a
-// stored script id.
+// request: an inline source under "source", "inline", or "template", or a stored
+// script id.
 func (s *Server) resolveTemplate(body map[string]any) (text string, rendered bool, err *apierr.Error) {
 	source, hasSource := body["source"]
 	if !hasSource {
 		source, hasSource = body["inline"]
+	}
+	if !hasSource {
+		source, hasSource = body["template"]
 	}
 	if hasSource {
 		text, ok := mustache.TemplateText(source)
@@ -82,7 +85,7 @@ func (s *Server) renderTemplateText(body map[string]any) (string, *apierr.Error)
 	return out, nil
 }
 
-var searchTemplateKeys = map[string]bool{"source": true, "inline": true, "id": true, "params": true,
+var searchTemplateKeys = map[string]bool{"source": true, "inline": true, "template": true, "id": true, "params": true,
 	"explain": true, "profile": true, "file": true}
 
 // renderTemplateBody renders a search template into a search request body.

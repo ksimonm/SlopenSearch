@@ -3,7 +3,7 @@ use crate::model::Store;
 use crate::http::Req;
 use crate::mustache::{render_source, MustacheError};
 use axum::response::Response;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::fmt::Write;
 
 fn mustache_script_error(src: &str, e: &MustacheError) -> ApiError {
@@ -38,6 +38,12 @@ fn stored_template_source(store: &Store, id: &str) -> Result<Value, ApiError> {
     Ok(script.get("source").cloned().unwrap_or(Value::Null))
 }
 
+fn inline_template_source(body: &Map<String, Value>) -> Option<&Value> {
+    body.get("source")
+        .or_else(|| body.get("inline"))
+        .or_else(|| body.get("template"))
+}
+
 pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Response {
     if req.method != "POST" {
         return crate::http::method_not_allowed(req, &["POST"]);
@@ -47,7 +53,7 @@ pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Res
         Err(e) => return err_response(e),
     };
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-    let inline = body.get("source").or_else(|| body.get("inline")).cloned();
+    let inline = inline_template_source(&body).cloned();
     let body_id = body.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
     let sid = path_id.map(|s| s.to_string()).or(body_id);
     let source = match inline {
@@ -82,10 +88,7 @@ fn template_source(
     store: &Store,
     body: &Value,
 ) -> Result<Value, ApiError> {
-    if let Some(src) = body.get("source") {
-        return Ok(src.clone());
-    }
-    if let Some(src) = body.get("inline") {
+    if let Some(src) = body.as_object().and_then(inline_template_source) {
         return Ok(src.clone());
     }
     if let Some(id) = body.get("id").and_then(|v| v.as_str()) {
@@ -475,7 +478,7 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
         Ok(b) => Value::Object(b),
         Err(e) => return err_response(e),
     };
-    let allowed = ["source", "inline", "id", "params", "explain", "profile"];
+    let allowed = ["source", "inline", "template", "id", "params", "explain", "profile"];
     if let Some(m) = body.as_object() {
         for k in m.keys() {
             if !allowed.contains(&k.as_str()) {
