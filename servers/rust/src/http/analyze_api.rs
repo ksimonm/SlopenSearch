@@ -211,6 +211,12 @@ fn analyze(idx: Option<&Index>, req: &Req) -> Result<Value, ApiError> {
     };
     let body = match serde_json::from_str::<Value>(&src) {
         Ok(Value::Object(m)) => m,
+        Ok(Value::Array(_)) => {
+            return Err(err400(
+                "x_content_parse_exception",
+                "[1:1] [analyze_request] Expected START_OBJECT but was: START_ARRAY",
+            ))
+        }
         _ => return Err(err400("parse_exception", "Failed to derive xcontent")),
     };
     let locs = top_level_locations(&src);

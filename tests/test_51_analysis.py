@@ -2000,3 +2000,11 @@ def test_stopwords_affect_match_phrase_positions(client, index_factory):
     assert _ids(client, name, {"match_phrase": {"t": "king hill"}}) == []
     assert _ids(client, name, {"match_phrase": {"t": "king of the hill"}}) == ["1"]
     assert _ids(client, name, {"match_phrase": {"t": "kings in a hill"}}) == ["1"]
+
+
+def test_analyze_rejects_array_body(client):
+    r = client.post("/_analyze", content="[]", headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    err = r.json()["error"]
+    assert err["type"] == "x_content_parse_exception"
+    assert err["reason"] == "[1:1] [analyze_request] Expected START_OBJECT but was: START_ARRAY"

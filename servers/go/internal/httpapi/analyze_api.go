@@ -401,6 +401,14 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request, name stri
 		}
 		raw = []byte(src)
 	}
+	if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
+		writeError(w, &apierr.Error{
+			Type:   "x_content_parse_exception",
+			Status: 400,
+			Reason: "[1:1] [analyze_request] Expected START_OBJECT but was: START_ARRAY",
+		})
+		return
+	}
 	var body map[string]any
 	if uerr := jsonv.Unmarshal(raw, &body); uerr != nil {
 		writeError(w, &apierr.Error{Type: "json_parse_exception", Status: 400, Reason: "Failed to parse request body: " + uerr.Error()})
