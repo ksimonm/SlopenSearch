@@ -2933,7 +2933,10 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
 
 pub fn handle_search_shards(store: &mut Store, req: &Req, name: &str) -> Response {
     if req.method != "GET" && req.method != "POST" {
-        return crate::http::method_not_allowed(req, &["GET", "POST"]);
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
+    if let Err(e) = shared::param_as_boolean(req, "local", false) {
+        return err_response(e);
     }
     let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
         Ok(o) => o,

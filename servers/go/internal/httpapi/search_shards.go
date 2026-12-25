@@ -9,7 +9,11 @@ import (
 
 func (s *Server) handleSearchShards(w http.ResponseWriter, r *http.Request, indexSpec string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		methodNotAllowed(w, r, "GET", "POST")
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
+	if _, apiErr := paramAsBoolean(r.URL.Query(), "local", false); apiErr != nil {
+		writeError(w, apiErr)
 		return
 	}
 	defer s.lockAllIndicesRead()()

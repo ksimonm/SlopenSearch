@@ -3309,6 +3309,31 @@ def test_search_shards_with_routing(client, two_shard, routing, shard):
     assert [g[0]["shard"] for g in body["shards"]] == [shard]
 
 
+@pytest.mark.parametrize("path", ["/_search_shards", "/{two_shard}/_search_shards"])
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_search_shards_wrong_method_405(client, two_shard, path, method):
+    uri = path.format(two_shard=two_shard)
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("path", ["/_search_shards", "/{two_shard}/_search_shards"])
+def test_search_shards_rejects_invalid_local(client, two_shard, path):
+    r = client.get(path.format(two_shard=two_shard), params={"local": "bogus"})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "Failed to parse value [bogus] as only [true] or [false] are allowed."
+
+
+def test_search_shards_all_indices_endpoint(client, two_shard):
+    body = _ok(client.get("/_search_shards"))
+    assert two_shard in body["indices"]
+
+
 def test_routing_param_limits_shards(client, two_shard):
     res = _s(client, two_shard, {"size": 0}, routing="b")
     assert res["_shards"]["total"] == 1 and res["hits"]["total"]["value"] == 11

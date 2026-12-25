@@ -847,6 +847,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         "_validate" if segs.len() == 2 && segs[1] == "query" => {
             return search::handle_validate_query(store, req, "");
         }
+        "_search_shards" if segs.len() == 1 => {
+            return search::handle_search_shards(store, req, "");
+        }
         _ => {}
     }
 
