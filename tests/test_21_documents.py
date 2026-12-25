@@ -1984,6 +1984,34 @@ def test_bulk_all_actions_response_shape(client, idx):
     assert list(first) == ["_index", "_id", "_version", "result", "_shards", "_seq_no", "_primary_term", "status"]
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_bulk_wrong_method_405(client, method):
+    r = client.request(method, "/_bulk")
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "PUT,POST"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [/_bulk] and method [{method}], allowed: [PUT, POST]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("params,reason", [
+    ({"timeout": "1"}, "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"timeout": "-2s"}, "failed to parse setting [timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ({"require_alias": "bogus"}, "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+])
+def test_bulk_validates_query_params(client, idx, params, reason):
+    r = client.post(
+        f"/{idx}/_bulk",
+        params=params,
+        content='{"index":{}}\n{"a":1}\n',
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == reason
+
+
 def test_bulk_items_preserve_request_order(client, idx):
     lines = []
     for i in range(30):

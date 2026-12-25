@@ -2685,7 +2685,15 @@ fn check_meta_seq(meta: &Option<Map<String, Value>>, idx: &Index, id: &str) -> O
 
 pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
     if req.method != "POST" && req.method != "PUT" {
-        return crate::http::method_not_allowed(req, &["POST", "PUT"]);
+        return crate::http::method_not_allowed(req, &["PUT", "POST"]);
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "require_alias", false) {
+        return err_response(e);
     }
     let raw = String::from_utf8_lossy(&req.body);
     if raw.is_empty() {

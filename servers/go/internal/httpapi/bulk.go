@@ -63,6 +63,21 @@ func readBulkBody(r *http.Request) ([]byte, error) {
 var lowMemBulkGate = make(chan struct{}, 1)
 
 func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex string) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		methodNotAllowed(w, r, "PUT", "POST")
+		return
+	}
+	q := r.URL.Query()
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
+	if _, apiErr := paramAsBoolean(q, "require_alias", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	budget := s.breaker.budgetBytes()
 	if budget > 0 && budget <= 128<<20 {
 		lowMemBulkGate <- struct{}{}
