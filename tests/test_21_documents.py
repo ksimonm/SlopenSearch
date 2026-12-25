@@ -1130,6 +1130,19 @@ def test_mget_accumulates_all_missing_index_and_id_errors(client, body, reason):
     assert r.json()["error"]["reason"] == reason
 
 
+@pytest.mark.parametrize("path", ["/_mget", "/{idx}/_mget"])
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_mget_rejects_disallowed_http_methods(client, idx, path, method):
+    uri = path.format(idx=idx)
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
 def test_mget_missing_index_in_path_returns_per_doc_error(client):
     name = _uniq("slopensearch-missing")
     r = client.post(f"/{name}/_mget", json={"ids": ["1"]})

@@ -1877,6 +1877,9 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
 }
 
 pub fn handle_mget(store: &mut Store, req: &Req, name: &str) -> Response {
+    if req.method != "GET" && req.method != "POST" {
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
     let realtime = match crate::http::shared::param_as_boolean(req, "realtime", true) {
         Ok(v) => v,
         Err(e) => return err_response(e),

@@ -37,7 +37,7 @@ func validateMgetSourceFilters(includes, excludes []string) *apierr.Error {
 func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex string) {
 	defer s.lockGetView(r)()
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		methodNotAllowed(w, r, "GET", "POST")
+		methodNotAllowed(w, r, "POST", "GET")
 		return
 	}
 	if err := unknownParams(r, mgetParams); err != nil {
