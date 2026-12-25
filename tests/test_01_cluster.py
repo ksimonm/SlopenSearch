@@ -851,6 +851,20 @@ def test_cluster_stats_shape(client, env):
             "segments", "mappings", "analysis"} <= set(body["indices"])
 
 
+@pytest.mark.parametrize("params,reason", [
+    ({"timeout": "1"},
+     "failed to parse setting [ClusterStatsRequest.timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"timeout": "-2s"},
+     "failed to parse setting [ClusterStatsRequest.timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ({"bogus": "1"}, "request [/_cluster/stats] contains unrecognized parameter: [bogus]"),
+])
+def test_cluster_stats_validates_query_params(client, params, reason):
+    r = client.get("/_cluster/stats", params=params)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+
+
 def test_cluster_stats_nodes_section(client):
     nodes = client.get("/_cluster/stats").json()["nodes"]
     assert nodes["count"]["total"] == 1

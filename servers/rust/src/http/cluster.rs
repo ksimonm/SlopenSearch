@@ -1034,9 +1034,26 @@ fn build_blocks(indices: &[&Index]) -> Value {
 
 // -------------------------------------------------------------------- stats
 
+const CLUSTER_STATS_KNOWN_PARAMS: &[&str] = &[
+    "timeout",
+    "human",
+    "pretty",
+    "filter_path",
+    "format",
+    "error_trace",
+];
+
 pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "ClusterStatsRequest.timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
+    if let Some(e) = validate_known_params(req, CLUSTER_STATS_KNOWN_PARAMS, &req.path) {
+        return err_response(e);
     }
     let names: Vec<String> = resolve_indices(store, "*", false, true, false)
         .map(|v| v.iter().map(|i| i.name.clone()).collect())

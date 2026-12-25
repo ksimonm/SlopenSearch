@@ -786,9 +786,24 @@ func (s *Server) buildBlocks(indices []*model.Index) map[string]any {
 
 // -------------------------------------------------------------------- stats
 
+var clusterStatsKnownParams = map[string]bool{
+	"timeout": true, "human": true, "pretty": true, "filter_path": true, "format": true, "error_trace": true,
+}
+
 func (s *Server) handleClusterStats(w http.ResponseWriter, r *http.Request, nodeSpec string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, r, "GET")
+		return
+	}
+	q := r.URL.Query()
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "ClusterStatsRequest.timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
+	if err := validateKnownParams(r, clusterStatsKnownParams, r.URL.Path); err != nil {
+		writeError(w, err)
 		return
 	}
 	defer s.lockAllIndicesRead()()
