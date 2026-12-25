@@ -14,7 +14,7 @@ use axum::response::Response;
 
 pub fn handle_execute(store: &mut Store, req: &Req, _lang: &str) -> Response {
     if req.method != "POST" && req.method != "GET" {
-        return crate::http::method_not_allowed(req, &["POST"]);
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
     }
     execute(store, req)
 }
@@ -27,6 +27,13 @@ fn execute(store: &mut Store, req: &Req) -> Response {
     let raw = String::from_utf8_lossy(&req.body).to_string();
     if raw.trim().is_empty() && req.param("source").is_none() {
         return err_response(ApiError::new("parse_exception", "request body or source parameter is required", 400));
+    }
+    if raw.trim_start().starts_with('[') {
+        return err_response(ApiError::new(
+            "x_content_parse_exception",
+            "[1:1] [painless_execute_request] Expected START_OBJECT but was: START_ARRAY",
+            400,
+        ));
     }
     let body = match req.json_body() {
         Ok(m) => m,

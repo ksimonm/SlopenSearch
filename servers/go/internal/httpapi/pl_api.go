@@ -25,8 +25,19 @@ import (
 // ---- _execute ----
 
 func (s *Server) handlePainlessExecute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
 	body, raw, apiErr := readJSONRaw(r)
 	if apiErr != nil {
+		if apiErr.Type == "parsing_exception" && apiErr.Reason == "Expected [START_OBJECT] but found [START_ARRAY]" {
+			apiErr = &apierr.Error{
+				Type:   "x_content_parse_exception",
+				Status: 400,
+				Reason: "[1:1] [painless_execute_request] Expected START_OBJECT but was: START_ARRAY",
+			}
+		}
 		writeError(w, apiErr)
 		return
 	}

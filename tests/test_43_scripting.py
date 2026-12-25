@@ -3753,3 +3753,23 @@ def test_stored_scripts_rejects_array_body(client):
     assert r.status_code == 400, r.text
     assert r.json()["error"]["type"] == "parsing_exception"
     assert r.json()["error"]["reason"] == "unexpected token [START_ARRAY], expected [{]"
+
+
+def test_painless_execute_methods_and_array_body(client):
+    for method in ("PUT", "DELETE"):
+        r = client.request(method, "/_scripts/painless/_execute")
+        assert r.status_code == 405, r.text
+        assert r.json()["error"] == (
+            f"Incorrect HTTP method for uri [/_scripts/painless/_execute] and method [{method}], allowed: [POST, GET]"
+        )
+
+    r = client.post(
+        "/_scripts/painless/_execute",
+        content="[]",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "x_content_parse_exception"
+    assert r.json()["error"]["reason"] == (
+        "[1:1] [painless_execute_request] Expected START_OBJECT but was: START_ARRAY"
+    )
