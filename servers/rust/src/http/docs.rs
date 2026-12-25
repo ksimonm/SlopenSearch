@@ -1877,8 +1877,15 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
 }
 
 pub fn handle_mget(store: &mut Store, req: &Req, name: &str) -> Response {
+    let realtime = match crate::http::shared::param_as_boolean(req, "realtime", true) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "refresh", false) {
+        return err_response(e);
+    }
     // realtime=false reads the last refreshed versions, like a search
-    if req.param("realtime") == Some("false") {
+    if !realtime {
         return crate::model::visibility::with_view(store, |store| mget_at(store, req, name));
     }
     mget_at(store, req, name)

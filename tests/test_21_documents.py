@@ -1057,6 +1057,19 @@ def test_mget_unknown_body_key(client, idx):
     assert "unknown key [bogus] for a START_ARRAY, expected [docs] or [ids]" in r.json()["error"]["reason"]
 
 
+@pytest.mark.parametrize("param,value", [
+    ("realtime", "bogus"),
+    ("realtime", "TRUE"),
+    ("refresh", "bogus"),
+    ("refresh", "FALSE"),
+])
+def test_mget_rejects_invalid_boolean_params(client, idx, param, value):
+    r = client.post(f"/{idx}/_mget", params={param: value}, json={"ids": ["1"]})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == f"Failed to parse value [{value}] as only [true] or [false] are allowed."
+
+
 def test_mget_missing_index_in_path_returns_per_doc_error(client):
     name = _uniq("slopensearch-missing")
     r = client.post(f"/{name}/_mget", json={"ids": ["1"]})

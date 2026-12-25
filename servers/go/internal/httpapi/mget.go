@@ -45,6 +45,15 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		return
 	}
 	params := r.URL.Query()
+	realtime, berr := paramAsBoolean(params, "realtime", true)
+	if berr != nil {
+		writeError(w, berr)
+		return
+	}
+	if _, berr := paramAsBoolean(params, "refresh", false); berr != nil {
+		writeError(w, berr)
+		return
+	}
 	urlInc, urlExc := sourcePatternsFromQuery(params)
 	if err := validateMgetSourceFilters(urlInc, urlExc); err != nil {
 		writeError(w, err)
@@ -128,7 +137,6 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 	urlStored := params.Get("stored_fields")
 	urlSourceExplicit := params.Has("_source") || params.Has("_source_includes") || params.Has("_source_excludes")
 	urlRouting, urlRoutingPresent := params.Get("routing"), params.Has("routing")
-	realtime := params.Get("realtime") != "false"
 	docs := make([]any, 0, len(entries))
 	for _, e := range entries {
 		idxName, _ := e["_index"].(string)
