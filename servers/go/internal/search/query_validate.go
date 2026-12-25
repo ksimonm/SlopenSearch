@@ -2,6 +2,7 @@ package search
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"slopensearch/internal/apierr"
@@ -287,9 +288,31 @@ func validateTermQuery(idx *model.Index, raw any) *apierr.Error {
 	if !ok {
 		return nil
 	}
-	field, val, ok := singleEntry(m)
-	if !ok {
-		return nil
+	var fields []string
+	for k := range m {
+		if k == "boost" || k == "_name" {
+			continue
+		}
+		fields = append(fields, k)
+	}
+	sort.Strings(fields)
+	if len(fields) > 1 {
+		return &apierr.Error{Type: "parsing_exception", Status: 400,
+			Reason:     fmt.Sprintf("[term] query doesn't support multiple fields, found [%s] and [%s]", fields[0], fields[1]),
+			Clause:     fields[1],
+			NoCausedBy: true}
+	}
+	if len(fields) == 0 {
+		return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+			Reason:   "field name is null or empty",
+			ForceTop: true}
+	}
+	field := fields[0]
+	val := m[field]
+	if val == nil {
+		return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+			Reason:   "field name is null or empty",
+			ForceTop: true}
 	}
 	if vm, ok := val.(map[string]any); ok {
 		for k := range vm {
@@ -300,6 +323,11 @@ func validateTermQuery(idx *model.Index, raw any) *apierr.Error {
 					Reason: "[term] query does not support [" + k + "]",
 					Clause: k, NoCausedBy: true}
 			}
+		}
+		if v, has := vm["value"]; !has || v == nil {
+			return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+				Reason:   "value cannot be null",
+				ForceTop: true}
 		}
 		if ci, has := vm["case_insensitive"]; has {
 			if _, isBool := ci.(bool); !isBool {

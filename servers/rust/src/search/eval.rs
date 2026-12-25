@@ -423,6 +423,33 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
         }
         match key.as_str() {
             "term" => {
+                if let Some(m) = body.as_object() {
+                    let fields: Vec<&String> = m
+                        .keys()
+                        .filter(|k| k.as_str() != "boost" && k.as_str() != "_name")
+                        .collect();
+                    if fields.len() > 1 {
+                        return Err(ApiError::parsing(&format!(
+                            "[term] query doesn't support multiple fields, found [{}] and [{}]",
+                            fields[0], fields[1]
+                        )));
+                    }
+                    if fields.is_empty() {
+                        return Err(ApiError::bad("field name is null or empty"));
+                    }
+                    let f = fields[0];
+                    match m.get(f) {
+                        None | Some(Value::Null) => {
+                            return Err(ApiError::bad("field name is null or empty"));
+                        }
+                        Some(Value::Object(vm)) => {
+                            if vm.get("value").map(|v| v.is_null()).unwrap_or(true) {
+                                return Err(ApiError::bad("value cannot be null"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some((field, val)) = query_leaf_field(body) {
                     let def = mapping_field_def(idx, &field).cloned().unwrap_or_default();
                     let ftype = def.get("type").and_then(|t| t.as_str()).unwrap_or("");

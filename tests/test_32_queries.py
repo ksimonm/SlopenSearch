@@ -2668,3 +2668,14 @@ def test_unmapped_field_queries_return_zero_hits(client, cq, query):
 def test_query_string_missing_query_errors(client, cq, clause, reason):
     r = _raw(client, cq, {"query": {clause: {}}})
     _parse_error(r, reason, etype="parsing_exception")
+
+
+@pytest.mark.parametrize("term_body,etype,reason", [
+    ({}, "illegal_argument_exception", "field name is null or empty"),
+    ({"color": None}, "illegal_argument_exception", "field name is null or empty"),
+    ({"color": {"value": None}}, "illegal_argument_exception", "value cannot be null"),
+    ({"a": "x", "b": "y"}, "parsing_exception", "[term] query doesn't support multiple fields, found [a] and [b]"),
+])
+def test_term_query_malformed_errors(client, cq, term_body, etype, reason):
+    r = _raw(client, cq, {"query": {"term": term_body}})
+    _parse_error(r, reason, etype=etype)
