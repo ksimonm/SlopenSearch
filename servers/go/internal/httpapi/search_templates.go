@@ -17,6 +17,9 @@ import (
 	"slopensearch/internal/search"
 )
 
+var errEmptyTemplate = &apierr.Error{Type: "action_request_validation_exception", Status: 400,
+	Reason: "Validation Failed: 1: template is missing;"}
+
 // resolveTemplate finds the template text of a render / search template
 // request: an inline source under "source", "inline", or "template", or a stored
 // script id.
@@ -33,12 +36,18 @@ func (s *Server) resolveTemplate(body map[string]any) (text string, rendered boo
 		if !ok {
 			return "", false, apierr.Parsing("template source must be a string or object")
 		}
+		if text == "" {
+			return "", false, errEmptyTemplate
+		}
 		return text, false, nil
 	}
-	id, _ := body["id"].(string)
-	if id == "" {
+	id, hasID := body["id"].(string)
+	if !hasID {
 		return "", false, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 			Reason: "Validation Failed: 1: template is missing;2: template's script type is missing;"}
+	}
+	if id == "" {
+		return "", false, errEmptyTemplate
 	}
 	sc, serr := search.StoredScript(id)
 	if serr != nil {

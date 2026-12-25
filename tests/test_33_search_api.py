@@ -2898,6 +2898,26 @@ def test_render_template_legacy_source_alias(client):
     assert _ok(r) == {"template_output": {"tag": "a"}}
 
 
+@pytest.mark.parametrize("endpoint", ["_render/template", "_search/template", "missing/_search/template"])
+@pytest.mark.parametrize("field", ["source", "inline", "template", "id"])
+def test_single_template_validates_empty_script(client, endpoint, field):
+    err = _err(client.post(f"/{endpoint}", json={field: ""}), 400, "action_request_validation_exception")
+    assert err["reason"] == "Validation Failed: 1: template is missing;"
+
+
+def test_search_template_validates_missing_script(client):
+    r = client.post("/missing/_search/template", json={"params": {}})
+    err = _err(r, 400, "action_request_validation_exception")
+    assert err["reason"] == "Validation Failed: 1: template is missing;2: template's script type is missing;"
+
+
+def test_search_template_without_index_path(client):
+    body = {"source": {"query": {"match_none": {}}, "size": 0}}
+    res = _ok(client.post("/_search/template", json=body))
+    assert res["hits"]["total"] == {"value": 0, "relation": "eq"}
+    assert res["status"] == 200
+
+
 def test_render_template_functions(client):
     r = client.post("/_render/template", json={
         "source": '{"q":"{{x}}","l":{{#toJson}}l{{/toJson}},"j":"{{#join}}l{{/join}}","u":"{{#url}}{{x}}{{/url}}"}',

@@ -729,6 +729,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         "_mget" => return docs::handle_mget(store, req, ""),
         "_analyze" => return analyze_api::handle_analyze(store, req, ""),
         "_search" => {
+            if segs.len() == 2 && segs[1] == "template" {
+                return search_templates::handle_search_template(store, req, "");
+            }
             if segs.len() >= 2 && segs[1] == "pipeline" {
                 return ingest_api::handle_search_pipeline(store, req, &segs[2..]);
             }

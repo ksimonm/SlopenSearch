@@ -53,22 +53,9 @@ pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Res
         Err(e) => return err_response(e),
     };
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-    let inline = inline_template_source(&body).cloned();
-    let body_id = body.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let sid = path_id.map(|s| s.to_string()).or(body_id);
-    let source = match inline {
-        Some(s) => s,
-        None => match sid {
-            Some(id) => match stored_template_source(store, &id) {
-                Ok(s) => s,
-                Err(e) => return err_response(e),
-            },
-            None => {
-                return err_response(ApiError::validation(
-                    "Validation Failed: 1: template is missing;2: template's script type is missing;",
-                ))
-            }
-        },
+    let source = match template_source(store, Some(&body), path_id) {
+        Ok(source) => source,
+        Err(e) => return err_response(e),
     };
     let src_text = match &source {
         Value::String(s) => s.clone(),
@@ -86,15 +73,24 @@ pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Res
 
 fn template_source(
     store: &Store,
-    body: &Value,
+    body: Option<&Map<String, Value>>,
+    path_id: Option<&str>,
 ) -> Result<Value, ApiError> {
-    if let Some(src) = body.as_object().and_then(inline_template_source) {
+    let empty_template = "Validation Failed: 1: template is missing;";
+    if let Some(src) = body.and_then(inline_template_source) {
+        if src.as_str() == Some("") {
+            return Err(ApiError::validation(empty_template));
+        }
         return Ok(src.clone());
     }
-    if let Some(id) = body.get("id").and_then(|v| v.as_str()) {
-        return stored_template_source(store, id);
+    let id = path_id.or_else(|| body?.get("id")?.as_str());
+    match id {
+        Some("") => Err(ApiError::validation(empty_template)),
+        Some(id) => stored_template_source(store, id),
+        None => Err(ApiError::validation(
+            "Validation Failed: 1: template is missing;2: template's script type is missing;",
+        )),
     }
-    Ok(json!({}))
 }
 
 fn apply_search_option_fixes(body: &mut Value) -> Result<(), ApiError> {
@@ -520,7 +516,7 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
         }
     }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-    let source = match template_source(store, &body) {
+    let source = match template_source(store, body.as_object(), None) {
         Ok(s) => s,
         Err(e) => return err_response(e),
     };
@@ -664,7 +660,7 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
     for MsearchItem { header: h, mut body, .. } in items {
         if template {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-            let source = match template_source(store, &body) {
+            let source = match template_source(store, body.as_object(), None) {
                 Ok(s) => s,
                 Err(e) => {
                     responses.push(error_item(&e));
