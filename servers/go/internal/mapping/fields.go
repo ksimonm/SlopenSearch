@@ -1844,6 +1844,8 @@ func (c *ParseContext) parseGeoShape(path string, v any) (any, *apierr.Error) {
 			if _, ok := t["geometries"].([]any); !ok {
 				return nil, errf("x_content_parse_exception", "Invalid geometry collection")
 			}
+		} else if _, ok := t["coordinates"].([]any); !ok {
+			return nil, errf("illegal_argument_exception", "coordinates must be specified")
 		}
 		return v, nil
 	default:
@@ -1998,7 +2000,7 @@ func (c *ParseContext) parseRankFeature(path string, v any) (any, *apierr.Error)
 		return nil, c.fieldValueError(path, "rank_feature", v, "illegal_argument_exception", "failed to parse rank_feature")
 	}
 	shown := float64(float32(f))
-	if shown <= 0 || shown < 1.1754944e-38 {
+	if math.IsNaN(f) || math.IsInf(f, 0) || shown <= 0 || shown < 1.1754944e-38 {
 		return nil, c.fieldValueError(path, "rank_feature", v, "illegal_argument_exception",
 			fmt.Sprintf("featureValue must be a positive normal float, got: %.1f for feature %s on field %s which is less than the minimum positive normal float: 1.1754944E-38", shown, path, path))
 	}
@@ -2213,16 +2215,23 @@ func compareValuesForType(typ string, a, b any) int {
 }
 
 func compareIPs(a, b string) int {
-	_, an, _ := net.ParseCIDR(a)
-	if an == nil {
-		ip := net.ParseIP(a)
-		if ip == nil {
-			return 0
+	ipa := net.ParseIP(a)
+	ipb := net.ParseIP(b)
+	if ipa != nil && ipb != nil {
+		ba, bb := ipa.To16(), ipb.To16()
+		for i := 0; i < 16; i++ {
+			if ba[i] < bb[i] {
+				return -1
+			}
+			if ba[i] > bb[i] {
+				return 1
+			}
 		}
 		return 0
 	}
+	_, an, _ := net.ParseCIDR(a)
 	_, bn, _ := net.ParseCIDR(b)
-	if bn == nil {
+	if an == nil || bn == nil {
 		return 0
 	}
 	return strings.Compare(an.String(), bn.String())

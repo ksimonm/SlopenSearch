@@ -2889,6 +2889,14 @@ impl IndexCtx<'_> {
                         &format!("Unknown geometry type [{}]", typ),
                     ));
                 }
+                if typ != "geometrycollection"
+                    && m.get("coordinates").and_then(|c| c.as_array()).is_none()
+                {
+                    return Err(err(
+                        "illegal_argument_exception",
+                        "coordinates must be specified",
+                    ));
+                }
                 if typ == "polygon" {
                     if let Some(rings) = m.get("coordinates").and_then(|c| c.as_array()) {
                         for ring in rings {

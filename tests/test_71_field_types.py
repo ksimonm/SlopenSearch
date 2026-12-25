@@ -3690,3 +3690,22 @@ def test_ip_field_rejects_cidr_and_range_rejects_inverted_exclusive_bounds(clien
     r = _put(client, idx, {"ir": {"gt": 10, "lt": 5}}, "2")
     assert r.status_code == 400, r.text
     assert _err(r) == ("mapper_parsing_exception", "illegal_argument_exception")
+
+
+def test_ip_range_rank_feature_nan_and_geo_shape_missing_coords(client, index_factory):
+    idx = _mk(index_factory, {"properties": {
+        "ipr": {"type": "ip_range"},
+        "rf": {"type": "rank_feature"},
+        "gs": {"type": "geo_shape"},
+    }})
+    r = _put(client, idx, {"ipr": {"gt": "10.0.0.10", "lt": "10.0.0.1"}}, "1")
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "mapper_parsing_exception"
+
+    r = _put(client, idx, {"rf": "NaN"}, "2")
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "mapper_parsing_exception"
+
+    r = _put(client, idx, {"gs": {"type": "point"}}, "3")
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "mapper_parsing_exception"
