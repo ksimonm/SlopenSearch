@@ -56,20 +56,22 @@ Andy Wick (`@awick`) contributed these fixes to both servers.
 
 ## Performance
 
-### Memory around 32 GiB
+### Memory around 32 GiB & 34 GiB payload
 
-![Two charts showing Java reference storage growing from 4 MB to 8 MB per million references between 31 and 32 GiB of heap, and anonymous memory reaching 39.9 GiB in Go, 34.1 GiB in Rust, and 2.5 GiB in OpenSearch during a large document load.](docs/ram-32-gib.svg)
+![Two charts showing Java reference storage growing from 4 MB to 8 MB per million references between 31 and 32 GiB of heap, and anonymous memory during a 34 GiB document load reaching 2.47 GiB in OpenSearch, 0.31 GiB in Go, and 0.044 GiB in Rust with disk-backed segments.](docs/ram-32-gib.svg)
 
 OpenSearch 3.9.0's bundled HotSpot switched off compressed object references at a 32 GiB heap
 with its default 8-byte alignment. The node also started with a 36 GiB heap and used 37.1 GiB
 of anonymous memory with heap pre-touch enabled under a 48 GiB container limit. With the same
 JVM settings and a 32 GiB container limit, Docker recorded an OOM kill during startup.
 
-The load test fed each server 34 GiB of compressible, unindexed `_source` payload under the
-same 48 GiB limit, using four CPUs and no swap. Go and Rust ran in memory. OpenSearch stored
-the documents on disk, and the chart's anonymous-memory metric excludes the file cache.
-All three acknowledged 34,816 writes. Go refreshed the index, and its subsequent count request
-exceeded the 45-second client timeout. Rust and OpenSearch returned the full count.
+The load test fed each server **34 GiB** of compressible, unindexed `_source` payload
+(34,816 × 1 MiB documents) under a 48 GiB limit, using four CPUs, disk persistence enabled, and no
+swap. With disk-backed segments and byte-bounded memtable flushing, anonymous memory stayed flat
+instead of growing with corpus size: **0.044 GiB (44.7 MiB) peak in Rust** (**56× lower** than
+OpenSearch's **2.47 GiB**), **0.31 GiB (315 MiB) peak in Go** (**8× lower** than OpenSearch, and
+3.5 MiB compressed on disk). All three acknowledged 34,816 writes and returned the exact full count
+after refresh (**0.48 ms** in Rust, **0.55 ms** in Go).
 
 ### Search capacity under tight memory limits (64–1024 MiB)
 

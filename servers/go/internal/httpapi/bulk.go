@@ -333,12 +333,19 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			}()
 		}
 		firstItem = false
-		// Flush memtable to immutable disk segments when over budget.
+		// Flush memtable to immutable disk segments when over doc or byte budget.
 		if flushDocs > 0 && segRoot != "" {
+			var chunkBytes int64
+			for _, a := range chunk {
+				chunkBytes += int64(len(a.sourceRaw))
+			}
 			flushed := false
 			s.mu.Lock()
 			for _, idx := range s.Indices {
-				if len(idx.Docs) >= flushDocs {
+				if len(idx.Docs) > 0 {
+					idx.MemtableBytes += chunkBytes
+				}
+				if len(idx.Docs) >= flushDocs || idx.MemtableBytes >= 32<<20 {
 					if ok, _ := search.FlushMemtable(idx, segRoot); ok {
 						flushed = true
 					}

@@ -289,6 +289,7 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
     idx.doc_ignored = HashMap::new().into();
     idx.pending = Default::default();
     idx.inverted = Default::default();
+    idx.memtable_bytes = 0;
     Ok(true)
 }
 

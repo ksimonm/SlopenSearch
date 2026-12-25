@@ -2396,6 +2396,15 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             successful_shards += cnt;
             None
         };
+        if match_all
+            && search_alias_filter(idx, name).is_none()
+            && active_shard_set.is_none()
+            && pref_shards.is_none()
+            && routing_tokens.is_none()
+        {
+            total += idx.visible_doc_count() as i64;
+            continue;
+        }
         let extra = precompute_doc_values(idx);
         let qm = q.as_object().cloned().unwrap_or_default();
         for id in &idx.order {
@@ -3650,7 +3659,9 @@ pub(crate) fn try_fast_bulk(
 
     for chunk in raw_entries.chunks(chunk_size) {
         let mut prepared = Vec::with_capacity(chunk.len());
+        let mut chunk_bytes = 0usize;
         for (n, (op, doc_id, routing, doc_line)) in chunk.iter().enumerate() {
+            chunk_bytes += doc_line.len();
             let Value::Object(mut source) = serde_json::from_str::<Value>(doc_line).ok()? else {
                 return None;
             };
@@ -3787,7 +3798,9 @@ pub(crate) fn try_fast_bulk(
             if refresh_after_bulk {
                 crate::model::visibility::refresh(idx);
             }
-            let flushed_seg = if flush_docs > 0 && idx.docs.len() >= flush_docs {
+            idx.memtable_bytes += chunk_bytes;
+            let flush_bytes = 32usize << 20;
+            let flushed_seg = if flush_docs > 0 && (idx.docs.len() >= flush_docs || idx.memtable_bytes >= flush_bytes) {
                 if let Some(seg_root) = crate::storage::segments_root() {
                     crate::search::seg_search::flush_memtable(idx, &seg_root).unwrap_or(false)
                 } else {

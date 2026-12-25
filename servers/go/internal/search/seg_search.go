@@ -249,6 +249,7 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 	idx.DocIgnored = nil
 	idx.ResetPostings()
 	idx.DVGen++
+	idx.MemtableBytes = 0
 	debug.FreeOSMemory()
 	return true, nil
 }

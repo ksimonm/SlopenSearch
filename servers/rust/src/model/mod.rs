@@ -61,6 +61,8 @@ pub struct Index {
     pub knn_index: knn_index::SharedKnnIndex,
     /// Immutable disk-backed segments (flushed from the memtable under memory budget).
     pub segments: segments::SegmentSet,
+    /// Approximate raw source bytes currently buffered in the memtable.
+    pub memtable_bytes: usize,
 }
 
 impl Index {
@@ -133,6 +135,7 @@ impl Index {
             inverted: Default::default(),
             knn_index: Default::default(),
             segments: Default::default(),
+            memtable_bytes: 0,
         }
     }
 

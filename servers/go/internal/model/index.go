@@ -69,7 +69,8 @@ type Index struct {
 	walOrderRebuilt  bool
 
 	// Immutable disk-backed segments flushed from the memtable.
-	Segments *SegmentSet
+	Segments      *SegmentSet
+	MemtableBytes int64
 }
 
 // NewIndex returns an empty index with every map allocated.
