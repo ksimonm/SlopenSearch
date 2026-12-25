@@ -727,6 +727,7 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         "_bulk" => return docs::handle_bulk(store, req, ""),
         "_plugins" if segs.len() >= 2 && segs[1] == "_knn" => return knn_api::handle(store, req, &segs[2..]),
         "_mget" => return docs::handle_mget(store, req, ""),
+        "_mtermvectors" => return docs::handle_mtermvectors(store, req, ""),
         "_analyze" => return analyze_api::handle_analyze(store, req, ""),
         "_search" => {
             if segs.len() == 2 && segs[1] == "template" {

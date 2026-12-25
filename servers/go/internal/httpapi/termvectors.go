@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"slopensearch/internal/analysis"
+	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -343,24 +344,54 @@ func (s *Server) termVectorResponseWithBody(r *http.Request, idx *model.Index, i
 }
 
 func (s *Server) handleMTermVectors(w http.ResponseWriter, r *http.Request, name string) {
-	defer s.lockAllIndicesRead()()
-	idx, apiErr := s.resolveReadTarget(name)
-	if apiErr != nil {
-		writeError(w, apiErr)
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		methodNotAllowed(w, r, "POST", "GET")
 		return
 	}
+	defer s.lockAllIndicesRead()()
 	body, apiErr := readJSON(r)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}
+	rawDocs, hasDocs := body["docs"].([]any)
+	rawIDs, hasIDs := body["ids"].([]any)
+	if (!hasDocs || len(rawDocs) == 0) && (!hasIDs || len(rawIDs) == 0) {
+		writeError(w, &apierr.Error{
+			Type:   "action_request_validation_exception",
+			Status: 400,
+			Reason: "Validation Failed: 1: multi term vectors: no documents requested;",
+		})
+		return
+	}
+	var idx *model.Index
+	if name != "" {
+		idx, apiErr = s.resolveReadTarget(name)
+		if apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+	}
 	params, _ := body["parameters"].(map[string]any)
 	docs := []any{}
-	if raw, ok := body["docs"].([]any); ok {
-		for _, e := range raw {
+	if hasDocs {
+		for _, e := range rawDocs {
 			m, _ := e.(map[string]any)
 			if m == nil {
 				m = map[string]any{}
+			}
+			curIdx := idx
+			if di, ok := m["_index"].(string); ok && di != "" {
+				var err2 *apierr.Error
+				curIdx, err2 = s.resolveReadTarget(di)
+				if err2 != nil {
+					writeError(w, err2)
+					return
+				}
+			}
+			if curIdx == nil {
+				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400, Reason: "Validation Failed: 1: index is missing;"})
+				return
 			}
 			merged := map[string]any{}
 			for k, v := range params {
@@ -370,21 +401,21 @@ func (s *Server) handleMTermVectors(w http.ResponseWriter, r *http.Request, name
 				merged[k] = v
 			}
 			if d, ok := m["doc"].(map[string]any); ok {
-				out := s.termVectorResponseWithBody(r, idx, "", d, true, merged)
-				out["_index"] = idx.Name
+				out := s.termVectorResponseWithBody(r, curIdx, "", d, true, merged)
+				out["_index"] = curIdx.Name
 				docs = append(docs, out)
 				continue
 			}
 			id, _ := valueToScriptString(m["_id"])
-			doc, found := idx.DocSource(id)
+			doc, found := curIdx.DocSource(id)
 			if !found {
-				docs = append(docs, map[string]any{"_index": idx.Name, "_id": id, "found": false})
+				docs = append(docs, map[string]any{"_index": curIdx.Name, "_id": id, "found": false})
 				continue
 			}
-			docs = append(docs, s.termVectorResponseWithBody(r, idx, id, doc, false, merged))
+			docs = append(docs, s.termVectorResponseWithBody(r, curIdx, id, doc, false, merged))
 		}
-	} else if raw, ok := body["ids"].([]any); ok {
-		for _, e := range raw {
+	} else if hasIDs {
+		for _, e := range rawIDs {
 			id, _ := valueToScriptString(e)
 			doc, found := idx.DocSource(id)
 			if !found {

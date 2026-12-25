@@ -2856,3 +2856,19 @@ def test_update_and_source_http_methods_and_bool_params(client, idx):
         assert r.json()["error"]["reason"] == (
             "Failed to parse value [bogus] as only [true] or [false] are allowed."
         )
+
+
+def test_mtermvectors_methods_and_empty_validation(client, idx):
+    for path in ("/_mtermvectors", f"/{idx}/_mtermvectors"):
+        for method in ("PUT", "DELETE"):
+            r = client.request(method, path)
+            assert r.status_code == 405, r.text
+            assert r.json()["error"] == (
+                f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [POST, GET]"
+            )
+        r = client.post(path, json={})
+        assert r.status_code == 400, r.text
+        assert r.json()["error"]["type"] == "action_request_validation_exception"
+        assert r.json()["error"]["reason"] == (
+            "Validation Failed: 1: multi term vectors: no documents requested;"
+        )

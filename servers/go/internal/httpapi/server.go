@@ -640,6 +640,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case "_mget":
 		s.handleMget(w, r, "")
 		return
+	case "_mtermvectors":
+		s.handleMTermVectors(w, r, "")
+		return
 	case "_stats":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, r, "GET")

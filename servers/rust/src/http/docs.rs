@@ -4362,10 +4362,22 @@ pub fn handle_termvectors(store: &mut Store, req: &Req, name: &str, id: Option<&
 }
 
 pub fn handle_mtermvectors(store: &mut Store, req: &Req, name: &str) -> Response {
+    if req.method != "POST" && req.method != "GET" {
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
     let body = match req.json_body() {
         Ok(m) => m,
         Err(e) => return err_response(e),
     };
+    let docs_opt = body.get("docs").and_then(|v| v.as_array());
+    let ids_opt = body.get("ids").and_then(|v| v.as_array());
+    if docs_opt.map(|a| a.is_empty()).unwrap_or(true)
+        && ids_opt.map(|a| a.is_empty()).unwrap_or(true)
+    {
+        return err_response(ApiError::validation(
+            "Validation Failed: 1: multi term vectors: no documents requested;",
+        ));
+    }
     let params = body.get("parameters").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let mut docs_out = Vec::new();
     if let Some(docs) = body.get("docs").and_then(|v| v.as_array()) {
