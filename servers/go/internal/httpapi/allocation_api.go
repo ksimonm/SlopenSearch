@@ -384,9 +384,22 @@ func (s *Server) handleReroute(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apiErr)
 		return
 	}
-	dryRun := paramBool(r, "dry_run")
-	explain := paramBool(r, "explain")
-	metric := r.URL.Query().Get("metric")
+	q := r.URL.Query()
+	dryRun, err := paramAsBoolean(q, "dry_run", false)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	explain, err := paramAsBoolean(q, "explain", false)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if _, err := paramAsBoolean(q, "retry_failed", false); err != nil {
+		writeError(w, err)
+		return
+	}
+	metric := q.Get("metric")
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

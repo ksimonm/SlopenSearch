@@ -1553,7 +1553,7 @@ fn apply_cluster_settings(
 
 pub fn handle_allocation_explain(store: &mut Store, req: &Req) -> Response {
     if req.method != "GET" && req.method != "POST" {
-        return method_not_allowed(req, &["GET", "POST"]);
+        return method_not_allowed(req, &["POST", "GET"]);
     }
     let mut body: Map<String, Value> = Map::new();
     if !req.body.is_empty() {
@@ -1886,6 +1886,18 @@ pub fn handle_voting_config_exclusions(_store: &mut Store, req: &Req) -> Respons
 pub fn handle_pending_tasks(_store: &mut Store, req: &Req) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
+    }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
+        return err_response(e);
+    }
+    for k in ["master_timeout", "cluster_manager_timeout"] {
+        if let Some(raw) = req.param(k) {
+            if !raw.is_empty() {
+                if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                    return err_response(ApiError::bad(&msg));
+                }
+            }
+        }
     }
     json_response(200, json!({"tasks": []}))
 }

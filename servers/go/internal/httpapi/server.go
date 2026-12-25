@@ -676,6 +676,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleShardStoresAPI(w, r, "*")
 		return
 	case "_dangling":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
 		writeJSON(w, 200, map[string]any{
 			"_nodes":           map[string]any{"total": 1, "successful": 1, "failed": 0},
 			"cluster_name":     model.ClusterName,

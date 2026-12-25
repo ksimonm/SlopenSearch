@@ -1230,7 +1230,7 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		methodNotAllowed(w, r, "GET,POST")
+		methodNotAllowed(w, r, "POST", "GET")
 		return
 	}
 	body := map[string]any{}
@@ -1520,6 +1520,19 @@ func (s *Server) handlePendingTasks(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, r, "GET")
 		return
+	}
+	q := r.URL.Query()
+	if _, err := paramAsBoolean(q, "local", false); err != nil {
+		writeError(w, err)
+		return
+	}
+	for _, k := range []string{"master_timeout", "cluster_manager_timeout"} {
+		if raw := q.Get(k); raw != "" {
+			if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+				writeError(w, apierr.BadRequest(msg))
+				return
+			}
+		}
 	}
 	writeJSON(w, 200, map[string]any{"tasks": []any{}})
 }

@@ -802,6 +802,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             return maintenance::handle_shard_stores_api(store, req, "*");
         }
         "_dangling" => {
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
             return json_response(
                 200,
                 json!({

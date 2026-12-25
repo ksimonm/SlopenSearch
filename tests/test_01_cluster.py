@@ -2512,3 +2512,36 @@ def test_cat_rejects_invalid_boolean_params(client, path, param):
     assert r.status_code == 400, r.text
     assert _err_type(r) == "illegal_argument_exception"
     assert _err_reason(r) == "Failed to parse value [bogus] as only [true] or [false] are allowed."
+
+
+@pytest.mark.parametrize("method,path,allowed", [
+    ("PUT", "/_cluster/allocation/explain", "POST, GET"),
+    ("DELETE", "/_cluster/allocation/explain", "POST, GET"),
+    ("POST", "/_dangling", "GET"),
+    ("PUT", "/_dangling", "GET"),
+])
+def test_cluster_admin_wrong_methods(client, method, path, allowed):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.json()["error"] == (
+        f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed}]"
+    )
+
+
+@pytest.mark.parametrize("method,path,params,reason", [
+    ("GET", "/_cluster/pending_tasks", {"local": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", "/_cluster/pending_tasks", {"master_timeout": "1"},
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", "/_cluster/reroute", {"dry_run": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_cluster/reroute", {"explain": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_cluster/reroute", {"retry_failed": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+])
+def test_cluster_pending_tasks_and_reroute_param_validation(client, method, path, params, reason):
+    r = client.request(method, path, params=params, json={} if method == "POST" else None)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason

@@ -408,6 +408,11 @@ pub(crate) fn handle_reroute(store: &mut Store, req: &Req) -> Response {
     if req.method != "POST" {
         return method_not_allowed(req, &["POST"]);
     }
+    for k in ["dry_run", "explain", "retry_failed"] {
+        if let Err(e) = crate::http::shared::param_as_boolean(req, k, false) {
+            return err_response(e);
+        }
+    }
     let body: Map<String, Value> = if req.body.is_empty() {
         Map::new()
     } else {
