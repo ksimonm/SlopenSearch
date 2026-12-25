@@ -681,9 +681,9 @@ func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *mod
 	if t, ok := def["top_hits"].(map[string]any); ok {
 		if subAggsOf(def) != nil {
 			return nil, &apierr.Error{Type: "aggregation_initialization_exception", Status: 500,
-				Reason: "Aggregator [a] of type [top_hits] cannot accept sub-aggregations"}
+				Reason: fmt.Sprintf("Aggregator [%s] of type [top_hits] cannot accept sub-aggregations", name)}
 		}
-		return topHitsAgg(t, docs, idx)
+		return topHitsAgg(name, t, docs, idx)
 	}
 	if t, ok := def["scripted_metric"].(map[string]any); ok {
 		return scriptedMetric(name, t, docs, idx)

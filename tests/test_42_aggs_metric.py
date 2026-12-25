@@ -1909,3 +1909,10 @@ def test_parent_pipeline_unknown_path_inside_histogram(client, sidx):
     err = _err(client, sidx, {"h": h})
     assert err["type"] == "action_request_validation_exception"
     assert err["reason"] == "Validation Failed: 1: No aggregation found for path [nope];"
+
+
+@pytest.mark.parametrize("field", ["size", "from"])
+def test_top_hits_negative_size_or_from_rejected(client, sidx, field):
+    err = _err(client, sidx, {"th": {"top_hits": {field: -1}}})
+    assert err["type"] == "illegal_argument_exception"
+    assert err["reason"] == f"[{field}] must be greater than or equal to 0. Found [-1] in [th]"

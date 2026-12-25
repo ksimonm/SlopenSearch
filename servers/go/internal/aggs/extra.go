@@ -210,13 +210,29 @@ func geoCentroidAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 	return out, nil
 }
 
-func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (any, *apierr.Error) {
+func topHitsAgg(name string, spec map[string]any, docs []map[string]any, idx *model.Index) (any, *apierr.Error) {
 	if sub := subAggsOf(spec); sub != nil {
 		return nil, &apierr.Error{Type: "aggregation_initialization_exception", Status: 500,
-			Reason: "Aggregator [a] of type [top_hits] cannot accept sub-aggregations"}
+			Reason: fmt.Sprintf("Aggregator [%s] of type [top_hits] cannot accept sub-aggregations", name)}
 	}
 	from := jsonv.Int(spec, "from", 0)
+	if from < 0 {
+		return nil, &apierr.Error{
+			Type:     "illegal_argument_exception",
+			Status:   400,
+			ForceTop: true,
+			Reason:   fmt.Sprintf("[from] must be greater than or equal to 0. Found [%d] in [%s]", from, name),
+		}
+	}
 	size := jsonv.Int(spec, "size", 3)
+	if size < 0 {
+		return nil, &apierr.Error{
+			Type:     "illegal_argument_exception",
+			Status:   400,
+			ForceTop: true,
+			Reason:   fmt.Sprintf("[size] must be greater than or equal to 0. Found [%d] in [%s]", size, name),
+		}
+	}
 	if from+size > 100 {
 		reason := fmt.Sprintf("Top hits result window is too large, the top hits aggregator [a]'s from + size must be less than or equal to: [100] but was [%d]. This limit can be set by changing the [index.max_inner_result_window] index level setting.", from+size)
 		return nil, &apierr.Error{Type: "search_phase_execution_exception", Status: 400, Reason: reason,

@@ -2926,16 +2926,22 @@ fn top_hits_agg(
             500,
         ));
     }
-    let from = t
-        .get("from")
-        .and_then(to_f64)
-        .map(|f| if f > 0.0 { f as usize } else { 0 })
-        .unwrap_or(0);
-    let size = t
-        .get("size")
-        .and_then(to_f64)
-        .map(|f| if f > 0.0 { f as usize } else { 0 })
-        .unwrap_or(3);
+    let from_raw = t.get("from").and_then(to_f64).map(|f| f as i64).unwrap_or(0);
+    if from_raw < 0 {
+        return Err(ApiError::bad(&format!(
+            "[from] must be greater than or equal to 0. Found [{}] in [{}]",
+            from_raw, name
+        )));
+    }
+    let size_raw = t.get("size").and_then(to_f64).map(|f| f as i64).unwrap_or(3);
+    if size_raw < 0 {
+        return Err(ApiError::bad(&format!(
+            "[size] must be greater than or equal to 0. Found [{}] in [{}]",
+            size_raw, name
+        )));
+    }
+    let from = from_raw as usize;
+    let size = size_raw as usize;
     let window = setting_int(&idx.settings, "max_inner_result_window").unwrap_or(100) as usize;
     if from + size > window {
         return Err(search_phase_illegal(&format!(
