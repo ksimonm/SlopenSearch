@@ -2545,3 +2545,24 @@ def test_cluster_pending_tasks_and_reroute_param_validation(client, method, path
     assert r.status_code == 400, r.text
     assert _err_type(r) == "illegal_argument_exception"
     assert _err_reason(r) == reason
+
+
+@pytest.mark.parametrize("method,path,params,reason", [
+    ("GET", "/_nodes/usage", {"timeout": "1"},
+     "failed to parse setting [NodesUsageRequest.timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("GET", "/_nodes/hot_threads", {"threads": "bogus"},
+     "Failed to parse int parameter [threads] with value [bogus]"),
+    ("GET", "/_nodes/hot_threads", {"snapshots": "bogus"},
+     "Failed to parse int parameter [snapshots] with value [bogus]"),
+    ("GET", "/_nodes/hot_threads", {"interval": "1"},
+     "failed to parse setting [interval] with value [1] as a time value: unit is missing or unrecognized"),
+    ("GET", "/_nodes/hot_threads", {"ignore_idle_threads": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", "/_nodes/reload_secure_settings", {"timeout": "1"},
+     "failed to parse setting [NodesReloadSecureSettingsRequest.timeout] with value [1] as a time value: unit is missing or unrecognized"),
+])
+def test_nodes_subendpoints_param_validation(client, method, path, params, reason):
+    r = client.request(method, path, params=params)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason

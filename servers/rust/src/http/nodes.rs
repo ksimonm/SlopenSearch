@@ -321,6 +321,16 @@ pub fn handle_nodes(_store: &mut Store, req: &Req, rest: &[String]) -> Response 
         if req.method != "POST" {
             return method_not_allowed(req, &["POST"]);
         }
+        if let Some(raw) = req.param("timeout") {
+            if !raw.is_empty() {
+                if let Err(msg) = crate::painless::decay::time_value_millis(
+                    raw,
+                    "NodesReloadSecureSettingsRequest.timeout",
+                ) {
+                    return err_response(ApiError::bad(&msg));
+                }
+            }
+        }
         return json_response(
             200,
             json!({
@@ -637,6 +647,15 @@ fn handle_node_usage(req: &Req) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }
+    if let Some(raw) = req.param("timeout") {
+        if !raw.is_empty() {
+            if let Err(msg) =
+                crate::painless::decay::time_value_millis(raw, "NodesUsageRequest.timeout")
+            {
+                return err_response(ApiError::bad(&msg));
+            }
+        }
+    }
     let now = now_millis();
     json_response(
         200,
@@ -655,7 +674,24 @@ fn handle_node_usage(req: &Req) -> Response {
     )
 }
 
-fn handle_hot_threads(_req: &Req) -> Response {
+fn handle_hot_threads(req: &Req) -> Response {
+    for k in ["threads", "snapshots"] {
+        if req.param(k).is_some() {
+            if let Err(e) = crate::http::shared::param_as_int(req, k) {
+                return err_response(e);
+            }
+        }
+    }
+    if let Some(raw) = req.param("interval") {
+        if !raw.is_empty() {
+            if let Err(msg) = crate::painless::decay::time_value_millis(raw, "interval") {
+                return err_response(ApiError::bad(&msg));
+            }
+        }
+    }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "ignore_idle_threads", true) {
+        return err_response(e);
+    }
     let ts = format_utc_millis(now_millis());
     let body = format!(
         "::: {{{}}}{{{}}}\n   Hot threads at {}, interval=500ms, busiestThreads=3, ignoreIdleThreads=true:\n\n",

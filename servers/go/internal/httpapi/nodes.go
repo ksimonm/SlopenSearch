@@ -251,6 +251,12 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, rest []stri
 			methodNotAllowed(w, r, "POST")
 			return
 		}
+		if raw := r.URL.Query().Get("timeout"); raw != "" {
+			if _, msg := search.ParseTimeValueMillis(raw, "NodesReloadSecureSettingsRequest.timeout"); msg != "" {
+				writeError(w, apierr.BadRequest(msg))
+				return
+			}
+		}
 		writeJSON(w, 200, map[string]any{
 			"_nodes":       map[string]any{"total": 1, "successful": 1, "failed": 0},
 			"cluster_name": model.ClusterName,
@@ -523,6 +529,12 @@ func (s *Server) handleNodeUsage(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, r, "GET")
 		return
 	}
+	if raw := r.URL.Query().Get("timeout"); raw != "" {
+		if _, msg := search.ParseTimeValueMillis(raw, "NodesUsageRequest.timeout"); msg != "" {
+			writeError(w, apierr.BadRequest(msg))
+			return
+		}
+	}
 	writeJSON(w, 200, map[string]any{
 		"_nodes":       map[string]any{"total": 1, "successful": 1, "failed": 0},
 		"cluster_name": model.ClusterName,
@@ -536,6 +548,23 @@ func (s *Server) handleNodeUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHotThreads(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	for _, k := range []string{"threads", "snapshots"} {
+		if _, _, err := paramAsInt(q, k); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	if raw := q.Get("interval"); raw != "" {
+		if _, msg := search.ParseTimeValueMillis(raw, "interval"); msg != "" {
+			writeError(w, apierr.BadRequest(msg))
+			return
+		}
+	}
+	if _, err := paramAsBoolean(q, "ignore_idle_threads", true); err != nil {
+		writeError(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
 	w.WriteHeader(200)
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
