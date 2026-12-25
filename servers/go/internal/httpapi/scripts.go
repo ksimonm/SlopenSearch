@@ -24,12 +24,24 @@ func (s *Server) handleScriptsRoute(w http.ResponseWriter, r *http.Request, segs
 	id := strings.Join(segs[1:], "/")
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
+		q := r.URL.Query()
+		for _, k := range []string{"timeout", "master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return true
+				}
+			}
+		}
 		ctxName := ""
 		if len(segs) == 3 {
 			id, ctxName = segs[1], segs[2]
 		}
 		body, apiErr := readJSON(r)
 		if apiErr != nil {
+			if apiErr.Type == "parsing_exception" && apiErr.Reason == "Expected [START_OBJECT] but found [START_ARRAY]" {
+				apiErr = apierr.Parsing("unexpected token [START_ARRAY], expected [{]")
+			}
 			writeError(w, apiErr)
 			return true
 		}
@@ -69,6 +81,15 @@ func (s *Server) handleScriptsRoute(w http.ResponseWriter, r *http.Request, segs
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 		return true
 	case http.MethodGet:
+		q := r.URL.Query()
+		for _, k := range []string{"master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return true
+				}
+			}
+		}
 		s.scriptsMu.RLock()
 		sc, ok := s.Scripts[id]
 		s.scriptsMu.RUnlock()
@@ -79,6 +100,15 @@ func (s *Server) handleScriptsRoute(w http.ResponseWriter, r *http.Request, segs
 		writeJSON(w, 200, map[string]any{"_id": id, "found": true, "script": sc})
 		return true
 	case http.MethodDelete:
+		q := r.URL.Query()
+		for _, k := range []string{"timeout", "master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return true
+				}
+			}
+		}
 		s.scriptsMu.Lock()
 		_, ok := s.Scripts[id]
 		delete(s.Scripts, id)

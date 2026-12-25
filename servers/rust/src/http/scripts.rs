@@ -92,16 +92,36 @@ fn handle_scripts_inner(store: &mut Store, req: &Req, segs: &[String]) -> Respon
         None
     };
     match req.method.as_str() {
-        "GET" => match store.scripts.get(id) {
-            Some(v) => {
-                let mut out = v.clone();
-                out.insert("_id".to_string(), json!(id));
-                out.insert("found".to_string(), json!(true));
-                json_response(200, Value::Object(out))
+        "GET" => {
+            for k in ["master_timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return crate::errors::err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
             }
-            None => json_response(404, json!({"_id": id, "found": false})),
-        },
+            match store.scripts.get(id) {
+                Some(v) => {
+                    let mut out = v.clone();
+                    out.insert("_id".to_string(), json!(id));
+                    out.insert("found".to_string(), json!(true));
+                    json_response(200, Value::Object(out))
+                }
+                None => json_response(404, json!({"_id": id, "found": false})),
+            }
+        }
         "DELETE" => {
+            for k in ["timeout", "master_timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return crate::errors::err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
             if store.scripts.remove(id).is_some() {
                 json_response(200, json!({"acknowledged": true}))
             } else {
@@ -113,6 +133,24 @@ fn handle_scripts_inner(store: &mut Store, req: &Req, segs: &[String]) -> Respon
             }
         }
         "PUT" | "POST" => {
+            for k in ["timeout", "master_timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return crate::errors::err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
+            if let Ok(s) = std::str::from_utf8(&req.body) {
+                if s.trim_start().starts_with('[') {
+                    return crate::errors::err_response(ApiError::new(
+                        "parsing_exception",
+                        "unexpected token [START_ARRAY], expected [{]",
+                        400,
+                    ));
+                }
+            }
             let body = match req.json_body() {
                 Ok(b) => b,
                 Err(e) => return crate::errors::err_response(e),

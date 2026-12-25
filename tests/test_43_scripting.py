@@ -3724,3 +3724,32 @@ def test_script_terms_over_two_indices_leaves_mappings_unchanged(client, index_f
     # a read-only search adds nothing to any index's mapping
     for name in names:
         assert client.get(f"/{name}/_mapping").json() == {name: {"mappings": mapping}}
+
+
+@pytest.mark.parametrize("method,param", [
+    ("PUT", "timeout"),
+    ("PUT", "master_timeout"),
+    ("PUT", "cluster_manager_timeout"),
+    ("DELETE", "timeout"),
+    ("DELETE", "master_timeout"),
+    ("GET", "master_timeout"),
+])
+def test_stored_scripts_validates_timeout_params(client, method, param):
+    body = {"script": {"lang": "painless", "source": "1"}} if method == "PUT" else None
+    r = client.request(method, "/_scripts/s1", params={param: "1"}, json=body)
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == (
+        f"failed to parse setting [{param}] with value [1] as a time value: unit is missing or unrecognized"
+    )
+
+
+def test_stored_scripts_rejects_array_body(client):
+    r = client.put(
+        "/_scripts/s1",
+        content="[]",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "parsing_exception"
+    assert r.json()["error"]["reason"] == "unexpected token [START_ARRAY], expected [{]"
