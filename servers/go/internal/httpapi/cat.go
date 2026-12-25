@@ -125,14 +125,10 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 		writeNoHandler(w, r)
 		return
 	}
-	if v, ok := r.URL.Query()["v"]; ok {
-		val := ""
-		if len(v) > 0 {
-			val = v[0]
-		}
-		if val != "" && val != "true" && val != "false" {
-			writeError(w, &apierr.Error{Type: "options_parse_exception",
-				Reason: "Failed to parse value [" + val + "] as only [true] or [false] are allowed.", Status: 400})
+	q := r.URL.Query()
+	for _, flag := range [...]string{"v", "help", "local", "ts", "full_id", "detailed", "active_only", "include_unloaded_segments"} {
+		if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+			writeError(w, apiErr)
 			return
 		}
 	}

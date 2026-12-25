@@ -2481,3 +2481,20 @@ def test_cat_templates_no_match(client):
     r = client.get(f"/_cat/templates/c01t-none-{uuid.uuid4().hex[:6]}", params={"format": "json"})
     assert r.status_code == 200
     assert r.json() == []
+
+
+@pytest.mark.parametrize("path,param", [
+    ("/_cat/indices", "v"),
+    ("/_cat/indices", "help"),
+    ("/_cat/indices", "local"),
+    ("/_cat/indices", "include_unloaded_segments"),
+    ("/_cat/health", "ts"),
+    ("/_cat/nodes", "full_id"),
+    ("/_cat/tasks", "detailed"),
+    ("/_cat/recovery", "active_only"),
+])
+def test_cat_rejects_invalid_boolean_params(client, path, param):
+    r = client.get(path, params={param: "bogus"})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == "Failed to parse value [bogus] as only [true] or [false] are allowed."

@@ -545,16 +545,18 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
         | "repositories" | "fielddata" | "tasks" => {}
         _ => return no_handler(&req.method, &req.path),
     }
-    if let Some(val) = req.param("v") {
-        if !val.is_empty() && val != "true" && val != "false" {
-            return err_response(ApiError::new(
-                "options_parse_exception",
-                &format!(
-                    "Failed to parse value [{}] as only [true] or [false] are allowed.",
-                    val
-                ),
-                400,
-            ));
+    for flag in [
+        "v",
+        "help",
+        "local",
+        "ts",
+        "full_id",
+        "detailed",
+        "active_only",
+        "include_unloaded_segments",
+    ] {
+        if let Err(e) = crate::http::shared::param_as_boolean(req, flag, false) {
+            return err_response(e);
         }
     }
     if req.bool_param("help") {
