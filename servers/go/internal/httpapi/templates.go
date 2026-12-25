@@ -498,10 +498,27 @@ func legacyGetView(tpl map[string]any) map[string]any {
 func (s *Server) handleLegacyTemplate(w http.ResponseWriter, r *http.Request, rest []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	q := r.URL.Query()
 	if len(rest) == 0 {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w, r, "GET", "HEAD")
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
 			return
+		}
+		if _, err := paramAsBoolean(q, "local", false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if _, err := paramAsBoolean(q, "flat_settings", false); err != nil {
+			writeError(w, err)
+			return
+		}
+		for _, k := range []string{"master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return
+				}
+			}
 		}
 		out := map[string]any{}
 		for n, tpl := range s.LegacyTemplates {
@@ -513,6 +530,30 @@ func (s *Server) handleLegacyTemplate(w http.ResponseWriter, r *http.Request, re
 	name := rest[0]
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
+		create, err := paramAsBoolean(q, "create", false)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if _, _, err := paramAsInt(q, "order"); err != nil {
+			writeError(w, err)
+			return
+		}
+		for _, k := range []string{"master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return
+				}
+			}
+		}
+		if err := validateKnownParams(r, map[string]bool{
+			"create": true, "order": true, "flat_settings": true, "include_type_name": true,
+			"master_timeout": true, "cluster_manager_timeout": true,
+		}, r.URL.Path); err != nil {
+			writeError(w, err)
+			return
+		}
 		body, apiErr := readJSON(r)
 		if apiErr != nil {
 			writeError(w, apiErr)
@@ -524,7 +565,7 @@ func (s *Server) handleLegacyTemplate(w http.ResponseWriter, r *http.Request, re
 				Reason: "Validation Failed: 1: index patterns are missing;"})
 			return
 		}
-		if paramBool(r, "create") {
+		if create {
 			if _, exists := s.LegacyTemplates[name]; exists {
 				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 					Reason: "index_template [" + name + "] already exists"})
@@ -535,6 +576,20 @@ func (s *Server) handleLegacyTemplate(w http.ResponseWriter, r *http.Request, re
 		s.bumpState()
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 	case http.MethodDelete:
+		for _, k := range []string{"master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return
+				}
+			}
+		}
+		if err := validateKnownParams(r, map[string]bool{
+			"master_timeout": true, "cluster_manager_timeout": true,
+		}, r.URL.Path); err != nil {
+			writeError(w, err)
+			return
+		}
 		if _, ok := s.LegacyTemplates[name]; !ok {
 			writeError(w, &apierr.Error{Type: "index_template_missing_exception", Status: 404,
 				Reason: "index_template [" + name + "] missing"})
@@ -544,6 +599,18 @@ func (s *Server) handleLegacyTemplate(w http.ResponseWriter, r *http.Request, re
 		s.bumpState()
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 	case http.MethodGet, http.MethodHead:
+		if _, err := paramAsBoolean(q, "local", false); err != nil {
+			writeError(w, err)
+			return
+		}
+		for _, k := range []string{"master_timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return
+				}
+			}
+		}
 		out := map[string]any{}
 		for n, tpl := range s.LegacyTemplates {
 			if n == name || wildcard.Match(name, n) {
@@ -552,6 +619,10 @@ func (s *Server) handleLegacyTemplate(w http.ResponseWriter, r *http.Request, re
 		}
 		if len(out) == 0 {
 			writeJSON(w, 404, map[string]any{})
+			return
+		}
+		if _, err := paramAsBoolean(q, "flat_settings", false); err != nil {
+			writeError(w, err)
 			return
 		}
 		writeJSON(w, 200, out)

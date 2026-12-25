@@ -3253,3 +3253,38 @@ def test_index_inspection_endpoints_validate_bool_params(client, path, param):
     assert r.status_code == 400, r.text
     assert _err(r) == "illegal_argument_exception"
     assert _reason(r) == "Failed to parse value [bogus] as only [true] or [false] are allowed."
+
+
+@pytest.mark.parametrize("method,path,params,body,reason", [
+    ("GET", "/_template/t1", {"local": "bogus"}, None,
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", "/_template/t1", {"master_timeout": "1"}, None,
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("GET", "/_template/t1", {"cluster_manager_timeout": "1"}, None,
+     "failed to parse setting [cluster_manager_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("PUT", "/_template/t1", {"create": "bogus"}, {"index_patterns": ["t-*"]},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("PUT", "/_template/t1", {"order": "bogus"}, {"index_patterns": ["t-*"]},
+     "Failed to parse int parameter [order] with value [bogus]"),
+    ("PUT", "/_template/t1", {"master_timeout": "1"}, {"index_patterns": ["t-*"]},
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("PUT", "/_template/t1", {"timeout": "1"}, {"index_patterns": ["t-*"]},
+     "request [/_template/t1] contains unrecognized parameter: [timeout]"),
+    ("DELETE", "/_template/t1", {"master_timeout": "1"}, None,
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("DELETE", "/_template/t1", {"timeout": "1"}, None,
+     "request [/_template/t1] contains unrecognized parameter: [timeout]"),
+])
+def test_legacy_template_validates_query_params(client, method, path, params, body, reason):
+    r = client.request(method, path, params=params, json=body)
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == reason
+
+
+def test_legacy_template_root_rejects_post(client):
+    r = client.post("/_template", json={})
+    assert r.status_code == 405, r.text
+    assert r.json()["error"] == (
+        "Incorrect HTTP method for uri [/_template] and method [POST], allowed: [GET]"
+    )

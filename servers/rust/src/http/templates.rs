@@ -783,8 +783,23 @@ fn legacy_get_view(tpl: &Map<String, Value>) -> Value {
 
 pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> Response {
     if rest.is_empty() {
-        if req.method != "GET" && req.method != "HEAD" {
-            return method_not_allowed(req, &["GET", "HEAD"]);
+        if req.method != "GET" {
+            return method_not_allowed(req, &["GET"]);
+        }
+        if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
+            return err_response(e);
+        }
+        if let Err(e) = crate::http::shared::param_as_boolean(req, "flat_settings", false) {
+            return err_response(e);
+        }
+        for k in ["master_timeout", "cluster_manager_timeout"] {
+            if let Some(raw) = req.param(k) {
+                if !raw.is_empty() {
+                    if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                        return err_response(ApiError::bad(&msg));
+                    }
+                }
+            }
         }
         let mut out = Map::new();
         let mut names: Vec<String> = store.legacy_templates.keys().cloned().collect();
@@ -797,6 +812,58 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
     let name = &rest[0];
     match req.method.as_str() {
         "PUT" | "POST" => {
+            let create = match crate::http::shared::param_as_boolean(req, "create", false) {
+                Ok(v) => v,
+                Err(e) => return err_response(e),
+            };
+            if req.param("order").is_some() {
+                if let Err(e) = crate::http::shared::param_as_int(req, "order") {
+                    return err_response(e);
+                }
+            }
+            for k in ["master_timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
+            const ALLOWED_PUT: &[&str] = &[
+                "create",
+                "order",
+                "flat_settings",
+                "include_type_name",
+                "master_timeout",
+                "cluster_manager_timeout",
+                "pretty",
+                "human",
+                "error_trace",
+                "filter_path",
+                "source",
+                "source_content_type",
+            ];
+            let mut bad: Vec<&str> = req
+                .query
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .filter(|k| !ALLOWED_PUT.contains(k))
+                .collect();
+            if !bad.is_empty() {
+                bad.sort();
+                let label = if bad.len() == 1 {
+                    "parameter"
+                } else {
+                    "parameters"
+                };
+                return err_response(ApiError::bad(&format!(
+                    "request [{}] contains unrecognized {}: [{}]",
+                    req.path,
+                    label,
+                    bad.join(", ")
+                )));
+            }
             let body = match req.json_body() {
                 Ok(b) => b,
                 Err(e) => return err_response(e),
@@ -808,7 +875,7 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
                     400,
                 ));
             }
-            if req.bool_param("create") && store.legacy_templates.contains_key(name) {
+            if create && store.legacy_templates.contains_key(name) {
                 return err_response(ApiError::new(
                     "illegal_argument_exception",
                     &format!("index_template [{}] already exists", name),
@@ -820,6 +887,43 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
             json_response(200, json!({"acknowledged": true}))
         }
         "DELETE" => {
+            for k in ["master_timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
+            const ALLOWED_DEL: &[&str] = &[
+                "master_timeout",
+                "cluster_manager_timeout",
+                "pretty",
+                "human",
+                "error_trace",
+                "filter_path",
+            ];
+            let mut bad: Vec<&str> = req
+                .query
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .filter(|k| !ALLOWED_DEL.contains(k))
+                .collect();
+            if !bad.is_empty() {
+                bad.sort();
+                let label = if bad.len() == 1 {
+                    "parameter"
+                } else {
+                    "parameters"
+                };
+                return err_response(ApiError::bad(&format!(
+                    "request [{}] contains unrecognized {}: [{}]",
+                    req.path,
+                    label,
+                    bad.join(", ")
+                )));
+            }
             if !store.legacy_templates.contains_key(name) {
                 return err_response(ApiError::new(
                     "index_template_missing_exception",
@@ -832,6 +936,18 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
             json_response(200, json!({"acknowledged": true}))
         }
         "GET" | "HEAD" => {
+            if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
+                return err_response(e);
+            }
+            for k in ["master_timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
             let mut out = Map::new();
             let mut names: Vec<String> = store.legacy_templates.keys().cloned().collect();
             names.sort();
@@ -842,6 +958,9 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
             }
             if out.is_empty() {
                 return json_response(404, json!({}));
+            }
+            if let Err(e) = crate::http::shared::param_as_boolean(req, "flat_settings", false) {
+                return err_response(e);
             }
             json_response(200, Value::Object(out))
         }
