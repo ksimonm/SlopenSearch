@@ -1254,8 +1254,29 @@ fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response
     }
 }
 
+fn validate_write_doc_params(req: &Req) -> Result<(), ApiError> {
+    for key in ["if_seq_no", "if_primary_term"] {
+        if let Some(raw) = req.param(key) {
+            if raw.parse::<i64>().is_err() {
+                return Err(ApiError::bad(&format!(
+                    "Failed to parse long parameter [{}] with value [{}]",
+                    key, raw
+                )));
+            }
+        }
+    }
+    crate::http::shared::param_as_int(req, "retry_on_conflict")?;
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return Err(ApiError::bad(&reason));
+        }
+    }
+    Ok(())
+}
+
 pub fn handle_delete_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
+    if let Err(e) = validate_write_doc_params(req) { return err_response(e); }
     if let Some(r) = check_refresh(req) { return r; }
     if let Some(access) = &req.index_access {
         if let Err(e) = access.write_target(store, name, DELETE, false) {
@@ -1599,6 +1620,7 @@ fn deep_merge(dst: &mut Map<String, Value>, patch: &Map<String, Value>) {
 
 pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
+    if let Err(e) = validate_write_doc_params(req) { return err_response(e); }
     if let Some(r) = check_refresh(req) { return r; }
     if let Some(access) = &req.index_access {
         if let Err(e) = access.write_target(store, name, UPDATE, false) {

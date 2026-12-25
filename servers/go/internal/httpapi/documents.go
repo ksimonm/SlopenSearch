@@ -187,6 +187,27 @@ func plannedVersion(idx *model.Index, id string, r *http.Request) (int64, *apier
 	}
 }
 
+func validateWriteDocParams(r *http.Request) *apierr.Error {
+	q := r.URL.Query()
+	for _, key := range [...]string{"if_seq_no", "if_primary_term"} {
+		if q.Has(key) {
+			raw := q.Get(key)
+			if _, err := strconv.ParseInt(raw, 10, 64); err != nil {
+				return apierr.BadRequest("Failed to parse long parameter [" + key + "] with value [" + raw + "]")
+			}
+		}
+	}
+	if _, _, err := paramAsInt(q, "retry_on_conflict"); err != nil {
+		return err
+	}
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout"); reason != "" {
+			return apierr.BadRequest(reason)
+		}
+	}
+	return nil
+}
+
 func checkIfSeq(r *http.Request, idx *model.Index, id string) *apierr.Error {
 	q := r.URL.Query()
 	seqRaw, hasSeq := q["if_seq_no"]
@@ -1020,6 +1041,10 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 		return
 	}
 	if err := unknownParams(r, deleteDocParams); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := validateWriteDocParams(r); err != nil {
 		writeError(w, err)
 		return
 	}

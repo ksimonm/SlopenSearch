@@ -1333,6 +1333,30 @@ def test_update_upsert_with_doc(client, idx):
     assert _src(client, idx, "1").json() == {"a": 1, "init": True}
 
 
+@pytest.mark.parametrize("method,path,params,reason", [
+    ("POST", "/{idx}/_update/1", {"retry_on_conflict": "bogus"},
+     "Failed to parse int parameter [retry_on_conflict] with value [bogus]"),
+    ("POST", "/{idx}/_update/1", {"if_seq_no": "bogus"},
+     "Failed to parse long parameter [if_seq_no] with value [bogus]"),
+    ("POST", "/{idx}/_update/1", {"if_primary_term": "bogus"},
+     "Failed to parse long parameter [if_primary_term] with value [bogus]"),
+    ("POST", "/{idx}/_update/1", {"timeout": "1"},
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("DELETE", "/{idx}/_doc/1", {"if_seq_no": "bogus"},
+     "Failed to parse long parameter [if_seq_no] with value [bogus]"),
+    ("DELETE", "/{idx}/_doc/1", {"if_primary_term": "bogus"},
+     "Failed to parse long parameter [if_primary_term] with value [bogus]"),
+    ("DELETE", "/{idx}/_doc/1", {"timeout": "1"},
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+])
+def test_doc_write_validates_query_params(client, idx, method, path, params, reason):
+    r = client.request(method, path.format(idx=idx), params=params,
+                       json={"doc": {"a": 1}} if method == "POST" else None)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == reason
+
+
 def test_update_script_with_upsert_does_not_run_script_on_insert(client, idx):
     body = {"script": {"source": "ctx._source.c += 1"}, "upsert": {"c": 10}}
     r = client.post(f"/{idx}/_update/1", json=body)

@@ -36,6 +36,10 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, err)
 		return
 	}
+	if err := validateWriteDocParams(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	if _, ok := r.URL.Query()["version"]; ok {
 		writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 			Reason: "Validation Failed: 1: version is not allowed in update requests;"})
