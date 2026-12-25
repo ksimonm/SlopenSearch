@@ -30,6 +30,19 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
     }
     match req.method.as_str() {
         "GET" if segs.len() == 1 => {
+            for key in ["cluster_manager_timeout", "master_timeout"] {
+                let Some(value) = req.param(key) else { continue };
+                if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+                    return err_response(ApiError::new(
+                        "parse_exception",
+                        "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                        400,
+                    ));
+                }
+                if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+                    return err_response(ApiError::bad(&reason));
+                }
+            }
             let out: Map<String, Value> = store
                 .pipelines
                 .iter()
@@ -37,6 +50,7 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
                 .collect();
             json_response(200, Value::Object(out))
         }
+        _ if segs.len() == 1 => crate::http::method_not_allowed(req, &["GET"]),
         "GET" if segs.len() == 2 => {
             let name = &segs[1];
             if name.contains(',') || name.contains('*') || name.contains('?') {
@@ -53,7 +67,7 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
                 None => json_response(404, json!({})),
             }
         }
-        "PUT" | "POST" if segs.len() == 2 && segs[1] != "_simulate" => {
+        "PUT" if segs.len() == 2 && segs[1] != "_simulate" => {
             let body = match req.json_body() {
                 Ok(b) => b,
                 Err(e) => return err_response(e),
@@ -67,7 +81,7 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
                 Err(e) => err_response(e),
             }
         }
-        "DELETE" if segs.len() == 2 => {
+        "DELETE" if segs.len() == 2 && segs[1] != "_simulate" => {
             let name = &segs[1];
             if store.pipelines.remove(name).is_some() {
                 json_response(200, json!({"acknowledged": true}))
@@ -85,6 +99,9 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
                 Err(e) => return err_response(crate::mapping::nonstd_json::find(&req.body).map_or(e, |t| t.ingest_error())),
             };
             simulate(store, req.bool_param("verbose"), body, None)
+        }
+        _ if segs.len() == 2 && segs[1] != "_simulate" => {
+            crate::http::method_not_allowed(req, &["PUT", "DELETE", "GET"])
         }
         "POST" if segs.len() == 3 && segs[2] == "_simulate" => {
             let body = match req.json_body() {

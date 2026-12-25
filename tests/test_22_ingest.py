@@ -247,6 +247,38 @@ def test_empty_processor_list_is_valid(client, pipeline_factory):
     assert client.get(f"/_ingest/pipeline/{name}").json()[name] == {"processors": []}
 
 
+@pytest.mark.parametrize("method,path,allow,allowed_msg", [
+    ("POST", "/_ingest/pipeline", "GET", "GET"),
+    ("PUT", "/_ingest/pipeline", "GET", "GET"),
+    ("DELETE", "/_ingest/pipeline", "GET", "GET"),
+    ("POST", "/_ingest/pipeline/mypipe", "PUT,DELETE,GET", "PUT, DELETE, GET"),
+])
+def test_pipeline_wrong_method_405(client, method, path, allow, allowed_msg):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == allow
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed_msg}]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("params,etype,reason", [
+    ({"master_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"cluster_manager_timeout": "-2s"}, "illegal_argument_exception",
+     "failed to parse setting [cluster_manager_timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ({"master_timeout": "1s", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+])
+def test_pipeline_validates_cluster_manager_timeout(client, params, etype, reason):
+    r = client.get("/_ingest/pipeline", params=params)
+    assert r.status_code == 400, r.text
+    err = r.json()["error"]
+    assert err["type"] == etype
+    assert err["reason"] == reason
+
+
 @pytest.mark.parametrize(
     "body,reason,extra",
     [

@@ -59,6 +59,21 @@ func (s *Server) handleIngestRoute(w http.ResponseWriter, r *http.Request, segs 
 			methodNotAllowed(w, r, "GET")
 			return true
 		}
+		q := r.URL.Query()
+		for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+			if !q.Has(key) {
+				continue
+			}
+			if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+				writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+					Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."})
+				return true
+			}
+			if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+				writeError(w, apierr.BadRequest(reason))
+				return true
+			}
+		}
 		s.ingestMu.RLock()
 		out := map[string]any{}
 		for name, body := range s.IngestPipelines {
@@ -119,7 +134,7 @@ func (s *Server) handleIngestRoute(w http.ResponseWriter, r *http.Request, segs 
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 		return true
 	}
-	methodNotAllowed(w, r, "GET", "PUT", "DELETE")
+	methodNotAllowed(w, r, "PUT", "DELETE", "GET")
 	return true
 }
 
