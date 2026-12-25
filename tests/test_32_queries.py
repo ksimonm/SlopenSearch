@@ -2745,3 +2745,15 @@ def test_multi_match_empty_and_missing_query(client, cq):
 
 def test_query_string_star_colon_star_matches_all(client, cq):
     assert len(_q(client, cq, {"query_string": {"query": "*:*"}})) == 5
+
+
+@pytest.mark.parametrize("query,etype,reason", [
+    ({"span_term": {}}, "illegal_argument_exception", "field name is null or empty"),
+    ({"span_or": {}}, "parsing_exception", "span_or must include [clauses]"),
+    ({"more_like_this": {"like": "fox", "max_query_terms": -1}},
+     "illegal_argument_exception", "requires 'maxQueryTerms' to be greater than 0"),
+    ({"combined_fields": {"fields": ["title"]}}, "illegal_argument_exception", "Required [query]"),
+])
+def test_span_mlt_and_combined_fields_validation_errors(client, cq, query, etype, reason):
+    r = _raw(client, cq, {"query": query})
+    _parse_error(r, reason, etype=etype)

@@ -208,6 +208,19 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 						Reason: "more_like_this requires 'like' to be specified",
 						Clause: "more_like_this", ClauseEnd: true, NoCausedBy: true}
 				}
+				if mq, has := bm["max_query_terms"]; has && mq != nil {
+					if f, ok := jsonv.ToFloat(mq); ok && int(f) <= 0 {
+						return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+							Reason: "requires 'maxQueryTerms' to be greater than 0", ForceTop: true}
+					}
+				}
+			}
+		case "combined_fields":
+			if bm, ok := raw.(map[string]any); ok {
+				if v, has := bm["query"]; !has || v == nil {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "Required [query]", ForceTop: true}
+				}
 			}
 		case "query_string":
 			if bm, ok := raw.(map[string]any); ok {
@@ -287,7 +300,27 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 					return err
 				}
 			}
-		case "span_near", "span_or":
+		case "span_term":
+			if m, ok := raw.(map[string]any); ok {
+				if _, _, has := singleEntry(m); !has {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "field name is null or empty", ForceTop: true}
+				}
+			}
+		case "span_or":
+			if bm, ok := raw.(map[string]any); ok {
+				clauses := AsQueryList(bm["clauses"])
+				if len(clauses) == 0 {
+					return &apierr.Error{Type: "parsing_exception", Status: 400,
+						Reason: "span_or must include [clauses]", Clause: "span_or", NoCausedBy: true}
+				}
+				for _, q := range clauses {
+					if err := validateNestedQuery(idx, q); err != nil {
+						return err
+					}
+				}
+			}
+		case "span_near":
 			if bm, ok := raw.(map[string]any); ok {
 				for _, q := range AsQueryList(bm["clauses"]) {
 					if err := validateNestedQuery(idx, q); err != nil {

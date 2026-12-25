@@ -860,6 +860,39 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
+            "more_like_this" => {
+                if let Some(bm) = body.as_object() {
+                    if let Some(mq) = bm.get("max_query_terms").and_then(to_f64) {
+                        if (mq as i64) <= 0 {
+                            return Err(ApiError::bad(
+                                "requires 'maxQueryTerms' to be greater than 0",
+                            ));
+                        }
+                    }
+                }
+            }
+            "combined_fields" => {
+                if let Some(bm) = body.as_object() {
+                    if bm.get("query").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(ApiError::bad("Required [query]"));
+                    }
+                }
+            }
+            "span_term" => {
+                if let Some(m) = body.as_object() {
+                    if !m.keys().any(|k| k != "boost" && k != "_name") {
+                        return Err(ApiError::bad("field name is null or empty"));
+                    }
+                }
+            }
+            "span_or" => {
+                if let Some(bm) = body.as_object() {
+                    let clauses = bm.get("clauses").and_then(|v| v.as_array());
+                    if clauses.map(|a| a.is_empty()).unwrap_or(true) {
+                        return Err(ApiError::parsing("span_or must include [clauses]"));
+                    }
+                }
+            }
             _ => {}
         }
     }
