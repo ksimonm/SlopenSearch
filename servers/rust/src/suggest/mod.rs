@@ -190,8 +190,24 @@ fn term_suggester(
     let accuracy = num_opt(body, &["accuracy"]).unwrap_or(0.5) as f32;
     let max_term_freq = num_opt(body, &["max_term_freq"]).unwrap_or(0.01) as f32;
     let min_doc_freq = num_opt(body, &["min_doc_freq"]).unwrap_or(0.0) as f32;
-    let prefix_len = num_opt(body, &["prefix_length", "prefix_len"]).unwrap_or(1.0) as usize;
-    let min_word = num_opt(body, &["min_word_length", "min_word_len"]).unwrap_or(4.0) as usize;
+    let prefix_len_i64 = num_opt(body, &["prefix_length", "prefix_len"]).unwrap_or(1.0) as i64;
+    if prefix_len_i64 < 0 {
+        return Err(ApiError::new(
+            "illegal_argument_exception",
+            "prefixLength must be positive",
+            400,
+        ));
+    }
+    let min_word_i64 = num_opt(body, &["min_word_length", "min_word_len"]).unwrap_or(4.0) as i64;
+    if min_word_i64 < 1 {
+        return Err(ApiError::new(
+            "illegal_argument_exception",
+            "minWordLength must be greater or equal to 1",
+            400,
+        ));
+    }
+    let prefix_len = prefix_len_i64 as usize;
+    let min_word = min_word_i64 as usize;
     let text = match spec.get("text").and_then(value_to_string).or_else(|| global_text.map(|s| s.to_string())) {
         Some(t) => t,
         None => {

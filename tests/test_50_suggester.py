@@ -1523,3 +1523,14 @@ def test_suggest_must_be_an_object(client, freq_index):
     err = _error(client, freq_index, {"suggest": "x"})
     assert err["type"] == "parsing_exception"
     assert err["reason"] == "Unknown key for a VALUE_STRING in [suggest]."
+
+
+@pytest.mark.parametrize("opts,reason", [
+    ({"prefix_length": -1}, "prefixLength must be positive"),
+    ({"min_word_length": 0}, "minWordLength must be greater or equal to 1"),
+    ({"min_word_length": -1}, "minWordLength must be greater or equal to 1"),
+])
+def test_term_suggester_invalid_lengths_rejected(client, freq_index, opts, reason):
+    err = _error(client, freq_index, {"suggest": {"s": {"text": "mous", "term": {"field": "body", **opts}}}})
+    assert err["type"] == "illegal_argument_exception"
+    assert err["reason"] == reason

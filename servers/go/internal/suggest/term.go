@@ -124,7 +124,13 @@ func termSuggester(spec, body map[string]any, indices []*model.Index, globalText
 	accuracy := num("accuracy", 0.5)
 	maxTermFreq := num("max_term_freq", 0.01)
 	prefixLen := int(num("prefix_length", 1))
+	if prefixLen < 0 {
+		return nil, suggestIllegal("prefixLength must be positive")
+	}
 	minWordLen := int(num("min_word_length", 4))
+	if minWordLen < 1 {
+		return nil, suggestIllegal("minWordLength must be greater or equal to 1")
+	}
 	minDocFreq := num("min_doc_freq", 0)
 
 	var idx *model.Index
