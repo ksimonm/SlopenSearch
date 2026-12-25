@@ -3219,6 +3219,19 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             _ => {}
         }
     }
+    if let Err(e) = shared::param_as_int(req, "from") {
+        return err_response(e);
+    }
+    match shared::param_as_int(req, "terminate_after") {
+        Ok(Some(n)) if n < 0 => return err_response(ApiError::bad("terminateAfter must be > 0")),
+        Err(e) => return err_response(e),
+        _ => {}
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     if let Some(op) = req.param("default_operator") {
         if !op.eq_ignore_ascii_case("and") && !op.eq_ignore_ascii_case("or") {
             return err_response(ApiError::new(

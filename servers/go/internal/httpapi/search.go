@@ -483,14 +483,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, err)
 		return
 	}
-	for _, tv := range []string{urlQuery.Get("timeout")} {
-		if tv == "" {
-			continue
-		}
-		if !validTimeoutString(tv) {
-			writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "failed to parse [" + tv + "]"})
+	if urlQuery.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(urlQuery.Get("timeout"), "timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
 			return
 		}
+	}
+	if n, present, err := paramAsInt(urlQuery, "terminate_after"); err != nil {
+		writeError(w, err)
+		return
+	} else if present && n < 0 {
+		writeError(w, apierr.BadRequest("terminateAfter must be > 0"))
+		return
+	}
+	if _, _, err := paramAsInt(urlQuery, "from"); err != nil {
+		writeError(w, err)
+		return
 	}
 	if bt, ok := body["timeout"].(string); ok && bt != "" && !validTimeoutString(bt) {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "failed to parse [" + bt + "]"})

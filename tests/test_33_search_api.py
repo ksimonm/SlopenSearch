@@ -3468,6 +3468,18 @@ def test_search_rejects_invalid_boolean_flags(client, corpus, param):
     assert err["reason"] == "Failed to parse value [bogus] as only [true] or [false] are allowed."
 
 
+@pytest.mark.parametrize("params,reason", [
+    ({"from": "bogus"}, "Failed to parse int parameter [from] with value [bogus]"),
+    ({"terminate_after": "bogus"}, "Failed to parse int parameter [terminate_after] with value [bogus]"),
+    ({"terminate_after": "-1"}, "terminateAfter must be > 0"),
+    ({"timeout": "1"}, "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"timeout": "-2s"}, "failed to parse setting [timeout] with value [-2s] as a time value: negative durations are not supported"),
+])
+def test_search_rejects_invalid_numeric_and_timeout_params(client, corpus, params, reason):
+    err = _err(_search(client, corpus, {"size": 0}, **params), 400, "illegal_argument_exception")
+    assert err["reason"] == reason
+
+
 @pytest.mark.parametrize("param,value", [
     ("batched_reduce_size", "maybe"),
     ("pre_filter_shard_size", "maybe"),
