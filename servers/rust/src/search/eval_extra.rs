@@ -115,13 +115,10 @@ fn fields_of(v: Option<&Value>) -> Vec<String> {
 
 impl<'a> QueryCtx<'a> {
     pub fn eval_multi_match(&self, bm: &Map<String, Value>) -> Result<(bool, f64), ApiError> {
-        let query = bm
-            .get("query")
-            .and_then(value_to_string)
-            .unwrap_or_default();
-        if query.is_empty() {
-            return Err(err_parsing("[multi_match] requires 'query'"));
-        }
+        let Some(raw_q) = bm.get("query").filter(|v| !v.is_null()) else {
+            return Err(err_parsing("No text specified for multi_match query"));
+        };
+        let query = value_to_string(raw_q).unwrap_or_default();
         let typ = bm
             .get("type")
             .and_then(|t| t.as_str())
@@ -146,8 +143,19 @@ impl<'a> QueryCtx<'a> {
                 "Fuzziness not allowed for type [cross_fields]",
             ));
         }
-        let mut fields = fields_of(bm.get("fields"));
         let boost = bm.get("boost").and_then(to_f64).unwrap_or(1.0);
+        if query.is_empty() {
+            if bm
+                .get("zero_terms_query")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("all"))
+                .unwrap_or(false)
+            {
+                return Ok((true, boost));
+            }
+            return Ok((false, 0.0));
+        }
+        let mut fields = fields_of(bm.get("fields"));
         let tie = bm.get("tie_breaker").and_then(to_f64).unwrap_or(0.0);
         if fields.is_empty() {
             fields = vec!["*".to_string()];

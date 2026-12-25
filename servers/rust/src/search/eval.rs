@@ -851,6 +851,15 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
+            "multi_match" => {
+                if let Some(bm) = body.as_object() {
+                    if bm.get("query").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(ApiError::parsing(
+                            "No text specified for multi_match query",
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
     }

@@ -2734,3 +2734,10 @@ def test_misc_query_validation_errors(client, cq, query, etype, reason):
 def test_ids_dis_max_and_nested_validation_errors(client, cq, query, etype, reason):
     r = _raw(client, cq, {"query": query})
     _parse_error(r, reason, etype=etype)
+
+
+def test_multi_match_empty_and_missing_query(client, cq):
+    assert _q(client, cq, {"multi_match": {"query": "", "fields": ["title"]}}) == set()
+    assert len(_q(client, cq, {"multi_match": {"query": "", "fields": ["title"], "zero_terms_query": "all"}})) == 5
+    r = _raw(client, cq, {"query": {"multi_match": {"fields": ["title"]}}})
+    _parse_error(r, "No text specified for multi_match query", etype="parsing_exception")

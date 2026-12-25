@@ -244,10 +244,11 @@ func (c *QueryCtx) bm25FieldScore(field string, qtokens []string, operator strin
 }
 
 func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Error) {
-	query, _ := jsonv.ToString(bm["query"])
-	if query == "" {
-		return false, 0, apierr.Parsing("[multi_match] requires 'query'")
+	rawQ, hasQ := bm["query"]
+	if !hasQ || rawQ == nil {
+		return false, 0, apierr.Parsing("No text specified for multi_match query")
 	}
+	query, _ := jsonv.ToString(rawQ)
 	typ, _ := bm["type"].(string)
 	if typ == "" {
 		typ = "best_fields"
@@ -257,6 +258,16 @@ func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Err
 	default:
 		return false, 0, &apierr.Error{Type: "parse_exception", Status: 400,
 			Reason: "failed to parse [multi_match] query type [" + typ + "]. unknown type."}
+	}
+	boost := 1.0
+	if b, ok := jsonv.ToFloat(bm["boost"]); ok {
+		boost *= b
+	}
+	if query == "" {
+		if zt, _ := bm["zero_terms_query"].(string); strings.EqualFold(zt, "all") {
+			return true, boost, nil
+		}
+		return false, 0, nil
 	}
 	var fields []string
 	switch t := bm["fields"].(type) {
@@ -268,10 +279,6 @@ func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Err
 		}
 	case string:
 		fields = []string{t}
-	}
-	boost := 1.0
-	if b, ok := jsonv.ToFloat(bm["boost"]); ok {
-		boost *= b
 	}
 	tie := 0.0
 	if t, ok := jsonv.ToFloat(bm["tie_breaker"]); ok {

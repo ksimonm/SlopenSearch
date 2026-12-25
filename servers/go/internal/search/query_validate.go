@@ -225,6 +225,14 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 						Clause: "simple_query_string", NoCausedBy: true}
 				}
 			}
+		case "multi_match":
+			if bm, ok := raw.(map[string]any); ok {
+				if v, has := bm["query"]; !has || v == nil {
+					return &apierr.Error{Type: "parsing_exception", Status: 400,
+						Reason: "No text specified for multi_match query",
+						Clause: "multi_match", NoCausedBy: true}
+				}
+			}
 		case "function_score":
 			if err := validateFunctionScore(idx, raw); err != nil {
 				return err
