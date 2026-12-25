@@ -2701,3 +2701,22 @@ def test_term_query_malformed_errors(client, cq, term_body, etype, reason):
 def test_leaf_queries_empty_and_range_relation_errors(client, cq, query, reason):
     r = _raw(client, cq, {"query": query})
     _parse_error(r, reason, etype="illegal_argument_exception")
+
+
+@pytest.mark.parametrize("query,etype,reason", [
+    ({"exists": {"field": ""}}, "illegal_argument_exception", "field name is null or empty"),
+    ({"exists": {"field": "color", "bogus": 1}}, "parsing_exception", "[exists] query does not support [bogus]"),
+    ({"match_all": {"bogus": 1}}, "parsing_exception", "[match_all] unknown field [bogus]"),
+    ({"match_none": {"bogus": 1}}, "parsing_exception", "[match_none] query does not support [bogus]"),
+    ({"boosting": {"positive": {"match_all": {}}, "negative_boost": 0.5}},
+     "parsing_exception", "[boosting] query requires 'negative' query to be set'"),
+    ({"boosting": {"negative": {"match_all": {}}, "negative_boost": 0.5}},
+     "parsing_exception", "[boosting] query requires 'positive' query to be set'"),
+    ({"boosting": {"positive": {"match_all": {}}, "negative": {"match_all": {}}, "negative_boost": -0.5}},
+     "parsing_exception", "[boosting] query requires 'negative_boost' to be set to be a positive value'"),
+    ({"geo_distance": {"distance": "10km", "distance_type": "bogus", "loc": {"lat": 10, "lon": 20}}},
+     "illegal_argument_exception", "No geo distance for [bogus]"),
+])
+def test_misc_query_validation_errors(client, cq, query, etype, reason):
+    r = _raw(client, cq, {"query": query})
+    _parse_error(r, reason, etype=etype)

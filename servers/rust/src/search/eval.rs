@@ -668,6 +668,97 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
+            "match_all" => {
+                if let Some(bm) = body.as_object() {
+                    for k in bm.keys() {
+                        if k != "boost" && k != "_name" {
+                            return Err(ApiError::parsing(&format!(
+                                "[match_all] unknown field [{}]",
+                                k
+                            )));
+                        }
+                    }
+                }
+            }
+            "match_none" => {
+                if let Some(bm) = body.as_object() {
+                    for k in bm.keys() {
+                        if k != "boost" && k != "_name" {
+                            return Err(ApiError::parsing(&format!(
+                                "[match_none] query does not support [{}]",
+                                k
+                            )));
+                        }
+                    }
+                }
+            }
+            "exists" => {
+                if let Some(bm) = body.as_object() {
+                    for k in bm.keys() {
+                        if k != "field" && k != "boost" && k != "_name" {
+                            return Err(ApiError::parsing(&format!(
+                                "[exists] query does not support [{}]",
+                                k
+                            )));
+                        }
+                    }
+                    let empty = bm
+                        .get("field")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.is_empty())
+                        .unwrap_or(true);
+                    if empty {
+                        return Err(ApiError::bad("field name is null or empty"));
+                    }
+                }
+            }
+            "geo_distance" => {
+                if let Some(bm) = body.as_object() {
+                    if let Some(dt_val) = bm.get("distance_type") {
+                        if !dt_val.is_null() {
+                            let dt = dt_val.as_str().unwrap_or("");
+                            if !matches!(dt.to_ascii_lowercase().as_str(), "arc" | "plane") {
+                                let shown = dt_val
+                                    .as_str()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| dt_val.to_string());
+                                return Err(ApiError::bad(&format!(
+                                    "No geo distance for [{}]",
+                                    shown
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            "boosting" => {
+                if let Some(bm) = body.as_object() {
+                    if !bm.contains_key("positive") {
+                        return Err(ApiError::parsing(
+                            "[boosting] query requires 'positive' query to be set'",
+                        ));
+                    }
+                    if !bm.contains_key("negative") {
+                        return Err(ApiError::parsing(
+                            "[boosting] query requires 'negative' query to be set'",
+                        ));
+                    }
+                    let nb_bad = match bm.get("negative_boost") {
+                        None => true,
+                        Some(v) => v.as_f64().map(|f| f < 0.0).unwrap_or(false),
+                    };
+                    if nb_bad {
+                        return Err(ApiError::parsing(
+                            "[boosting] query requires 'negative_boost' to be set to be a positive value'",
+                        ));
+                    }
+                    for key in ["positive", "negative"] {
+                        if let Some(sub) = bm.get(key).and_then(|v| v.as_object()) {
+                            validate_query(idx, sub)?;
+                        }
+                    }
+                }
+            }
             "nested" | "has_child" | "has_parent" => {
                 if let Some(f) = body.get("query").and_then(|v| v.as_object()) {
                     validate_query(idx, f)?;

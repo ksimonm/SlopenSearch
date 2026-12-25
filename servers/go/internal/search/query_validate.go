@@ -102,9 +102,69 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 					}
 				}
 			}
+		case "match_all":
+			if bm, ok := raw.(map[string]any); ok {
+				for k := range bm {
+					if k != "boost" && k != "_name" {
+						return &apierr.Error{Type: "parsing_exception", Status: 400,
+							Reason: "[match_all] unknown field [" + k + "]",
+							Clause: k, NoCausedBy: true}
+					}
+				}
+			}
+		case "match_none":
+			if bm, ok := raw.(map[string]any); ok {
+				for k := range bm {
+					if k != "boost" && k != "_name" {
+						return &apierr.Error{Type: "parsing_exception", Status: 400,
+							Reason: "[match_none] query does not support [" + k + "]",
+							Clause: k, NoCausedBy: true}
+					}
+				}
+			}
+		case "exists":
+			if bm, ok := raw.(map[string]any); ok {
+				for k := range bm {
+					if k != "field" && k != "boost" && k != "_name" {
+						return &apierr.Error{Type: "parsing_exception", Status: 400,
+							Reason: "[exists] query does not support [" + k + "]",
+							Clause: k, NoCausedBy: true}
+					}
+				}
+				if f, ok := bm["field"].(string); !ok || f == "" {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason:   "field name is null or empty",
+						ForceTop: true}
+				}
+			}
+		case "geo_distance":
+			if bm, ok := raw.(map[string]any); ok {
+				if dtRaw, has := bm["distance_type"]; has && dtRaw != nil {
+					dt, _ := dtRaw.(string)
+					switch strings.ToLower(dt) {
+					case "arc", "plane":
+					default:
+						return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+							Reason:   "No geo distance for [" + mapping.PreviewValue(dtRaw) + "]",
+							ForceTop: true}
+					}
+				}
+			}
 		case "boosting":
 			if bm, ok := raw.(map[string]any); ok {
-				if _, has := bm["negative_boost"]; !has {
+				if _, has := bm["positive"]; !has {
+					return &apierr.Error{Type: "parsing_exception", Status: 400, Clause: "boosting",
+						NoCausedBy: true,
+						Reason:     "[boosting] query requires 'positive' query to be set'"}
+				}
+				if _, has := bm["negative"]; !has {
+					return &apierr.Error{Type: "parsing_exception", Status: 400, Clause: "boosting",
+						NoCausedBy: true,
+						Reason:     "[boosting] query requires 'negative' query to be set'"}
+				}
+				nb, has := bm["negative_boost"]
+				nbVal, nbOK := jsonv.ToFloat(nb)
+				if !has || (nbOK && nbVal < 0) {
 					return &apierr.Error{Type: "parsing_exception", Status: 400, Clause: "boosting",
 						NoCausedBy: true,
 						Reason:     "[boosting] query requires 'negative_boost' to be set to be a positive value'"}
