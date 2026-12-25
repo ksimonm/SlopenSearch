@@ -40,10 +40,11 @@ fn stored_template_source(store: &Store, id: &str) -> Result<Value, ApiError> {
     Ok(script.get("source").cloned().unwrap_or(Value::Null))
 }
 
-fn inline_template_source(body: &Map<String, Value>) -> Option<&Value> {
-    body.get("source")
-        .or_else(|| body.get("inline"))
-        .or_else(|| body.get("template"))
+fn last_template_script(body: &Map<String, Value>) -> Option<(&str, &Value)> {
+    body.iter()
+        .rev()
+        .map(|(key, value)| (key.as_str(), value))
+        .find(|(key, _)| matches!(*key, "source" | "inline" | "template" | "id"))
 }
 
 const SEARCH_TEMPLATE_FIELDS: &[&str] = &["source", "inline", "template", "id", "params", "explain", "profile"];
@@ -176,20 +177,25 @@ fn template_source(
     path_id: Option<&str>,
 ) -> Result<Value, ApiError> {
     let empty_template = "Validation Failed: 1: template is missing;";
-    if let Some(src) = body.and_then(inline_template_source) {
-        if src.as_str() == Some("") {
-            return Err(ApiError::validation(empty_template));
-        }
-        return Ok(src.clone());
+    if let Some(id) = path_id {
+        return if id.is_empty() {
+            Err(ApiError::validation(empty_template))
+        } else {
+            stored_template_source(store, id)
+        };
     }
-    let id = path_id.or_else(|| body?.get("id")?.as_str());
-    match id {
-        Some("") => Err(ApiError::validation(empty_template)),
-        Some(id) => stored_template_source(store, id),
-        None => Err(ApiError::validation(
+    let Some((field, script)) = body.and_then(last_template_script) else {
+        return Err(ApiError::validation(
             "Validation Failed: 1: template is missing;2: template's script type is missing;",
-        )),
+        ));
+    };
+    if script.as_str() == Some("") {
+        return Err(ApiError::validation(empty_template));
     }
+    if let ("id", Some(id)) = (field, script.as_str()) {
+        return stored_template_source(store, id);
+    }
+    Ok(script.clone())
 }
 
 fn apply_search_option_fixes(body: &mut Value, template: Option<&Map<String, Value>>) -> Result<(), ApiError> {
@@ -553,13 +559,10 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
             if let Some(e) = template_field_error(template_body, lines[i + 1]) {
                 return Err(e);
             }
-            let mut scripts = ["source", "inline", "template", "id"]
-                .into_iter()
-                .filter_map(|key| body.get(key));
-            let Some(script) = scripts.next() else {
+            let Some((_, script)) = last_template_script(template_body) else {
                 return Err(ApiError::bad("Malformed search template"));
             };
-            empty_template = script.as_str() == Some("") && scripts.next().is_none();
+            empty_template = script.as_str() == Some("");
         }
         if !template {
             if let Some(e) = body_has_negative_param(&body) {

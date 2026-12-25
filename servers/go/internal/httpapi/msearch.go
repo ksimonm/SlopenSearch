@@ -358,12 +358,12 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 		}
 		item := msearchItem{header: h, body: body}
 		if template {
-			if apiErr := validateTemplateFields(body, lines[i+1]); apiErr != nil {
+			if apiErr := parseTemplateFields(body, lines[i+1]); apiErr != nil {
 				return nil, apiErr
 			}
 			scriptFields := 0
 			emptyScript := false
-			for _, key := range [...]string{"source", "inline", "template", "id"} {
+			for _, key := range templateScriptFields {
 				if value, exists := body[key]; exists {
 					scriptFields++
 					text, isString := value.(string)

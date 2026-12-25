@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -97,10 +98,35 @@ func (s *Server) renderTemplateText(body map[string]any) (string, *apierr.Error)
 var searchTemplateKeys = map[string]bool{"source": true, "inline": true, "template": true, "id": true, "params": true,
 	"explain": true, "profile": true}
 
-func validateTemplateFields(body map[string]any, raw string) *apierr.Error {
+var templateScriptFields = [...]string{"source", "inline", "template", "id"}
+
+func retainTemplateScript(body map[string]any, selected string) {
+	for _, key := range templateScriptFields {
+		if key != selected {
+			delete(body, key)
+		}
+	}
+}
+
+func parseTemplateFields(body map[string]any, raw string) *apierr.Error {
+	scripts := 0
+	needsOrder := false
 	for key, value := range body {
 		if !searchTemplateKeys[key] || unsupportedTemplateToken(key, value) != "" || invalidTemplateBoolean(key, value) {
-			return firstTemplateFieldError(body, raw)
+			needsOrder = true
+			break
+		}
+		if slices.Contains(templateScriptFields[:], key) {
+			scripts++
+		}
+	}
+	if needsOrder || scripts > 1 {
+		selected, apiErr := orderedTemplateScript(body, raw)
+		if apiErr != nil {
+			return apiErr
+		}
+		if selected != "" {
+			retainTemplateScript(body, selected)
 		}
 	}
 	return nil
@@ -158,22 +184,22 @@ func templateFieldError(raw string, offset int, message string) *apierr.Error {
 		Reason: fmt.Sprintf("[%d:%d] [search_template] %s", line, column, message)}
 }
 
-// The decoded map is enough for valid input. On errors, read the original
-// tokens to locate the first invalid field in the order it was sent.
-func firstTemplateFieldError(body map[string]any, raw string) *apierr.Error {
+// Read the original order to locate the first invalid field or choose the last script.
+func orderedTemplateScript(body map[string]any, raw string) (string, *apierr.Error) {
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	if _, err := decoder.Token(); err != nil {
-		return nil
+		return "", nil
 	}
+	selected := ""
 	for decoder.More() {
 		beforeKey := int(decoder.InputOffset())
 		token, err := decoder.Token()
 		if err != nil {
-			return nil
+			return "", nil
 		}
 		key, ok := token.(string)
 		if !ok {
-			return nil
+			return "", nil
 		}
 		if !searchTemplateKeys[key] {
 			offset := len(raw) - len(strings.TrimLeft(raw[beforeKey:], ", \t\r\n"))
@@ -181,24 +207,27 @@ func firstTemplateFieldError(body map[string]any, raw string) *apierr.Error {
 			if suggestion := unknownNameSuggestion(key, searchTemplateKeys); suggestion != "" {
 				reason += " " + suggestion
 			}
-			return templateFieldError(raw, offset, reason)
+			return "", templateFieldError(raw, offset, reason)
 		}
 		if invalidToken := unsupportedTemplateToken(key, body[key]); invalidToken != "" {
 			offset := len(raw) - len(strings.TrimLeft(raw[decoder.InputOffset():], ": \t\r\n"))
-			return templateFieldError(raw, offset, key+" doesn't support values of type: "+invalidToken)
+			return "", templateFieldError(raw, offset, key+" doesn't support values of type: "+invalidToken)
 		}
 		if value := body[key]; invalidTemplateBoolean(key, value) {
 			offset := len(raw) - len(strings.TrimLeft(raw[decoder.InputOffset():], ": \t\r\n"))
 			apiErr := templateFieldError(raw, offset, "failed to parse field ["+key+"]")
 			apiErr.CausedBy = apierr.BadRequest(fmt.Sprintf("Failed to parse value [%s] as only [true] or [false] are allowed.", value))
-			return apiErr
+			return "", apiErr
+		}
+		if slices.Contains(templateScriptFields[:], key) {
+			selected = key
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
-			return nil
+			return "", nil
 		}
 	}
-	return nil
+	return selected, nil
 }
 
 // renderTemplateBody renders a search template into a search request body.
@@ -260,7 +289,7 @@ func (s *Server) handleSearchTemplate(w http.ResponseWriter, r *http.Request, na
 		writeError(w, apiErr)
 		return
 	}
-	if apiErr := validateTemplateFields(body, string(raw)); apiErr != nil {
+	if apiErr := parseTemplateFields(body, string(raw)); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}
@@ -289,11 +318,12 @@ func (s *Server) handleRenderTemplate(w http.ResponseWriter, r *http.Request, id
 		writeError(w, apiErr)
 		return
 	}
-	if apiErr := validateTemplateFields(body, string(raw)); apiErr != nil {
+	if apiErr := parseTemplateFields(body, string(raw)); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}
 	if id != "" {
+		retainTemplateScript(body, "id")
 		body["id"] = id
 	}
 	out, apiErr := s.renderTemplateText(body)

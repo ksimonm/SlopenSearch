@@ -2898,6 +2898,20 @@ def test_render_template_legacy_source_alias(client):
     assert _ok(r) == {"template_output": {"tag": "a"}}
 
 
+@pytest.mark.parametrize("first,last", [("source", "inline"), ("template", "source"), ("inline", "template")])
+def test_render_template_uses_last_inline_source(client, first, last):
+    body = {first: {"tag": "first"}, last: {"tag": "last"}}
+    assert _ok(client.post("/_render/template", json=body)) == {"template_output": {"tag": "last"}}
+
+
+def test_render_template_path_id_overrides_inline_source(client, stored_scripts):
+    sid = _uid("sa-template-path")
+    stored_scripts.append(sid)
+    _ok(client.put(f"/_scripts/{sid}", json={"script": {"lang": "mustache", "source": {"tag": "stored"}}}))
+    r = client.post(f"/_render/template/{sid}", json={"source": {"tag": "inline"}})
+    assert _ok(r) == {"template_output": {"tag": "stored"}}
+
+
 @pytest.mark.parametrize("endpoint", ["_render/template", "_search/template", "missing/_search/template"])
 @pytest.mark.parametrize("field", ["source", "inline", "template", "id"])
 def test_single_template_validates_empty_script(client, endpoint, field):
@@ -4138,6 +4152,33 @@ def test_template_rejects_invalid_boolean_strings(client, path, field, value):
         "type": "illegal_argument_exception",
         "reason": f"Failed to parse value [{value}] as only [true] or [false] are allowed.",
     }
+
+
+def test_msearch_template_uses_last_script_field(client, corpus, stored_scripts):
+    sid = _uid("sa-template-order")
+    stored_scripts.append(sid)
+    _ok(client.put(f"/_scripts/{sid}", json={"script": {"lang": "mustache", "source": {"size": 2}}}))
+    path = f"/{corpus}/_msearch/template"
+    r = _msearch(client, [
+        {}, {"id": sid, "inline": {"size": 1}},
+        {}, {"source": "", "id": sid},
+        {}, {"source": "", "template": {"size": 1}},
+    ], path=path)
+    items = _ok(r)["responses"]
+    assert [item["status"] for item in items] == [200, 200, 200]
+    assert [len(item["hits"]["hits"]) for item in items] == [1, 2, 1]
+    r = client.post(f"/{corpus}/_search/template", json={"source": {"size": 0}, "id": sid})
+    assert len(_ok(r)["hits"]["hits"]) == 2
+
+
+@pytest.mark.parametrize("body", [
+    {"template": {"size": 0}, "inline": ""},
+    {"source": {"size": 0}, "id": ""},
+])
+def test_msearch_template_rejects_last_empty_script_field(client, body):
+    r = _msearch(client, [{}, {"source": {"size": 0}}, {}, body], path="/_msearch/template")
+    err = _err(r, 400, "action_request_validation_exception")
+    assert err["reason"] == "Validation Failed: 1: template is missing;"
 
 
 @pytest.mark.parametrize("endpoint,body", [
