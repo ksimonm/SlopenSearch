@@ -12,13 +12,32 @@ import (
 )
 
 func (s *Server) handleValidateQuery(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
+	q := r.URL.Query()
+	explainFlag, apiErr := paramAsBoolean(q, "explain", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	rewriteFlag, apiErr := paramAsBoolean(q, "rewrite", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	allShards, apiErr := paramAsBoolean(q, "all_shards", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	body, apiErr := readJSON(r)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}
-	explain := r.URL.Query().Get("explain") == "true" || r.URL.Query().Get("rewrite") == "true"
-	allShards := r.URL.Query().Get("all_shards") == "true"
+	explain := explainFlag || rewriteFlag
 	query, _ := body["query"].(map[string]any)
 	if vals, has := r.URL.Query()["q"]; has {
 		var qerr *apierr.Error

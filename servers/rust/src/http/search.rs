@@ -3695,6 +3695,21 @@ fn q_explanation(q: &str) -> String {
 }
 
 pub fn handle_validate_query(store: &mut Store, req: &Req, name: &str) -> Response {
+    if req.method != "GET" && req.method != "POST" {
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
+    let explain_flag = match crate::http::shared::param_as_boolean(req, "explain", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    let rewrite_flag = match crate::http::shared::param_as_boolean(req, "rewrite", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    let all_shards = match crate::http::shared::param_as_boolean(req, "all_shards", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
     let names = match resolve_for_query(store, req, name) {
         Ok(n) => n,
         Err(e) => return err_response(e),
@@ -3703,9 +3718,7 @@ pub fn handle_validate_query(store: &mut Store, req: &Req, name: &str) -> Respon
         Ok(b) => Value::Object(b),
         Err(e) => return err_response(e),
     };
-    let explain = req.param("explain") == Some("true")
-        || req.param("rewrite") == Some("true");
-    let all_shards = req.param("all_shards") == Some("true");
+    let explain = explain_flag || rewrite_flag;
     let idx_name = names.first().cloned().unwrap_or_else(|| name.to_string());
     let shards = json!({"total": 1, "successful": 1, "failed": 0});
     let query = body.get("query").cloned();
@@ -3720,9 +3733,14 @@ pub fn handle_validate_query(store: &mut Store, req: &Req, name: &str) -> Respon
             return json_response(200, json!({"valid": false}));
         }
     }
-    let idx = match store.indices.get(&idx_name) {
-        Some(i) => i,
-        None => return err_response(ApiError::not_found(&idx_name)),
+    let Some(idx) = store.indices.get(&idx_name) else {
+        if names.is_empty() {
+            return json_response(
+                200,
+                json!({"valid": true, "_shards": {"total": 0, "successful": 0, "failed": 0}}),
+            );
+        }
+        return err_response(ApiError::not_found(&idx_name));
     };
     if let Some(q) = qparam {
         let mut depth = 0i64;

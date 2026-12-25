@@ -2825,6 +2825,32 @@ def test_validate_missing_index(client):
          "index_not_found_exception")
 
 
+@pytest.mark.parametrize("path", ["/_validate/query", "/{corpus}/_validate/query"])
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_validate_wrong_method_405(client, corpus, path, method):
+    uri = path.format(corpus=corpus)
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("path", ["/_validate/query", "/{corpus}/_validate/query"])
+@pytest.mark.parametrize("param", ["explain", "rewrite", "all_shards"])
+def test_validate_rejects_invalid_boolean_params(client, corpus, path, param):
+    r = client.get(path.format(corpus=corpus), params={param: "bogus"})
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "Failed to parse value [bogus] as only [true] or [false] are allowed."
+
+
+def test_validate_all_indices_endpoint(client, corpus):
+    r = client.post("/_validate/query", json={"query": {"match_all": {}}})
+    assert _ok(r)["valid"] is True
+
+
 # ---------------------------------------------------------------------------
 # Search templates
 # ---------------------------------------------------------------------------

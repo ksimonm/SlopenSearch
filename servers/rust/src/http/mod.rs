@@ -844,6 +844,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             };
         }
         "_cat" => return cat::handle_cat(store, req, &segs[1..]),
+        "_validate" if segs.len() == 2 && segs[1] == "query" => {
+            return search::handle_validate_query(store, req, "");
+        }
         _ => {}
     }
 
