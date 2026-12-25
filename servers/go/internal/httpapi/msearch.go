@@ -236,6 +236,11 @@ func checkMsearchShardParams(q url.Values) *apierr.Error {
 var errMsearchNewline = &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 	Reason: "The msearch request must be terminated by a newline [\n]"}
 
+func msearchTemplateObjectError(column int, token string) *apierr.Error {
+	return &apierr.Error{Type: "x_content_parse_exception", Status: 400,
+		Reason: fmt.Sprintf("[1:%d] [search_template] Expected START_OBJECT but was: %s", column, token)}
+}
+
 // msearchItem is one header and body of an msearch request.
 type msearchItem struct {
 	header        msearchHeader
@@ -267,6 +272,9 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 		var v any = map[string]any{}
 		if strings.TrimSpace(lines[i]) == "" {
 			if body {
+				if template {
+					return nil, msearchTemplateObjectError(0, "null")
+				}
 				return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
 					Reason: "Expected [START_OBJECT] but found [null]", Fields: map[string]any{"line": 1, "col": 0}}
 			}
@@ -300,8 +308,24 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 			return nil, apiErr
 		}
 		body, _ := bv.(map[string]any)
+		if template && body == nil {
+			token := "VALUE_NULL"
+			switch bv.(type) {
+			case []any:
+				token = "START_ARRAY"
+			case string:
+				token = "VALUE_STRING"
+			case bool:
+				token = "VALUE_BOOLEAN"
+			case float64:
+				token = "VALUE_NUMBER"
+			}
+			rawBody := lines[i+1]
+			column := len(rawBody) - len(strings.TrimLeft(rawBody, " \r\t")) + 1
+			return nil, msearchTemplateObjectError(column, token)
+		}
 		item := msearchItem{header: h, body: body}
-		if template && body != nil {
+		if template {
 			scriptFields := 0
 			emptyScript := false
 			for _, key := range [...]string{"source", "inline", "template", "id"} {

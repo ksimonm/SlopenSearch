@@ -4046,6 +4046,17 @@ def test_msearch_template_object_without_script_rejects_batch(client, body):
     assert err["reason"] == "Malformed search template"
 
 
+@pytest.mark.parametrize("body,column,token", [
+    ("", 0, "null"), (" \t", 0, "null"), ("null", 1, "VALUE_NULL"),
+    (" \t[]", 3, "START_ARRAY"), ('"text"', 1, "VALUE_STRING"),
+    ("123", 1, "VALUE_NUMBER"), ("false", 1, "VALUE_BOOLEAN"),
+])
+def test_msearch_template_requires_object_line(client, body, column, token):
+    payload = '{}\n{"source":{"size":0}}\n{}\n' + body + "\n"
+    err = _err(_msearch_raw(client, payload, "/_msearch/template"), 400, "x_content_parse_exception")
+    assert err["reason"] == f"[1:{column}] [search_template] Expected START_OBJECT but was: {token}"
+
+
 @pytest.mark.parametrize("field", ["source", "inline", "template", "id"])
 def test_msearch_template_empty_script_rejects_batch(client, field):
     r = _msearch(client, [{}, {"source": {"size": 0}}, {}, {field: ""}], path="/_msearch/template")

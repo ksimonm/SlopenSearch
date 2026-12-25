@@ -366,6 +366,14 @@ fn err_msearch_newline() -> ApiError {
     ApiError::bad("The msearch request must be terminated by a newline [\n]")
 }
 
+fn msearch_template_object_error(column: usize, token: &str) -> ApiError {
+    ApiError::new(
+        "x_content_parse_exception",
+        &format!("[1:{column}] [search_template] Expected START_OBJECT but was: {token}"),
+        400,
+    )
+}
+
 /// Reads the body of an msearch request (an _msearch/template one) as
 /// OpenSearch does, a line at a time, a header then a body: a first newline is
 /// skipped, an empty header is an empty object, an empty body is refused, and
@@ -389,6 +397,9 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
         let l = lines[i].trim_end_matches('\r');
         if l.trim().is_empty() {
             if body {
+                if template {
+                    return Err(msearch_template_object_error(0, "null"));
+                }
                 let mut e = ApiError::new("parsing_exception", "Expected [START_OBJECT] but found [null]", 400);
                 e.fields.insert("line".into(), json!(1));
                 e.fields.insert("col".into(), json!(0));
@@ -411,7 +422,20 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
         }
         let body = line(i + 1, true)?;
         let mut empty_template = false;
-        if template && body.is_object() {
+        if template {
+            let token = match &body {
+                Value::Object(_) => None,
+                Value::Array(_) => Some("START_ARRAY"),
+                Value::String(_) => Some("VALUE_STRING"),
+                Value::Bool(_) => Some("VALUE_BOOLEAN"),
+                Value::Number(_) => Some("VALUE_NUMBER"),
+                Value::Null => Some("VALUE_NULL"),
+            };
+            if let Some(token) = token {
+                let raw_body = lines[i + 1];
+                let column = raw_body.len() - raw_body.trim_start_matches([' ', '\r', '\t']).len() + 1;
+                return Err(msearch_template_object_error(column, token));
+            }
             let mut scripts = ["source", "inline", "template", "id"]
                 .into_iter()
                 .filter_map(|key| body.get(key));
