@@ -95,6 +95,9 @@ pub fn handle_rollover(store: &mut Store, req: &Req, target: &str, new_index_nam
     if req.method != "POST" {
         return method_not_allowed(req, &["POST"]);
     }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "dry_run", false) {
+        return err_response(e);
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),

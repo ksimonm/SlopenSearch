@@ -61,6 +61,10 @@ func (s *Server) handleRollover(w http.ResponseWriter, r *http.Request, target, 
 		methodNotAllowed(w, r, "POST")
 		return
 	}
+	if _, apiErr := paramAsBoolean(r.URL.Query(), "dry_run", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	bodyAny, apiErr := readJSON(r)
 	if apiErr != nil {
 		writeError(w, apiErr)

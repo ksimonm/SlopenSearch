@@ -575,6 +575,9 @@ fn normalize_mapping_view(v: &mut Value) {
 }
 
 pub fn get_mapping_api(store: &mut Store, req: &Req, spec: &str, fields: &str) -> Response {
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
+        return err_response(e);
+    }
     let o = match parse_resolve_params(req, ResolveOpts2::default()) {
         Ok(o) => o,
         Err(e) => return err_response(e),
@@ -608,6 +611,11 @@ pub fn get_mapping_api(store: &mut Store, req: &Req, spec: &str, fields: &str) -
 }
 
 pub fn put_mapping_api(store: &mut Store, req: &Req, spec: &str) -> Response {
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => {
             let mut v = Value::Object(b);
@@ -977,6 +985,17 @@ fn merge_mapping_checked(
 // ---------------------------------------------------------------- settings
 
 pub fn get_settings_api(store: &mut Store, req: &Req, spec: &str, filter: &str) -> Response {
+    let flat = match crate::http::shared::param_as_boolean(req, "flat_settings", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    let include_defaults = match crate::http::shared::param_as_boolean(req, "include_defaults", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
+        return err_response(e);
+    }
     let o = match parse_resolve_params(req, ResolveOpts2::default()) {
         Ok(o) => o,
         Err(e) => return err_response(e),
@@ -985,8 +1004,6 @@ pub fn get_settings_api(store: &mut Store, req: &Req, spec: &str, filter: &str) 
         Ok(n) => n,
         Err(e) => return err_response(e),
     };
-    let flat = req.bool_param("flat_settings");
-    let include_defaults = req.bool_param("include_defaults");
     let mut out = Map::new();
     for name in &names {
         let idx = &store.indices[name];
@@ -1005,6 +1022,11 @@ pub fn get_settings_api(store: &mut Store, req: &Req, spec: &str, filter: &str) 
 }
 
 pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),
@@ -1219,6 +1241,11 @@ pub fn put_block_api(store: &mut Store, req: &Req, spec: &str, block: &str) -> R
 pub fn handle_close_open(store: &mut Store, req: &Req, spec: &str, close: bool) -> Response {
     if req.method != "POST" {
         return method_not_allowed(req, &["POST"]);
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
     }
     let mut o = ResolveOpts2 {
         expand: Some(default_expand().clone()),

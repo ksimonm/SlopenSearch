@@ -224,6 +224,10 @@ func (s *Server) handleCloseOpen(w http.ResponseWriter, r *http.Request, indexSp
 		methodNotAllowed(w, r, "POST")
 		return
 	}
+	if err := validateTimeoutParam(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, optErr := s.parseResolveParams(r, specOpts{expand: map[string]bool{"open": true, "closed": true}})

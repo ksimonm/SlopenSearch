@@ -3202,3 +3202,32 @@ def test_nodes_reload_secure_settings(client):
     assert body["_nodes"]["failed"] == 0
     assert "cluster_name" in body
     assert len(body["nodes"]) >= 1
+
+
+@pytest.mark.parametrize("method,suffix,params,reason", [
+    ("GET", "_settings", {"flat_settings": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", "_settings", {"include_defaults": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", "_settings", {"local": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", "_mapping", {"local": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("PUT", "_settings", {"timeout": "1"},
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("PUT", "_mapping", {"timeout": "1"},
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", "_close", {"timeout": "1"},
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", "_open", {"timeout": "1"},
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", "_rollover", {"dry_run": "bogus"},
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+])
+def test_index_admin_validates_query_params(client, pfx, method, suffix, params, reason):
+    _mk(client, pfx)
+    r = client.request(method, f"/{pfx}/{suffix}", params=params,
+                       json={} if method in ("PUT", "POST") else None)
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == reason

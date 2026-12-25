@@ -1328,7 +1328,32 @@ func indexBlockError(idx *model.Index, block string, code int, status int) *apie
 
 // ---------------------------------------------------------------- settings
 
+func validateTimeoutParam(r *http.Request) *apierr.Error {
+	q := r.URL.Query()
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout"); reason != "" {
+			return apierr.BadRequest(reason)
+		}
+	}
+	return nil
+}
+
 func (s *Server) getSettingsAPI(w http.ResponseWriter, r *http.Request, spec, filter string) {
+	q := r.URL.Query()
+	flat, apiErr := paramAsBoolean(q, "flat_settings", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	includeDefaults, apiErr := paramAsBoolean(q, "include_defaults", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if _, apiErr := paramAsBoolean(q, "local", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	defer s.lockAllIndicesRead()()
 	o, optErr := s.parseResolveParams(r, specOpts{})
 	if optErr != nil {
@@ -1340,8 +1365,6 @@ func (s *Server) getSettingsAPI(w http.ResponseWriter, r *http.Request, spec, fi
 		writeError(w, apiErr2)
 		return
 	}
-	flat := paramBool(r, "flat_settings")
-	includeDefaults := paramBool(r, "include_defaults")
 	out := map[string]any{}
 	for _, idx := range indices {
 		if err := metaReadBlock(idx); err != nil {
@@ -1362,6 +1385,10 @@ func metaReadBlock(idx *model.Index) *apierr.Error {
 }
 
 func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec string) {
+	if err := validateTimeoutParam(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	body, apiErr2 := readJSON(r)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)

@@ -11,6 +11,10 @@ import (
 )
 
 func (s *Server) getMappingAPI(w http.ResponseWriter, r *http.Request, spec, fields string) {
+	if _, apiErr := paramAsBoolean(r.URL.Query(), "local", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	defer s.lockAllIndicesRead()()
 	o, optErr := s.parseResolveParams(r, specOpts{})
 	if optErr != nil {
@@ -39,6 +43,10 @@ func (s *Server) getMappingAPI(w http.ResponseWriter, r *http.Request, spec, fie
 }
 
 func (s *Server) putMappingAPI(w http.ResponseWriter, r *http.Request, spec string) {
+	if err := validateTimeoutParam(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	body, apiErr2 := readJSON(r)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
