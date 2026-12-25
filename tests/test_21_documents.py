@@ -1091,6 +1091,30 @@ def test_mget_docs_rejects_unknown_fields(client, idx, field, etype, reason):
     assert r.json()["error"]["reason"] == reason
 
 
+@pytest.mark.parametrize("body,token", [
+    ({"docs": "not_array"}, "VALUE_STRING"),
+    ({"docs": 123}, "VALUE_NUMBER"),
+    ({"docs": True}, "VALUE_BOOLEAN"),
+    ({"docs": None}, "VALUE_NULL"),
+    ({"docs": {}}, "START_OBJECT"),
+    ({"ids": "not_array"}, "VALUE_STRING"),
+    ({"bogus": 1}, "VALUE_NUMBER"),
+    ({"bogus": {}}, "START_OBJECT"),
+])
+def test_mget_rejects_non_array_top_level_values(client, idx, body, token):
+    r = client.post(f"/{idx}/_mget", json=body)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "parsing_exception"
+    assert r.json()["error"]["reason"] == f"unexpected token [{token}], expected [FIELD_NAME] or [START_ARRAY]"
+
+
+def test_mget_empty_ids_without_path_index_reports_no_documents(client):
+    r = client.post("/_mget", json={"ids": []})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "action_request_validation_exception"
+    assert r.json()["error"]["reason"] == "Validation Failed: 1: no documents to get;"
+
+
 def test_mget_missing_index_in_path_returns_per_doc_error(client):
     name = _uniq("slopensearch-missing")
     r = client.post(f"/{name}/_mget", json={"ids": ["1"]})

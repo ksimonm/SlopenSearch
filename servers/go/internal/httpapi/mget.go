@@ -64,7 +64,12 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		writeError(w, berr)
 		return
 	}
-	for k := range body {
+	for k, v := range body {
+		if _, isArr := v.([]any); !isArr {
+			writeError(w, &apierr.Error{Type: "parsing_exception", Status: 400,
+				Reason: "unexpected token [" + mgetTokenName(v) + "], expected [FIELD_NAME] or [START_ARRAY]"})
+			return
+		}
 		if k != "docs" && k != "ids" {
 			writeError(w, &apierr.Error{Type: "parsing_exception", Status: 400,
 				Reason: "unknown key [" + k + "] for a START_ARRAY, expected [docs] or [ids]"})
@@ -122,14 +127,14 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		}
 	} else if raw, ok := body["ids"]; ok {
 		arr, _ := raw.([]any)
-		if len(arr) == 0 || pathIndex == "" {
-			if pathIndex == "" {
-				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
-					Reason: "Validation Failed: 1: index is missing for doc 0;"})
-				return
-			}
+		if len(arr) == 0 {
 			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 				Reason: "Validation Failed: 1: no documents to get;"})
+			return
+		}
+		if pathIndex == "" {
+			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
+				Reason: "Validation Failed: 1: index is missing for doc 0;"})
 			return
 		}
 		for _, e := range arr {
@@ -230,6 +235,23 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		docs = append(docs, doc)
 	}
 	writeJSON(w, 200, map[string]any{"docs": docs})
+}
+
+func mgetTokenName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "VALUE_NULL"
+	case bool:
+		return "VALUE_BOOLEAN"
+	case string:
+		return "VALUE_STRING"
+	case []any:
+		return "START_ARRAY"
+	case map[string]any:
+		return "START_OBJECT"
+	default:
+		return "VALUE_NUMBER"
+	}
 }
 
 func errorObject(e *apierr.Error) map[string]any {

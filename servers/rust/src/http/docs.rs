@@ -1915,6 +1915,17 @@ fn mget_source_filter_error(spec: &Value) -> Option<ApiError> {
     ))
 }
 
+fn mget_value_token(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "VALUE_NULL",
+        Value::Bool(_) => "VALUE_BOOLEAN",
+        Value::Number(_) => "VALUE_NUMBER",
+        Value::String(_) => "VALUE_STRING",
+        Value::Array(_) => "START_ARRAY",
+        Value::Object(_) => "START_OBJECT",
+    }
+}
+
 fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
     let url_source_spec = source_spec_from_query(req);
     if req.param("_source_excludes").is_some() {
@@ -1926,15 +1937,31 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    let mut docs_spec: Vec<Value> = Vec::new();
-    if let Some(ids) = body.get("ids") {
-        let Some(arr) = ids.as_array() else {
+    for (key, value) in &body {
+        if !value.is_array() {
             return err_response(ApiError::new(
                 "parsing_exception",
-                "unknown key [ids] for a START_OBJECT, expected [docs] or [ids]",
+                &format!(
+                    "unexpected token [{}], expected [FIELD_NAME] or [START_ARRAY]",
+                    mget_value_token(value)
+                ),
                 400,
             ));
-        };
+        }
+        if key != "docs" && key != "ids" {
+            return err_response(ApiError::new(
+                "parsing_exception",
+                &format!(
+                    "unknown key [{}] for a START_ARRAY, expected [docs] or [ids]",
+                    key
+                ),
+                400,
+            ));
+        }
+    }
+    let mut docs_spec: Vec<Value> = Vec::new();
+    if let Some(ids) = body.get("ids") {
+        let arr = ids.as_array().unwrap();
         for id in arr {
             let Some(id) = mget_id(id) else {
                 return err_response(ApiError::new(
@@ -1946,28 +1973,11 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             docs_spec.push(json!({"_id": id}));
         }
     } else if let Some(docs) = body.get("docs") {
-        let Some(arr) = docs.as_array() else {
-            return err_response(ApiError::new(
-                "parsing_exception",
-                "unknown key [docs] for a START_OBJECT, expected [docs] or [ids]",
-                400,
-            ));
-        };
-        docs_spec = arr.clone();
-    } else if body.is_empty() {
+        docs_spec = docs.as_array().unwrap().clone();
+    } else {
         return err_response(ApiError::new(
             "action_request_validation_exception",
             "Validation Failed: 1: no documents to get;",
-            400,
-        ));
-    } else {
-        let key = body.keys().next().cloned().unwrap_or_default();
-        return err_response(ApiError::new(
-            "parsing_exception",
-            &format!(
-                "unknown key [{}] for a START_ARRAY, expected [docs] or [ids]",
-                key
-            ),
             400,
         ));
     }
