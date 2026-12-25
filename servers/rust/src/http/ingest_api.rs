@@ -144,15 +144,18 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 }
 
 pub fn handle_search_pipeline(store: &mut Store, req: &Req, segs: &[String]) -> Response {
-    match req.method.as_str() {
-        "GET" if segs.is_empty() => {
-            let out: Map<String, Value> = store
-                .search_pipelines
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::Object(v.clone())))
-                .collect();
-            json_response(200, Value::Object(out))
+    if segs.is_empty() {
+        if req.method != "GET" {
+            return crate::http::method_not_allowed(req, &["GET"]);
         }
+        let out: Map<String, Value> = store
+            .search_pipelines
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::Object(v.clone())))
+            .collect();
+        return json_response(200, Value::Object(out));
+    }
+    match req.method.as_str() {
         "GET" if segs.len() == 1 => {
             let name = &segs[0];
             if name.contains(',') || name.contains('*') || name.contains('?') {
@@ -169,7 +172,16 @@ pub fn handle_search_pipeline(store: &mut Store, req: &Req, segs: &[String]) -> 
                 None => json_response(404, json!({})),
             }
         }
-        "PUT" | "POST" if segs.len() == 1 => {
+        "PUT" if segs.len() == 1 => {
+            for k in ["timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
             let body = match req.json_body() {
                 Ok(b) => b,
                 Err(e) => return err_response(e),
@@ -181,6 +193,15 @@ pub fn handle_search_pipeline(store: &mut Store, req: &Req, segs: &[String]) -> 
             json_response(200, json!({"acknowledged": true}))
         }
         "DELETE" if segs.len() == 1 => {
+            for k in ["timeout", "cluster_manager_timeout"] {
+                if let Some(raw) = req.param(k) {
+                    if !raw.is_empty() {
+                        if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                            return err_response(ApiError::bad(&msg));
+                        }
+                    }
+                }
+            }
             let name = &segs[0];
             if store.search_pipelines.remove(name).is_some() {
                 json_response(200, json!({"acknowledged": true}))
@@ -191,6 +212,9 @@ pub fn handle_search_pipeline(store: &mut Store, req: &Req, segs: &[String]) -> 
                     404,
                 ))
             }
+        }
+        _ if segs.len() == 1 => {
+            crate::http::method_not_allowed(req, &["PUT", "DELETE", "GET"])
         }
         _ => json_response(404, json!({})),
     }

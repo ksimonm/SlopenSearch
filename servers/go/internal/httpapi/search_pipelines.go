@@ -11,6 +11,7 @@ import (
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/model"
+	"slopensearch/internal/search"
 	"slopensearch/internal/settings"
 )
 
@@ -19,11 +20,30 @@ func (s *Server) handleSearchPipelineRoute(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	id := strings.Join(segs[2:], "/")
+	if id == "" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return true
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		out := map[string]any{}
+		for k, v := range s.SearchPipelines {
+			out[k] = v
+		}
+		writeJSON(w, 200, out)
+		return true
+	}
+	q := r.URL.Query()
 	switch r.Method {
 	case http.MethodPut:
-		if id == "" {
-			writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "pipeline id is missing"})
-			return true
+		for _, k := range []string{"timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return true
+				}
+			}
 		}
 		body, apiErr := readJSON(r)
 		if apiErr != nil {
@@ -42,14 +62,6 @@ func (s *Server) handleSearchPipelineRoute(w http.ResponseWriter, r *http.Reques
 	case http.MethodGet:
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		if id == "" {
-			out := map[string]any{}
-			for k, v := range s.SearchPipelines {
-				out[k] = v
-			}
-			writeJSON(w, 200, out)
-			return true
-		}
 		out := map[string]any{}
 		for _, name := range strings.Split(id, ",") {
 			if p, ok := s.SearchPipelines[name]; ok {
@@ -63,6 +75,14 @@ func (s *Server) handleSearchPipelineRoute(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 200, out)
 		return true
 	case http.MethodDelete:
+		for _, k := range []string{"timeout", "cluster_manager_timeout"} {
+			if raw := q.Get(k); raw != "" {
+				if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+					writeError(w, apierr.BadRequest(msg))
+					return true
+				}
+			}
+		}
 		s.mu.Lock()
 		_, ok := s.SearchPipelines[id]
 		delete(s.SearchPipelines, id)
@@ -75,7 +95,7 @@ func (s *Server) handleSearchPipelineRoute(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 		return true
 	}
-	methodNotAllowed(w, r, "GET", "PUT", "DELETE")
+	methodNotAllowed(w, r, "PUT", "DELETE", "GET")
 	return true
 }
 

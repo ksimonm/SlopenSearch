@@ -2204,3 +2204,35 @@ def test_search_pipeline_verbose(client, sidx, search_pipeline_factory):
     q = res["output_data"]["query"]["bool"]
     assert q["filter"] == [{"term": {"cat": {"boost": 1.0, "value": "b"}}}]
     assert q["must"] == [{"match_all": {"boost": 1.0}}]
+
+
+@pytest.mark.parametrize("path,allowed", [
+    ("/_search/pipeline", "[GET]"),
+    ("/_search/pipeline/p1", "[PUT, DELETE, GET]"),
+])
+def test_search_pipeline_rejects_post(client, path, allowed):
+    r = client.post(path, json={})
+    assert r.status_code == 405, r.text
+    assert r.json()["error"] == (
+        f"Incorrect HTTP method for uri [{path}] and method [POST], allowed: {allowed}"
+    )
+
+
+@pytest.mark.parametrize("method,param", [
+    ("PUT", "timeout"),
+    ("PUT", "cluster_manager_timeout"),
+    ("DELETE", "timeout"),
+    ("DELETE", "cluster_manager_timeout"),
+])
+def test_search_pipeline_validates_timeout_params(client, method, param):
+    r = client.request(
+        method,
+        "/_search/pipeline/p1",
+        params={param: "1"},
+        json={} if method == "PUT" else None,
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == (
+        f"failed to parse setting [{param}] with value [1] as a time value: unit is missing or unrecognized"
+    )
