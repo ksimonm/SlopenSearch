@@ -1236,8 +1236,30 @@ fn flatten_map(prefix: &str, v: &Value, out: &mut Map<String, Value>) {
 pub fn handle_cluster_settings(store: &mut Store, req: &Req) -> Response {
     match req.method.as_str() {
         "GET" | "HEAD" => {
-            let flat = req.bool_param("flat_settings");
-            let include_defaults = req.bool_param("include_defaults");
+            let flat = match param_as_boolean(req, "flat_settings", false) {
+                Ok(v) => v,
+                Err(e) => return err_response(e),
+            };
+            let include_defaults = match param_as_boolean(req, "include_defaults", false) {
+                Ok(v) => v,
+                Err(e) => return err_response(e),
+            };
+            if let Err(e) = param_as_boolean(req, "local", false) {
+                return err_response(e);
+            }
+            for key in ["cluster_manager_timeout", "master_timeout"] {
+                let Some(value) = req.param(key) else { continue };
+                if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+                    return err_response(ApiError::new(
+                        "parse_exception",
+                        "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                        400,
+                    ));
+                }
+                if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+                    return err_response(ApiError::bad(&reason));
+                }
+            }
             let mut body = Map::new();
             if flat {
                 body.insert(
@@ -1274,7 +1296,22 @@ pub fn handle_cluster_settings(store: &mut Store, req: &Req) -> Response {
             }
             json_response(200, Value::Object(body))
         }
-        "PUT" => handle_cluster_settings_put(store, req),
+        "PUT" => {
+            for key in ["cluster_manager_timeout", "master_timeout"] {
+                let Some(value) = req.param(key) else { continue };
+                if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+                    return err_response(ApiError::new(
+                        "parse_exception",
+                        "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                        400,
+                    ));
+                }
+                if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+                    return err_response(ApiError::bad(&reason));
+                }
+            }
+            handle_cluster_settings_put(store, req)
+        }
         _ => method_not_allowed(req, &["PUT", "GET"]),
     }
 }

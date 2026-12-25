@@ -884,6 +884,40 @@ def test_settings_get_shape(client):
     assert set(r.json()) == {"persistent", "transient"}
 
 
+@pytest.mark.parametrize("method,params,etype,reason", [
+    ("GET", {"flat_settings": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", {"include_defaults": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", {"local": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("GET", {"master_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("GET", {"master_timeout": "1s", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+    ("PUT", {"cluster_manager_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [cluster_manager_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("PUT", {"master_timeout": "1s", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+])
+def test_settings_validates_query_params(client, method, params, etype, reason):
+    r = client.request(method, "/_cluster/settings", params=params, json={} if method == "PUT" else None)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == etype
+    assert _err_reason(r) == reason
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+def test_settings_wrong_method_405(client, method):
+    r = client.request(method, "/_cluster/settings")
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "PUT,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [/_cluster/settings] and method [{method}], allowed: [PUT, GET]",
+        "status": 405,
+    }
+
+
 def test_settings_include_defaults_nested(client):
     r = client.get("/_cluster/settings", params={"include_defaults": "true"})
     body = r.json()

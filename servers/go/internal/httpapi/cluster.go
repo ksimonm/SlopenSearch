@@ -995,8 +995,35 @@ func nestFlat(flat map[string]any) map[string]any {
 func (s *Server) handleClusterSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		flat := paramBool(r, "flat_settings")
-		includeDefaults := paramBool(r, "include_defaults")
+		q := r.URL.Query()
+		flat, apiErr := paramAsBoolean(q, "flat_settings", false)
+		if apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+		includeDefaults, apiErr := paramAsBoolean(q, "include_defaults", false)
+		if apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+		if _, apiErr := paramAsBoolean(q, "local", false); apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
+		for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+			if !q.Has(key) {
+				continue
+			}
+			if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+				writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+					Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."})
+				return
+			}
+			if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+				writeError(w, apierr.BadRequest(reason))
+				return
+			}
+		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		body := map[string]any{}
@@ -1023,9 +1050,24 @@ func (s *Server) handleClusterSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, body)
 	case http.MethodPut:
+		q := r.URL.Query()
+		for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+			if !q.Has(key) {
+				continue
+			}
+			if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+				writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+					Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."})
+				return
+			}
+			if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+				writeError(w, apierr.BadRequest(reason))
+				return
+			}
+		}
 		s.handleClusterSettingsPut(w, r)
 	default:
-		methodNotAllowed(w, r, "PUT,GET")
+		methodNotAllowed(w, r, "PUT", "GET")
 	}
 }
 
