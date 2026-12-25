@@ -4650,3 +4650,13 @@ def test_rank_eval_root_validation(client):
     r = client.post("/_rank_eval", content="[]", headers={"Content-Type": "application/json"})
     err = _err(r, 400, "x_content_parse_exception")
     assert err["reason"] == "[1:1] [rank_eval] Expected START_OBJECT but was: START_ARRAY"
+
+
+def test_rescore_negative_window_size_errors(client, corpus):
+    r = client.post(
+        f"/{corpus}/_search",
+        json={"rescore": {"window_size": -1, "query": {"rescore_query": {"match_all": {}}}}},
+    )
+    err = _err(r, 500, "search_phase_execution_exception")
+    assert err["root_cause"][0]["type"] == "negative_array_size_exception"
+    assert err["root_cause"][0]["reason"] == "-1"

@@ -135,7 +135,18 @@ pub(crate) fn apply_rescore(
         let Some(qm) = cm.get("query").and_then(|v| v.as_object()) else { continue };
         let Some(rqv) = qm.get("rescore_query") else { continue };
         let Some(rq) = rqv.as_object() else { continue };
-        let window = cm.get("window_size").and_then(to_f64).map(|n| n as usize).unwrap_or(10);
+        let window_i64 = cm.get("window_size").and_then(to_f64).map(|n| n as i64).unwrap_or(10);
+        if window_i64 < 0 {
+            let reason = window_i64.to_string();
+            let mut e = ApiError::new("search_phase_execution_exception", "all shards failed", 500);
+            e.root_cause = Some(Box::new(ApiError::new(
+                "negative_array_size_exception",
+                &reason,
+                500,
+            )));
+            return Err(e);
+        }
+        let window = window_i64 as usize;
         let mode = qm.get("score_mode").and_then(|v| v.as_str()).unwrap_or("total");
         let qw = qm.get("query_weight").and_then(to_f64).unwrap_or(1.0);
         let rw = qm.get("rescore_query_weight").and_then(to_f64).unwrap_or(1.0);

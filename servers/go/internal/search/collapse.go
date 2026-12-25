@@ -2,6 +2,7 @@ package search
 
 import (
 	"sort"
+	"strconv"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
@@ -190,6 +191,14 @@ func ApplyRescore(matched []MultiHit, body map[string]any) *apierr.Error {
 		window := 10
 		if n, ok := jsonv.ToFloat(spec["window_size"]); ok {
 			window = int(n)
+		}
+		if window < 0 {
+			return &apierr.Error{
+				Type:      "search_phase_execution_exception",
+				Status:    500,
+				Reason:    "all shards failed",
+				RootCause: &apierr.Error{Type: "negative_array_size_exception", Reason: strconv.Itoa(window)},
+			}
 		}
 		qm, _ := spec["query"].(map[string]any)
 		if qm == nil {
