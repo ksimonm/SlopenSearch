@@ -529,6 +529,24 @@ fn validate_and_store_index_template(
     Ok(())
 }
 
+fn validate_template_get_params(req: &Req) -> Result<(), ApiError> {
+    crate::http::shared::param_as_boolean(req, "local", false)?;
+    for key in ["cluster_manager_timeout", "master_timeout"] {
+        let Some(value) = req.param(key) else { continue };
+        if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+            return Err(ApiError::new(
+                "parse_exception",
+                "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                400,
+            ));
+        }
+        if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+            return Err(ApiError::bad(&reason));
+        }
+    }
+    Ok(())
+}
+
 pub fn handle_composable_template(store: &mut Store, req: &Req, rest: &[String]) -> Response {
     let list_view = |store: &Store| -> Value {
         let mut out = vec![];
@@ -545,6 +563,9 @@ pub fn handle_composable_template(store: &mut Store, req: &Req, rest: &[String])
     if rest.is_empty() {
         if req.method != "GET" && req.method != "HEAD" {
             return method_not_allowed(req, &["GET", "HEAD"]);
+        }
+        if let Err(e) = validate_template_get_params(req) {
+            return err_response(e);
         }
         return json_response(200, list_view(store));
     }
@@ -648,6 +669,9 @@ pub fn handle_component_template(store: &mut Store, req: &Req, rest: &[String]) 
         if req.method != "GET" && req.method != "HEAD" {
             return method_not_allowed(req, &["GET", "HEAD"]);
         }
+        if let Err(e) = validate_template_get_params(req) {
+            return err_response(e);
+        }
         let mut out = vec![];
         let mut names: Vec<String> = store.component_templates.keys().cloned().collect();
         names.sort();
@@ -663,6 +687,9 @@ pub fn handle_component_template(store: &mut Store, req: &Req, rest: &[String]) 
                 Ok(b) => b,
                 Err(e) => return err_response(e),
             };
+            if !body.contains_key("template") {
+                return err_response(ApiError::bad("Required [template]"));
+            }
             store.component_templates.insert(name.clone(), body);
             store.bump_state();
             json_response(200, json!({"acknowledged": true}))

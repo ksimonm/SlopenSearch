@@ -9,6 +9,7 @@ import (
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
+	"slopensearch/internal/search"
 	"slopensearch/internal/settings"
 	"slopensearch/internal/wildcard"
 )
@@ -183,12 +184,36 @@ func sortedNames(m map[string]map[string]any) []string {
 	return names
 }
 
+func validateTemplateGetParams(r *http.Request) *apierr.Error {
+	q := r.URL.Query()
+	if _, apiErr := paramAsBoolean(q, "local", false); apiErr != nil {
+		return apiErr
+	}
+	for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+		if !q.Has(key) {
+			continue
+		}
+		if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+			return &apierr.Error{Type: "parse_exception", Status: 400,
+				Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."}
+		}
+		if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+			return apierr.BadRequest(reason)
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleComposableTemplate(w http.ResponseWriter, r *http.Request, rest []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(rest) == 0 {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			methodNotAllowed(w, r, "GET", "HEAD")
+			return
+		}
+		if apiErr := validateTemplateGetParams(r); apiErr != nil {
+			writeError(w, apiErr)
 			return
 		}
 		out := []any{}
@@ -375,6 +400,10 @@ func (s *Server) handleComponentTemplate(w http.ResponseWriter, r *http.Request,
 			methodNotAllowed(w, r, "GET", "HEAD")
 			return
 		}
+		if apiErr := validateTemplateGetParams(r); apiErr != nil {
+			writeError(w, apiErr)
+			return
+		}
 		out := []any{}
 		for _, n := range sortedNames(s.ComponentTemplates) {
 			out = append(out, view(n, s.ComponentTemplates[n]))
@@ -388,6 +417,10 @@ func (s *Server) handleComponentTemplate(w http.ResponseWriter, r *http.Request,
 		body, apiErr := readJSON(r)
 		if apiErr != nil {
 			writeError(w, apiErr)
+			return
+		}
+		if _, hasTemplate := body["template"]; !hasTemplate {
+			writeError(w, apierr.BadRequest("Required [template]"))
 			return
 		}
 		s.ComponentTemplates[name] = body

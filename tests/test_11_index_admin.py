@@ -1811,6 +1811,31 @@ def test_index_template_uppercase_name(client, pfx, cluster_objs):
     assert "name must be lower cased" in _reason(r)
 
 
+def test_component_template_requires_template_field(client, pfx):
+    r = client.put(f"/_component_template/{pfx}-empty", json={})
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == "Required [template]"
+
+
+@pytest.mark.parametrize("path", ["/_index_template", "/_component_template"])
+@pytest.mark.parametrize("params,etype,reason", [
+    ({"local": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"master_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"cluster_manager_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [cluster_manager_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"master_timeout": "1s", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+])
+def test_templates_validate_query_params(client, path, params, etype, reason):
+    r = client.get(path, params=params)
+    assert r.status_code == 400, r.text
+    assert _err(r) == etype
+    assert _reason(r) == reason
+
+
 def test_index_template_create_flag(client, pfx, cluster_objs):
     name = f"{pfx}-c1"
     r = client.put(f"/_index_template/{name}", json={"index_patterns": [f"{pfx}-c1*"]}, params={"create": "true"})
