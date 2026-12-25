@@ -4103,6 +4103,43 @@ def test_single_template_rejects_invalid_field_types(client, path):
     assert err["reason"] == "[3:13] [search_template] params doesn't support values of type: START_ARRAY"
 
 
+@pytest.mark.parametrize("endpoint", ["_search/template", "_msearch/template"])
+@pytest.mark.parametrize("value,enabled", [(None, False), ("", False), ("false", False), ("true", True), (True, True)])
+def test_template_search_applies_boolean_flags(client, corpus, endpoint, value, enabled):
+    body = {"source": {"size": 1, "explain": True, "profile": True}}
+    if value is not None:
+        body.update(explain=value, profile=value)
+    path = f"/{corpus}/{endpoint}"
+    if endpoint == "_msearch/template":
+        item, = _ok(_msearch(client, [{}, body], path=path))["responses"]
+    else:
+        item = _ok(client.post(path, json=body))
+    assert item["status"] == 200
+    assert ("profile" in item) is enabled
+    hit, = item["hits"]["hits"]
+    assert ("_explanation" in hit) is enabled
+
+
+@pytest.mark.parametrize("path,field,value", [
+    ("/_render/template", "profile", "TRUE"),
+    ("/_search/template", "explain", " false "),
+    ("/_msearch/template", "profile", "yes"),
+])
+def test_template_rejects_invalid_boolean_strings(client, path, field, value):
+    body = json.dumps({"source": {"size": 0}, field: value})
+    if path == "/_msearch/template":
+        r = _msearch_raw(client, "{}\n" + body + "\n", path)
+    else:
+        r = client.post(path, content=body.encode(), headers={"Content-Type": "application/json"})
+    err = _err(r, 400, "x_content_parse_exception")
+    column = body.index(json.dumps(value)) + 1
+    assert err["reason"] == f"[1:{column}] [search_template] failed to parse field [{field}]"
+    assert err["caused_by"] == {
+        "type": "illegal_argument_exception",
+        "reason": f"Failed to parse value [{value}] as only [true] or [false] are allowed.",
+    }
+
+
 @pytest.mark.parametrize("endpoint,body", [
     ("_msearch", {"size": 0}),
     ("_msearch/template", {"source": {"size": 0}}),

@@ -2073,6 +2073,17 @@ fn apply_search_extras(
             }
         }
     }
+    apply_search_explain_and_profile(v, req, store, names, body);
+    Ok(())
+}
+
+pub(super) fn apply_search_explain_and_profile(
+    v: &mut Value,
+    req: &Req,
+    store: &Store,
+    names: &[String],
+    body: &Value,
+) {
     let explain = req.param("explain") == Some("true")
         || body.get("explain").and_then(|e| e.as_bool()).unwrap_or(false);
     if explain {
@@ -2215,7 +2226,6 @@ fn apply_search_extras(
             );
         });
     }
-    Ok(())
 }
 
 fn pit_id_ok(id: &str) -> bool {

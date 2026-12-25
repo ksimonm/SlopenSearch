@@ -99,11 +99,19 @@ var searchTemplateKeys = map[string]bool{"source": true, "inline": true, "templa
 
 func validateTemplateFields(body map[string]any, raw string) *apierr.Error {
 	for key, value := range body {
-		if !searchTemplateKeys[key] || unsupportedTemplateToken(key, value) != "" {
+		if !searchTemplateKeys[key] || unsupportedTemplateToken(key, value) != "" || invalidTemplateBoolean(key, value) {
 			return firstTemplateFieldError(body, raw)
 		}
 	}
 	return nil
+}
+
+func invalidTemplateBoolean(key string, value any) bool {
+	if key != "explain" && key != "profile" {
+		return false
+	}
+	text, ok := value.(string)
+	return ok && text != "" && text != "true" && text != "false"
 }
 
 func templateJSONToken(value any) string {
@@ -179,6 +187,12 @@ func firstTemplateFieldError(body map[string]any, raw string) *apierr.Error {
 			offset := len(raw) - len(strings.TrimLeft(raw[decoder.InputOffset():], ": \t\r\n"))
 			return templateFieldError(raw, offset, key+" doesn't support values of type: "+invalidToken)
 		}
+		if value := body[key]; invalidTemplateBoolean(key, value) {
+			offset := len(raw) - len(strings.TrimLeft(raw[decoder.InputOffset():], ": \t\r\n"))
+			apiErr := templateFieldError(raw, offset, "failed to parse field ["+key+"]")
+			apiErr.CausedBy = apierr.BadRequest(fmt.Sprintf("Failed to parse value [%s] as only [true] or [false] are allowed.", value))
+			return apiErr
+		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
 			return nil
@@ -211,10 +225,9 @@ func (s *Server) renderTemplateBody(body map[string]any) (map[string]any, *apier
 			out[k] = json.Number(strconv.Itoa(n))
 		}
 	}
-	for k, v := range body {
-		if k == "explain" || k == "profile" {
-			out[k] = v
-		}
+	for _, key := range [...]string{"explain", "profile"} {
+		value := body[key]
+		out[key] = value == true || value == "true"
 	}
 	return out, nil
 }

@@ -104,6 +104,15 @@ fn template_field_error(body: &Map<String, Value>, raw: &str) -> Option<ApiError
             let message = format!("{key} doesn't support values of type: {token}");
             return Some(template_field_parse_error(raw, offset, &message));
         }
+        if matches!(key.as_str(), "explain" | "profile") {
+            if let Some(text) = value.as_str() {
+                if let Err(cause) = crate::errors::strict_bool(text) {
+                    let offset = template_field_offsets(raw, key).map(|(_, value_offset)| value_offset);
+                    let message = format!("failed to parse field [{key}]");
+                    return Some(template_field_parse_error(raw, offset, &message).caused_by(cause));
+                }
+            }
+        }
     }
     None
 }
@@ -183,7 +192,7 @@ fn template_source(
     }
 }
 
-fn apply_search_option_fixes(body: &mut Value) -> Result<(), ApiError> {
+fn apply_search_option_fixes(body: &mut Value, template: Option<&Map<String, Value>>) -> Result<(), ApiError> {
     let Some(m) = body.as_object_mut() else {
         return Ok(());
     };
@@ -208,26 +217,15 @@ fn apply_search_option_fixes(body: &mut Value) -> Result<(), ApiError> {
             }
         }
     }
+    for key in ["explain", "profile"] {
+        let value = template.and_then(|fields| fields.get(key));
+        let enabled = value.is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+        m.insert(key.to_string(), json!(enabled));
+    }
     Ok(())
 }
 
-fn finish_search_result(mut v: Value, req: &Req, explain: bool) -> Value {
-    if let Some(hits) = v
-        .get_mut("hits")
-        .and_then(|h| h.get_mut("hits"))
-        .and_then(|h| h.as_array_mut())
-    {
-        for hit in hits.iter_mut() {
-            if explain {
-                if let Some(o) = hit.as_object_mut() {
-                    o.insert(
-                        "_explanation".to_string(),
-                        json!({"value": 1.0, "description": "match", "details": []}),
-                    );
-                }
-            }
-        }
-    }
+fn finish_search_result(mut v: Value, req: &Req) -> Value {
     if req.param("rest_total_hits_as_int") == Some("true") {
         if let Some(total) = v
             .get_mut("hits")
@@ -647,10 +645,9 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
             ))
         }
     };
-    if let Err(e) = apply_search_option_fixes(&mut rendered_body) {
+    if let Err(e) = apply_search_option_fixes(&mut rendered_body, Some(&body)) {
         return err_response(e);
     }
-    let explain = body.get("explain").and_then(|v| v.as_bool()).unwrap_or(false);
     let names = match resolve_for_search(store, req, name) {
         Ok(n) => n,
         Err(e) => {
@@ -667,12 +664,8 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
     crate::model::visibility::leave(store, view);
     match result {
         Ok(v) => {
-            let mut v = finish_search_result(v, req, explain);
-            if body.get("profile").and_then(|p| p.as_bool()).unwrap_or(false) {
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("profile".to_string(), json!({"shards": []}));
-                }
-            }
+            let mut v = finish_search_result(v, req);
+            super::search::apply_search_explain_and_profile(&mut v, req, store, &names, &rendered_body);
             if let Some(o) = v.as_object_mut() {
                 o.insert("status".to_string(), json!(200));
             }
@@ -807,7 +800,7 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
                     continue;
                 }
             };
-            body = match serde_json::from_str(&rendered) {
+            let mut rendered_body = match serde_json::from_str(&rendered) {
                 Ok(v) => v,
                 Err(e) => {
                     responses.push(error_item(&ApiError::new(
@@ -818,9 +811,10 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
                     continue;
                 }
             };
-            if let Err(e) = apply_search_option_fixes(&mut body) {
+            if let Err(e) = apply_search_option_fixes(&mut rendered_body, body.as_object()) {
                 return err_response(e);
             }
+            body = rendered_body;
             if let Some(e) = body_has_negative_param(&body) {
                 return err_response(e);
             }
@@ -852,7 +846,10 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
         crate::model::visibility::leave(store, view);
         match result {
             Ok(v) => {
-                let mut v = finish_search_result(v, &item_req, false);
+                let mut v = finish_search_result(v, &item_req);
+                if template {
+                    super::search::apply_search_explain_and_profile(&mut v, &item_req, store, &names, &body);
+                }
                 if let Some(o) = v.as_object_mut() {
                     o.insert("status".to_string(), json!(200));
                 }
