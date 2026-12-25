@@ -6310,6 +6310,18 @@ fn rare_terms_agg(
                 .caused_by(ApiError::new("illegal_argument_exception", &msg, 400)),
         );
     }
+    if max_doc_count < 1 {
+        let msg = format!(
+            "[max_doc_count] must be greater than 0. Found [{}] in [{}]",
+            max_doc_count, name
+        );
+        return Err(ApiError::new(
+            "x_content_parse_exception",
+            "[rare_terms] failed to parse field [max_doc_count]",
+            400,
+        )
+        .caused_by(ApiError::new("illegal_argument_exception", &msg, 400)));
+    }
     let include = t.get("include").cloned();
     let exclude = t.get("exclude").cloned();
     let field_type = field_kind(idx, &field, prefix);
@@ -8100,7 +8112,7 @@ fn filters_agg(
 ) -> Result<Value, ApiError> {
     if t.contains_key("keyed") {
         return Err(ApiError::new(
-            "x_content_parse_exception",
+            "parsing_exception",
             &format!("Unknown key for a VALUE_BOOLEAN in [{}]: [keyed].", name),
             400,
         ));

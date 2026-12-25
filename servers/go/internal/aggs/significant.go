@@ -1,6 +1,7 @@
 package aggs
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -298,7 +299,16 @@ func rareTermsAgg(name string, spec map[string]any, docs []map[string]any, idx *
 				Reason: "[max_doc_count] must be smallerthan 100in [" + name + "]"}}
 	}
 	if maxDoc < 1 {
-		maxDoc = 1
+		return nil, &apierr.Error{
+			Type:     "x_content_parse_exception",
+			Status:   400,
+			ForceTop: true,
+			Reason:   "[rare_terms] failed to parse field [max_doc_count]",
+			CausedBy: &apierr.Error{
+				Type:   "illegal_argument_exception",
+				Reason: fmt.Sprintf("[max_doc_count] must be greater than 0. Found [%d] in [%s]", maxDoc, name),
+			},
+		}
 	}
 	field, _ := jsonv.ToString(spec["field"])
 	valueType, _ := jsonv.ToString(spec["value_type"])

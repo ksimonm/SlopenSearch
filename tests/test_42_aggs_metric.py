@@ -1929,3 +1929,18 @@ def test_filter_agg_empty_clause_rejected(client, sidx):
     err = _err(client, sidx, {"a": {"filter": {}}})
     assert err["type"] == "illegal_argument_exception"
     assert err["reason"].startswith("query malformed, empty clause found")
+
+
+@pytest.mark.parametrize("val", [0, -1])
+def test_rare_terms_non_positive_max_doc_count_rejected(client, sidx, val):
+    err = _err(client, sidx, {"a": {"rare_terms": {"field": "k", "max_doc_count": val}}})
+    assert err["type"] == "x_content_parse_exception"
+    assert "[rare_terms] failed to parse field [max_doc_count]" in err["reason"]
+    assert err["caused_by"]["type"] == "illegal_argument_exception"
+    assert err["caused_by"]["reason"] == f"[max_doc_count] must be greater than 0. Found [{val}] in [a]"
+
+
+def test_filters_agg_keyed_param_returns_parsing_exception(client, sidx):
+    err = _err(client, sidx, {"a": {"filters": {"keyed": False, "filters": [{"term": {"k": "a"}}]}}})
+    assert err["type"] == "parsing_exception"
+    assert err["reason"] == "Unknown key for a VALUE_BOOLEAN in [a]: [keyed]."
