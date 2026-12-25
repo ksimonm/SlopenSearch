@@ -893,6 +893,40 @@ pub fn validate_query(idx: &Index, q: &Map<String, Value>) -> Result<(), ApiErro
                     }
                 }
             }
+            "script" => {
+                if let Some(bm) = body.as_object() {
+                    if bm.get("script").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(ApiError::parsing(
+                            "script must be provided with a [script] filter",
+                        ));
+                    }
+                }
+            }
+            "script_score" => {
+                if let Some(bm) = body.as_object() {
+                    if bm.get("query").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(ApiError::bad("Required [query]"));
+                    }
+                    if bm.get("script").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(ApiError::bad("Required [script]"));
+                    }
+                    if let Some(f) = bm.get("query").and_then(|v| v.as_object()) {
+                        validate_query(idx, f)?;
+                    }
+                }
+            }
+            "distance_feature" | "rank_feature" => {
+                if let Some(bm) = body.as_object() {
+                    let empty = bm
+                        .get("field")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.is_empty())
+                        .unwrap_or(true);
+                    if empty {
+                        return Err(ApiError::bad("Required [field]"));
+                    }
+                }
+            }
             _ => {}
         }
     }

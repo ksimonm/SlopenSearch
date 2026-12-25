@@ -2757,3 +2757,15 @@ def test_query_string_star_colon_star_matches_all(client, cq):
 def test_span_mlt_and_combined_fields_validation_errors(client, cq, query, etype, reason):
     r = _raw(client, cq, {"query": query})
     _parse_error(r, reason, etype=etype)
+
+
+@pytest.mark.parametrize("query,etype,reason", [
+    ({"script": {}}, "parsing_exception", "script must be provided with a [script] filter"),
+    ({"script_score": {"script": {"source": "1"}}}, "illegal_argument_exception", "Required [query]"),
+    ({"script_score": {"query": {"match_all": {}}}}, "illegal_argument_exception", "Required [script]"),
+    ({"distance_feature": {"pivot": "1d", "origin": "2024-01-01"}}, "illegal_argument_exception", "Required [field]"),
+    ({"rank_feature": {}}, "illegal_argument_exception", "Required [field]"),
+])
+def test_script_and_feature_query_required_fields(client, cq, query, etype, reason):
+    r = _raw(client, cq, {"query": query})
+    _parse_error(r, reason, etype=etype)

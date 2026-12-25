@@ -294,7 +294,36 @@ func ValidateQuery(idx *model.Index, query map[string]any) *apierr.Error {
 					return err
 				}
 			}
-		case "script_score", "has_child", "has_parent", "wrapper":
+		case "script":
+			if bm, ok := raw.(map[string]any); ok {
+				if bm["script"] == nil {
+					return &apierr.Error{Type: "parsing_exception", Status: 400,
+						Reason: "script must be provided with a [script] filter",
+						Clause: "script", NoCausedBy: true}
+				}
+			}
+		case "script_score":
+			if bm, ok := raw.(map[string]any); ok {
+				if bm["query"] == nil {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "Required [query]", ForceTop: true}
+				}
+				if bm["script"] == nil {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "Required [script]", ForceTop: true}
+				}
+				if err := validateNestedQuery(idx, bm["query"]); err != nil {
+					return err
+				}
+			}
+		case "distance_feature", "rank_feature":
+			if bm, ok := raw.(map[string]any); ok {
+				if f, _ := bm["field"].(string); f == "" {
+					return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "Required [field]", ForceTop: true}
+				}
+			}
+		case "has_child", "has_parent", "wrapper":
 			if bm, ok := raw.(map[string]any); ok {
 				if err := validateNestedQuery(idx, bm["query"]); err != nil {
 					return err
