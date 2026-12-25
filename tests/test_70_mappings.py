@@ -236,3 +236,28 @@ def test_dynamic_template_without_type(client, index_factory):
         "rawObj": {"properties": {"x": {"type": "long"}}},
         "rawText": {"type": "text", "index": False},
     }
+
+
+@pytest.mark.parametrize("mappings,reason", [
+    ({"properties": {"a": {"type": "integer", "coerce": "bogus"}}},
+     "Failed to parse mapping [_doc]: Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"properties": {"a": {"type": "keyword", "index": "bogus"}}},
+     "Failed to parse mapping [_doc]: Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"properties": {"a": {"type": "keyword", "doc_values": "bogus"}}},
+     "Failed to parse mapping [_doc]: Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"properties": {"a": {"type": "keyword", "store": "bogus"}}},
+     "Failed to parse mapping [_doc]: Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"enabled": "bogus"},
+     "Failed to parse mapping [_doc]: Could not convert [enabled.enabled] to boolean"),
+    ({"date_detection": "bogus"},
+     "Failed to parse mapping [_doc]: Could not convert [date_detection] to boolean"),
+    ({"numeric_detection": "bogus"},
+     "Failed to parse mapping [_doc]: Could not convert [numeric_detection] to boolean"),
+])
+def test_invalid_boolean_mapping_params_rejected(client, mappings, reason):
+    import uuid
+    name = f"slop-mbool-{uuid.uuid4().hex[:8]}"
+    r = client.put(f"/{name}", json={"mappings": mappings})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "mapper_parsing_exception"
+    assert r.json()["error"]["reason"] == reason

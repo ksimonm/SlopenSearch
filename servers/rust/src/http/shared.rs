@@ -1384,6 +1384,35 @@ pub fn validate_mapping_full(mappings: &Value) -> Result<(), ApiError> {
         )));
         return Err(e);
     }
+    for (rk, label) in [
+        ("enabled", "enabled.enabled"),
+        ("date_detection", "date_detection"),
+        ("numeric_detection", "numeric_detection"),
+    ] {
+        if let Some(bv) = mappings.get(rk) {
+            if !bv.is_null() {
+                let ok_bool = match bv {
+                    Value::Bool(_) => true,
+                    Value::String(s) => s == "true" || s == "false",
+                    _ => false,
+                };
+                if !ok_bool {
+                    let reason = format!("Could not convert [{}] to boolean", label);
+                    let mut e = ApiError::new(
+                        "mapper_parsing_exception",
+                        &format!("Failed to parse mapping [_doc]: {}", reason),
+                        400,
+                    );
+                    e.caused_by = Some(Box::new(ApiError::new(
+                        "illegal_argument_exception",
+                        &reason,
+                        400,
+                    )));
+                    return Err(e);
+                }
+            }
+        }
+    }
     let props = match mappings.get("properties").and_then(|p| p.as_object()) {
         Some(p) => p,
         None => return Ok(()),
@@ -1794,6 +1823,33 @@ fn validate_props_shared(props: &Map<String, Value>) -> Result<(), String> {
             Some(d) => d,
             None => continue,
         };
+        for bk in [
+            "coerce",
+            "index",
+            "doc_values",
+            "store",
+            "ignore_malformed",
+            "norms",
+            "fielddata",
+            "eager_global_ordinals",
+        ] {
+            if let Some(bv) = def.get(bk) {
+                if !bv.is_null() {
+                    let bad = match bv {
+                        Value::Bool(_) => None,
+                        Value::String(s) if s == "true" || s == "false" => None,
+                        Value::String(s) => Some(s.clone()),
+                        other => Some(other.to_string()),
+                    };
+                    if let Some(shown) = bad {
+                        return Err(format!(
+                            "Failed to parse value [{}] as only [true] or [false] are allowed.",
+                            shown
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(t) = def.get("type").and_then(|v| v.as_str()) {
             if !crate::mapping::valid_type(t) {
                 return Err(format!(

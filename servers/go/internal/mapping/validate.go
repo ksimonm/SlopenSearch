@@ -134,6 +134,19 @@ func ValidateProps(props map[string]any) *validationError {
 		if t != "" && !validTypes[t] {
 			return mve(fmt.Sprintf("No handler for type [%s] declared on field [%s]", t, name), "")
 		}
+		for _, bk := range []string{"coerce", "index", "doc_values", "store", "ignore_malformed", "norms", "fielddata", "eager_global_ordinals"} {
+			if bv, has := def[bk]; has && bv != nil {
+				switch x := bv.(type) {
+				case bool:
+				case string:
+					if x != "true" && x != "false" {
+						return mve(fmt.Sprintf("Failed to parse value [%s] as only [true] or [false] are allowed.", x), "illegal_argument_exception")
+					}
+				default:
+					return mve(fmt.Sprintf("Failed to parse value [%s] as only [true] or [false] are allowed.", previewJSON(bv)), "illegal_argument_exception")
+				}
+			}
+		}
 		if t == "completion" {
 			if err := validateCompletionMapping(def); err != nil {
 				return err
@@ -512,6 +525,24 @@ func ValidateSource(mappings map[string]any) *apierr.Error {
 	if rt, ok := mappings["runtime"]; ok {
 		reason := fmt.Sprintf("Root mapping definition has unsupported parameters:  [runtime : %s]", javaMapDebug(rt))
 		return wrappedError(reason, "illegal_argument_exception")
+	}
+	for _, rk := range [][2]string{
+		{"enabled", "enabled.enabled"},
+		{"date_detection", "date_detection"},
+		{"numeric_detection", "numeric_detection"},
+	} {
+		if bv, has := mappings[rk[0]]; has && bv != nil {
+			okBool := false
+			switch x := bv.(type) {
+			case bool:
+				okBool = true
+			case string:
+				okBool = x == "true" || x == "false"
+			}
+			if !okBool {
+				return wrappedError(fmt.Sprintf("Could not convert [%s] to boolean", rk[1]), "illegal_argument_exception")
+			}
+		}
 	}
 	return nil
 }
