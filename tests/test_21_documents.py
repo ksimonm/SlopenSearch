@@ -589,6 +589,29 @@ def test_get_with_version_param(client, idx):
     assert "current version [1] is different than the one provided [2]" in r.json()["error"]["reason"]
 
 
+@pytest.mark.parametrize("params,etype,reason", [
+    ({"refresh": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"version": "bogus"}, "illegal_argument_exception",
+     "Failed to parse long parameter [version] with value [bogus]"),
+    ({"version": "0"}, "action_request_validation_exception",
+     "Validation Failed: 1: illegal version value [0] for version type [INTERNAL];"),
+    ({"version": "-1"}, "action_request_validation_exception",
+     "Validation Failed: 1: illegal version value [-1] for version type [INTERNAL];"),
+    ({"version": "-1", "version_type": "external"}, "action_request_validation_exception",
+     "Validation Failed: 1: illegal version value [-1] for version type [EXTERNAL];"),
+    ({"version_type": "bogus"}, "illegal_argument_exception",
+     "No version type match [bogus]"),
+    ({"version_type": "INTERNAL"}, "illegal_argument_exception",
+     "No version type match [INTERNAL]"),
+])
+def test_get_validates_query_params(client, idx, params, etype, reason):
+    r = client.get(f"/{idx}/_doc/1", params=params)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == etype
+    assert r.json()["error"]["reason"] == reason
+
+
 def test_get_preference_local(client, idx):
     _put(client, idx, "1", {"n": 1})
     assert _get(client, idx, "1", preference="_local").json()["found"] is True

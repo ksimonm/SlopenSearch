@@ -974,6 +974,32 @@ pub fn handle_get_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> Res
 
 fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "refresh", false) {
+        return err_response(e);
+    }
+    let vt = match req.param("version_type") {
+        None => "internal",
+        Some(v @ ("internal" | "external" | "external_gte")) => v,
+        Some(v) => return err_response(ApiError::bad(&format!("No version type match [{}]", v))),
+    };
+    if let Some(raw) = req.param("version") {
+        let v = match raw.parse::<i64>() {
+            Ok(v) => v,
+            Err(_) => {
+                return err_response(ApiError::bad(&format!(
+                    "Failed to parse long parameter [version] with value [{}]",
+                    raw
+                )));
+            }
+        };
+        if (vt == "internal" && v <= 0) || (vt != "internal" && v < 0) {
+            return err_response(ApiError::validation(&format!(
+                "Validation Failed: 1: illegal version value [{}] for version type [{}];",
+                v,
+                vt.to_uppercase()
+            )));
+        }
+    }
     let target = match crate::http::shared::resolve_single_read_target(store, name) {
         Ok(t) => t.name.clone(),
         Err(mut e) => {

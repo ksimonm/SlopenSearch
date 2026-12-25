@@ -793,6 +793,32 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 		writeError(w, err)
 		return
 	}
+	q := r.URL.Query()
+	if _, apiErr := paramAsBoolean(q, "refresh", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	vt := "internal"
+	if q.Has("version_type") {
+		vt = q.Get("version_type")
+		if vt != "internal" && vt != "external" && vt != "external_gte" {
+			writeError(w, apierr.BadRequest("No version type match ["+vt+"]"))
+			return
+		}
+	}
+	if q.Has("version") {
+		raw := q.Get("version")
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeError(w, apierr.BadRequest("Failed to parse long parameter [version] with value ["+raw+"]"))
+			return
+		}
+		if (vt == "internal" && v <= 0) || (vt != "internal" && v < 0) {
+			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
+				Reason: fmt.Sprintf("Validation Failed: 1: illegal version value [%d] for version type [%s];", v, strings.ToUpper(vt))})
+			return
+		}
+	}
 	idx, apiErr := s.resolveSingleReadTarget(name)
 	if apiErr != nil {
 		if apiErr.Type == "index_not_found_exception" {
