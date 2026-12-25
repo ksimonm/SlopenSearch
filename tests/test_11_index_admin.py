@@ -3288,3 +3288,19 @@ def test_legacy_template_root_rejects_post(client):
     assert r.json()["error"] == (
         "Incorrect HTTP method for uri [/_template] and method [POST], allowed: [GET]"
     )
+
+
+@pytest.mark.parametrize("op", ["_shrink", "_split", "_clone"])
+def test_resize_endpoints_methods_and_timeout(client, pfx, op):
+    _mk(client, pfx)
+    r = client.get(f"/{pfx}/{op}/{pfx}-tgt")
+    assert r.status_code == 405, r.text
+    assert r.json()["error"] == (
+        f"Incorrect HTTP method for uri [/{pfx}/{op}/{pfx}-tgt] and method [GET], allowed: [PUT, POST]"
+    )
+    r = client.post(f"/{pfx}/{op}/{pfx}-tgt", params={"timeout": "1"}, json={})
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == (
+        "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"
+    )

@@ -15,8 +15,17 @@ pub fn handle_resize(
     kind: &str,
     target: &str,
 ) -> Response {
-    if req.method != "POST" {
-        return method_not_allowed(req, &["POST"]);
+    if req.method != "POST" && req.method != "PUT" {
+        return method_not_allowed(req, &["PUT", "POST"]);
+    }
+    for k in ["timeout", "master_timeout", "cluster_manager_timeout"] {
+        if let Some(raw) = req.param(k) {
+            if !raw.is_empty() {
+                if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                    return err_response(ApiError::bad(&msg));
+                }
+            }
+        }
     }
     let body = match req.json_body() {
         Ok(b) => b,

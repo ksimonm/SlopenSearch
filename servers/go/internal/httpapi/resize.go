@@ -8,14 +8,24 @@ import (
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
+	"slopensearch/internal/search"
 	"slopensearch/internal/settings"
 )
 
-// handleResize implements POST /{src}/_clone|_shrink|_split/{target}.
+// handleResize implements PUT/POST /{src}/_clone|_shrink|_split/{target}.
 func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, src, op, target string) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, r, "POST")
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		methodNotAllowed(w, r, "PUT", "POST")
 		return
+	}
+	q := r.URL.Query()
+	for _, k := range []string{"timeout", "master_timeout", "cluster_manager_timeout"} {
+		if raw := q.Get(k); raw != "" {
+			if _, msg := search.ParseTimeValueMillis(raw, k); msg != "" {
+				writeError(w, apierr.BadRequest(msg))
+				return
+			}
+		}
 	}
 	body, apiErr2 := readJSON(r)
 	if apiErr2 != nil {
