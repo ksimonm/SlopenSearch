@@ -47,10 +47,18 @@ func (s *Server) handleIngestRoute(w http.ResponseWriter, r *http.Request, segs 
 	}
 	rest := segs[2:]
 	if len(rest) == 1 && rest[0] == "_simulate" {
+		if r.Method != http.MethodPost && r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "POST", "GET")
+			return true
+		}
 		s.simulatePipeline(w, r, "")
 		return true
 	}
 	if len(rest) == 2 && rest[1] == "_simulate" {
+		if r.Method != http.MethodPost && r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "POST", "GET")
+			return true
+		}
 		s.simulatePipeline(w, r, rest[0])
 		return true
 	}

@@ -51,7 +51,7 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
             json_response(200, Value::Object(out))
         }
         _ if segs.len() == 1 => crate::http::method_not_allowed(req, &["GET"]),
-        "GET" if segs.len() == 2 => {
+        "GET" if segs.len() == 2 && segs[1] != "_simulate" => {
             let name = &segs[1];
             if name.contains(',') || name.contains('*') || name.contains('?') {
                 let out: Map<String, Value> = store
@@ -93,17 +93,20 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
                 ))
             }
         }
-        "POST" if segs.len() == 2 && segs[1] == "_simulate" => {
+        "POST" | "GET" if segs.len() == 2 && segs[1] == "_simulate" => {
             let body = match req.json_body() {
                 Ok(b) => b,
                 Err(e) => return err_response(crate::mapping::nonstd_json::find(&req.body).map_or(e, |t| t.ingest_error())),
             };
             simulate(store, req.bool_param("verbose"), body, None)
         }
+        _ if segs.len() == 2 && segs[1] == "_simulate" => {
+            crate::http::method_not_allowed(req, &["POST", "GET"])
+        }
         _ if segs.len() == 2 && segs[1] != "_simulate" => {
             crate::http::method_not_allowed(req, &["PUT", "DELETE", "GET"])
         }
-        "POST" if segs.len() == 3 && segs[2] == "_simulate" => {
+        "POST" | "GET" if segs.len() == 3 && segs[2] == "_simulate" => {
             let body = match req.json_body() {
                 Ok(b) => b,
                 Err(e) => return err_response(crate::mapping::nonstd_json::find(&req.body).map_or(e, |t| t.ingest_error())),
@@ -116,6 +119,9 @@ pub fn handle_ingest(store: &mut Store, req: &Req, segs: &[String]) -> Response 
                 )));
             }
             simulate(store, req.bool_param("verbose"), body, Some(name))
+        }
+        _ if segs.len() == 3 && segs[2] == "_simulate" => {
+            crate::http::method_not_allowed(req, &["POST", "GET"])
         }
         _ => json_response(404, json!({})),
     }

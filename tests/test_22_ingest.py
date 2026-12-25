@@ -2236,3 +2236,21 @@ def test_search_pipeline_validates_timeout_params(client, method, param):
     assert r.json()["error"]["reason"] == (
         f"failed to parse setting [{param}] with value [1] as a time value: unit is missing or unrecognized"
     )
+
+
+def test_ingest_simulate_http_methods(client):
+    r = client.request(
+        "GET",
+        "/_ingest/pipeline/_simulate",
+        json={"pipeline": {"processors": []}, "docs": []},
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == "must specify at least one document in [docs]"
+
+    for method in ("PUT", "DELETE"):
+        r = client.request(method, "/_ingest/pipeline/_simulate")
+        assert r.status_code == 405, r.text
+        assert r.json()["error"] == (
+            f"Incorrect HTTP method for uri [/_ingest/pipeline/_simulate] and method [{method}], allowed: [POST, GET]"
+        )
