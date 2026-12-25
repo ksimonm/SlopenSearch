@@ -157,8 +157,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			waitDuration = time.Duration(millis) * time.Millisecond
 		}
 	}
-	if v := q.Get("wait_for_status"); v != "" {
-		up := strings.ToUpper(v)
+	if q.Has("wait_for_status") {
+		up := strings.ToUpper(q.Get("wait_for_status"))
 		if up != "GREEN" && up != "YELLOW" && up != "RED" {
 			writeError(w, &apierr.Error{Type: "illegal_argument_exception",
 				Reason: "No enum constant org.opensearch.cluster.health.ClusterHealthStatus." + up, Status: 400})
@@ -198,7 +198,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			}
 		}
 	}
-	if v := q.Get("wait_for_events"); v != "" {
+	if q.Has("wait_for_events") {
+		v := q.Get("wait_for_events")
 		valid := map[string]bool{"immediate": true, "urgent": true, "high": true, "normal": true, "low": true, "languid": true}
 		if !valid[strings.ToLower(v)] {
 			writeError(w, &apierr.Error{Type: "illegal_argument_exception",

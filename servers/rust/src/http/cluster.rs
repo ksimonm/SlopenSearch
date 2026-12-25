@@ -420,18 +420,16 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         }
     }
     if let Some(v) = req.param("wait_for_status") {
-        if !v.is_empty() {
-            let up = v.to_uppercase();
-            if up != "GREEN" && up != "YELLOW" && up != "RED" {
-                return err_response(ApiError::new(
-                    "illegal_argument_exception",
-                    &format!(
-                        "No enum constant org.opensearch.cluster.health.ClusterHealthStatus.{}",
-                        up
-                    ),
-                    400,
-                ));
-            }
+        let up = v.to_uppercase();
+        if up != "GREEN" && up != "YELLOW" && up != "RED" {
+            return err_response(ApiError::new(
+                "illegal_argument_exception",
+                &format!(
+                    "No enum constant org.opensearch.cluster.health.ClusterHealthStatus.{}",
+                    up
+                ),
+                400,
+            ));
         }
     }
     for flag in ["wait_for_no_relocating_shards", "wait_for_no_initializing_shards"] {
@@ -468,18 +466,16 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         }
     }
     if let Some(v) = req.param("wait_for_events") {
-        if !v.is_empty() {
-            let valid = matches!(
-                v.to_lowercase().as_str(),
-                "immediate" | "urgent" | "high" | "normal" | "low" | "languid"
-            );
-            if !valid {
-                return err_response(ApiError::new(
-                    "illegal_argument_exception",
-                    &format!("No enum constant org.opensearch.common.Priority.{}", v.to_uppercase()),
-                    400,
-                ));
-            }
+        let valid = matches!(
+            v.to_lowercase().as_str(),
+            "immediate" | "urgent" | "high" | "normal" | "low" | "languid"
+        );
+        if !valid {
+            return err_response(ApiError::new(
+                "illegal_argument_exception",
+                &format!("No enum constant org.opensearch.common.Priority.{}", v.to_uppercase()),
+                400,
+            ));
         }
     }
     if let Some(e) = validate_known_params(req, HEALTH_KNOWN_PARAMS, "/_cluster/health") {

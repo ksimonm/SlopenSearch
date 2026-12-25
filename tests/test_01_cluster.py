@@ -648,6 +648,17 @@ def test_health_accepts_signed_zero_wait_for_active_shards(client):
     assert r.json()["timed_out"] is False
 
 
+@pytest.mark.parametrize("param,reason", [
+    ("wait_for_status", "No enum constant org.opensearch.cluster.health.ClusterHealthStatus."),
+    ("wait_for_events", "No enum constant org.opensearch.common.Priority."),
+])
+def test_health_rejects_empty_enum_params(client, param, reason):
+    r = client.get("/_cluster/health", params={"timeout": "0s", param: ""})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+
+
 @pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
 def test_health_wrong_method_405(client, method):
     r = client.request(method, "/_cluster/health")
