@@ -259,6 +259,7 @@ fn validate_processor(p: &Value, _top: bool) -> Result<(), ApiError> {
         required.push("value");
     }
     if typ == "dissect" {
+        required.push("pattern");
         if let Some(pat) = cfg_str(c, "pattern") {
             if let Err(tail) = parse_dissect(pat) {
                 let msg = format!("Unable to parse pattern: {} Reason: {}", pat, tail);

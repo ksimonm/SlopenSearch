@@ -2262,6 +2262,12 @@ def test_ingest_simulate_http_methods(client):
     ({"kv": {"field": "a", "field_split": "&"}}, "[value_split] required property is missing"),
     ({"foreach": {"processor": {"lowercase": {"field": "_ingest._value"}}}}, "[field] required property is missing"),
     ({"foreach": {"field": "a"}}, "[processor] required property is missing"),
+    ({"dissect": {"field": "a"}}, "[pattern] required property is missing"),
+    ({"urldecode": {}}, "[field] required property is missing"),
+    ({"html_strip": {}}, "[field] required property is missing"),
+    ({"bytes": {}}, "[field] required property is missing"),
+    ({"dot_expander": {}}, "[field] required property is missing"),
+    ({"community_id": {}}, "[source_ip_field] required property is missing"),
 ])
 def test_ingest_processor_required_properties(client, proc, reason):
     r = client.post(

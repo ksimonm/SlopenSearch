@@ -520,6 +520,8 @@ func (s *Engine) validateProcessorConfig(typ string, cfg map[string]any) *apierr
 		"json": {"field"}, "kv": {"field", "field_split", "value_split"}, "csv": {"field", "target_fields"},
 		"split_to_fields": {"field", "separator", "target_fields"}, "fail": {"message"},
 		"pipeline": {"name"}, "user_agent": {"field"}, "foreach": {"field", "processor"},
+		"urldecode": {"field"}, "html_strip": {"field"}, "bytes": {"field"},
+		"dot_expander": {"field"}, "community_id": {"source_ip_field"},
 	}
 	if typ == "remove" {
 		_, hasF := cfg["field"]
