@@ -785,6 +785,26 @@ pub fn handle_tasks(_store: &mut Store, req: &Req, rest: &[String]) -> Response 
             404,
         ));
     }
+    let detailed = match crate::http::shared::param_as_boolean(req, "detailed", false) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "wait_for_completion", false) {
+        return err_response(e);
+    }
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
+    if let Some(pid) = req.param("parent_task_id").filter(|s| !s.is_empty()) {
+        let valid = pid
+            .split_once(':')
+            .is_some_and(|(_, num)| num.parse::<i64>().is_ok());
+        if !valid {
+            return err_response(ApiError::bad(&format!("malformed task id {}", pid)));
+        }
+    }
     let group_by = match req.param("group_by") {
         Some(v) if !v.is_empty() => v.to_string(),
         _ => "nodes".to_string(),
@@ -799,7 +819,6 @@ pub fn handle_tasks(_store: &mut Store, req: &Req, rest: &[String]) -> Response 
             400,
         ));
     }
-    let detailed = req.bool_param("detailed");
     let actions = req.param("actions").unwrap_or("");
     let matched: Vec<Map<String, Value>> = synthetic_tasks()
         .into_iter()

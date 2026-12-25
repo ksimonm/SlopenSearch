@@ -1590,6 +1590,21 @@ def test_tasks_group_by_invalid(client):
     assert _err_reason(r) == "[group_by] must be one of [nodes], [parents] or [none] but was [bogus]"
 
 
+@pytest.mark.parametrize("params,reason", [
+    ({"detailed": "bogus"}, "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"wait_for_completion": "bogus"}, "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ({"timeout": "-2s"}, "failed to parse setting [timeout] with value [-2s] as a time value: negative durations are not supported"),
+    ({"timeout": "1"}, "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ({"parent_task_id": "bogus"}, "malformed task id bogus"),
+    ({"parent_task_id": "node:abc"}, "malformed task id node:abc"),
+])
+def test_tasks_validates_query_params(client, params, reason):
+    r = client.get("/_tasks", params=params)
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == reason
+
+
 def test_tasks_malformed_id(client):
     r = client.get("/_tasks/bogus")
     assert r.status_code == 400

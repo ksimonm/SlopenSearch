@@ -638,6 +638,27 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, rest []stri
 			Reason: "task [" + id + "] isn't running and hasn't stored its results", Status: 404})
 		return
 	}
+	detailed, apiErr := paramAsBoolean(q, "detailed", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if _, apiErr := paramAsBoolean(q, "wait_for_completion", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
+	if pid := q.Get("parent_task_id"); pid != "" {
+		if _, _, err := parseTaskID(pid); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
 	groupBy := q.Get("group_by")
 	if groupBy == "" {
 		groupBy = "nodes"
@@ -647,7 +668,6 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, rest []stri
 			Reason: "[group_by] must be one of [nodes], [parents] or [none] but was [" + groupBy + "]", Status: 400})
 		return
 	}
-	detailed := paramBool(r, "detailed")
 	actions := q.Get("actions")
 	matched := []map[string]any{}
 	for _, t := range s.syntheticTasks() {
