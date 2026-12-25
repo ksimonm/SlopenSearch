@@ -513,6 +513,36 @@ def test_health_bad_params_400(client, params, reason):
     assert r.json()["status"] == 400
 
 
+@pytest.mark.parametrize("params,value", [
+    ({"local": "oops", "ensure_node_weighed_in": "second"}, "oops"),
+    ({"ensure_node_weighed_in": "invalid", "wait_for_status": "purple"}, "invalid"),
+    ({"wait_for_no_relocating_shards": "bad", "wait_for_active_shards": "second"}, "bad"),
+    ({"wait_for_no_initializing_shards": "TRUE"}, "TRUE"),
+    ({"wait_for_no_initializing_shards": " true "}, " true "),
+    ({"wait_for_no_relocating_shards": "bad", "bogus": "1"}, "bad"),
+])
+def test_health_validates_boolean_params(client, params, value):
+    r = client.get("/_cluster/health", params={"timeout": "0s", **params})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert _err_reason(r) == f"Failed to parse value [{value}] as only [true] or [false] are allowed."
+
+
+def test_health_blank_boolean_params_use_defaults(client):
+    params = {"timeout": "0s", "local": " ", "ensure_node_weighed_in": " ",
+              "wait_for_no_relocating_shards": "", "wait_for_no_initializing_shards": " "}
+    r = client.get("/_cluster/health", params=params)
+    assert r.status_code == 200, r.text
+    assert r.json()["timed_out"] is False
+
+
+def test_health_checks_status_before_wait_boolean(client):
+    params = {"timeout": "0s", "wait_for_status": "purple", "wait_for_no_relocating_shards": "bad"}
+    r = client.get("/_cluster/health", params=params)
+    assert r.status_code == 400, r.text
+    assert _err_reason(r) == "No enum constant org.opensearch.cluster.health.ClusterHealthStatus.PURPLE"
+
+
 @pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
 def test_health_wrong_method_405(client, method):
     r = client.request(method, "/_cluster/health")

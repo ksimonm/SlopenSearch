@@ -119,33 +119,33 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 		writeError(w, errNotBoolean("ignore_throttled", shown))
 		return
 	}
-	if err := validateKnownParams(r, healthKnownParams, "/_cluster/health"); err != nil {
-		writeError(w, err)
+	isLocal, apiErr := paramAsBoolean(q, "local", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
 		return
 	}
-	if paramBool(r, "ensure_node_weighed_in") {
-		if !paramBool(r, "local") {
-			writeError(w, &apierr.Error{
-				Type:   "action_request_validation_exception",
-				Status: 400,
-				Reason: "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
-			})
-			return
-		}
-		if s.isLocalNodeWeighedAway() {
-			writeError(w, &apierr.Error{
-				Type:   "node_weighed_away_exception",
-				Status: 421,
-				Reason: "local node is weighed away",
-			})
-			return
-		}
+	ensureNodeWeighedIn, apiErr := paramAsBoolean(q, "ensure_node_weighed_in", false)
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
+	timeout, okTimeout := parseTimeout(q.Get("timeout"))
+	if !okTimeout {
+		writeError(w, &apierr.Error{Type: "illegal_argument_exception",
+			Reason: "failed to parse [" + q.Get("timeout") + "]", Status: 400})
+		return
 	}
 	if v := q.Get("wait_for_status"); v != "" {
 		up := strings.ToUpper(v)
 		if up != "GREEN" && up != "YELLOW" && up != "RED" {
 			writeError(w, &apierr.Error{Type: "illegal_argument_exception",
 				Reason: "No enum constant org.opensearch.cluster.health.ClusterHealthStatus." + up, Status: 400})
+			return
+		}
+	}
+	for _, flag := range [...]string{"wait_for_no_relocating_shards", "wait_for_no_initializing_shards"} {
+		if _, apiErr := paramAsBoolean(q, flag, false); apiErr != nil {
+			writeError(w, apiErr)
 			return
 		}
 	}
@@ -164,13 +164,28 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			return
 		}
 	}
-	timeout, okTimeout := parseTimeout(q.Get("timeout"))
-	if !okTimeout {
-		writeError(w, &apierr.Error{Type: "illegal_argument_exception",
-			Reason: "failed to parse [" + q.Get("timeout") + "]", Status: 400})
+	if err := validateKnownParams(r, healthKnownParams, "/_cluster/health"); err != nil {
+		writeError(w, err)
 		return
 	}
-	_ = timeout
+	if ensureNodeWeighedIn {
+		if !isLocal {
+			writeError(w, &apierr.Error{
+				Type:   "action_request_validation_exception",
+				Status: 400,
+				Reason: "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
+			})
+			return
+		}
+		if s.isLocalNodeWeighedAway() {
+			writeError(w, &apierr.Error{
+				Type:   "node_weighed_away_exception",
+				Status: 421,
+				Reason: "local node is weighed away",
+			})
+			return
+		}
+	}
 
 	level := q.Get("level")
 	includeIndices := level == "indices" || level == "shards"
@@ -215,7 +230,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 		}
 	}
 	snap := s.clusterSnapshot()
-	isLocal := paramBool(r, "local")
 	if snap.MultiNode {
 		needNodes := q.Get("wait_for_nodes")
 		if (!isLocal && snap.ManagerID == "") || (needNodes != "" && !waitForNodesSatisfied(needNodes, len(snap.Nodes))) {

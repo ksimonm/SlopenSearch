@@ -3,7 +3,7 @@ use serde_json::{json, Map, Number, Value};
 use crate::errors::{err_response, json_response, ApiError};
 use crate::http::method_not_allowed;
 use crate::http::shared::{
-    err_index_not_found_named, err_not_boolean, flag_value, parse_resolve_params, resolve_indices,
+    err_index_not_found_named, err_not_boolean, flag_value, param_as_boolean, parse_resolve_params, resolve_indices,
     resolve_spec2, settings_to_nested, sorted_index_names, ResolveOpts2,
 };
 use crate::jsonv::to_f64;
@@ -360,24 +360,20 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
             return err_response(err_not_boolean("ignore_throttled", &shown));
         }
     }
-    if let Some(e) = validate_known_params(req, HEALTH_KNOWN_PARAMS, "/_cluster/health") {
-        return err_response(e);
-    }
-    if req.bool_param("ensure_node_weighed_in") {
-        if !req.bool_param("local") {
-            return err_response(ApiError::new(
-                "action_request_validation_exception",
-                "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
-                400,
-            ));
-        }
-        if crate::http::weighted_api::is_local_node_weighed_away(store) {
-            return err_response(ApiError::new(
-                "node_weighed_away_exception",
-                "local node is weighed away",
-                421,
-            ));
-        }
+    let is_local = match param_as_boolean(req, "local", false) {
+        Ok(local) => local,
+        Err(e) => return err_response(e),
+    };
+    let ensure_node_weighed_in = match param_as_boolean(req, "ensure_node_weighed_in", false) {
+        Ok(ensure) => ensure,
+        Err(e) => return err_response(e),
+    };
+    if !parse_timeout(req.param("timeout").unwrap_or("")) {
+        return err_response(ApiError::new(
+            "illegal_argument_exception",
+            &format!("failed to parse [{}]", req.param("timeout").unwrap_or("")),
+            400,
+        ));
     }
     if let Some(v) = req.param("wait_for_status") {
         if !v.is_empty() {
@@ -392,6 +388,11 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
                     400,
                 ));
             }
+        }
+    }
+    for flag in ["wait_for_no_relocating_shards", "wait_for_no_initializing_shards"] {
+        if let Err(e) = param_as_boolean(req, flag, false) {
+            return err_response(e);
         }
     }
     if let Some(v) = req.param("wait_for_active_shards") {
@@ -421,12 +422,24 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
             }
         }
     }
-    if !parse_timeout(req.param("timeout").unwrap_or("")) {
-        return err_response(ApiError::new(
-            "illegal_argument_exception",
-            &format!("failed to parse [{}]", req.param("timeout").unwrap_or("")),
-            400,
-        ));
+    if let Some(e) = validate_known_params(req, HEALTH_KNOWN_PARAMS, "/_cluster/health") {
+        return err_response(e);
+    }
+    if ensure_node_weighed_in {
+        if !is_local {
+            return err_response(ApiError::new(
+                "action_request_validation_exception",
+                "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
+                400,
+            ));
+        }
+        if crate::http::weighted_api::is_local_node_weighed_away(store) {
+            return err_response(ApiError::new(
+                "node_weighed_away_exception",
+                "local node is weighed away",
+                421,
+            ));
+        }
     }
 
     let level = req.param("level").unwrap_or("").to_string();
@@ -486,7 +499,6 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         }
     }
     let mut snap = crate::cluster::snapshot();
-    let is_local = req.bool_param("local");
     if snap.multi_node {
         let need_nodes = req.param("wait_for_nodes").unwrap_or("");
         if (!is_local && snap.manager_id.is_empty())
