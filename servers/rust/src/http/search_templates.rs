@@ -133,27 +133,44 @@ fn template_field_parse_error(raw: &str, offset: Option<usize>, message: &str) -
     ApiError::new("x_content_parse_exception", &format!("[{line}:{column}] [search_template] {message}"), 400)
 }
 
-fn request_template_field_error(req: &Req, body: &Map<String, Value>) -> Option<ApiError> {
-    let body_text = String::from_utf8_lossy(&req.body);
-    let raw = if body_text.trim().is_empty() {
-        req.param("source").unwrap_or_default()
+fn template_object_expected(token: &str) -> String {
+    format!("Expected START_OBJECT but was: {token}")
+}
+
+fn read_template_request(req: &Req) -> Result<Map<String, Value>, ApiError> {
+    let raw = if req.body.is_empty() {
+        Cow::Borrowed(query_body_source(req)?.0)
     } else {
-        &body_text
+        String::from_utf8_lossy(&req.body)
     };
-    template_field_error(body, raw)
+    let body_start = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+    if body_start.is_empty() {
+        return Err(template_field_parse_error(&raw, None, &template_object_expected("null")));
+    }
+    if !body_start.starts_with('{') {
+        let value: Value = serde_json::from_str(body_start).map_err(|err| {
+            ApiError::new("json_parse_exception", &format!("Failed to parse request body: {err}"), 400)
+        })?;
+        let offset = raw.len() - body_start.len();
+        return Err(template_field_parse_error(
+            &raw, Some(offset), &template_object_expected(template_json_token(&value)),
+        ));
+    }
+    let body = req.json_body()?;
+    if let Some(e) = template_field_error(&body, &raw) {
+        return Err(e);
+    }
+    Ok(body)
 }
 
 pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Response {
     if !TEMPLATE_METHODS.contains(&req.method.as_str()) {
         return crate::http::method_not_allowed(req, TEMPLATE_METHODS);
     }
-    let body = match req.json_body() {
+    let body = match read_template_request(req) {
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    if let Some(e) = request_template_field_error(req, &body) {
-        return err_response(e);
-    }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
     let source = match template_source(store, Some(&body), path_id) {
         Ok(source) => source,
@@ -458,13 +475,18 @@ fn err_msearch_newline() -> ApiError {
     ApiError::bad("The msearch request must be terminated by a newline [\n]")
 }
 
-fn msearch_url_source(req: &Req) -> Result<&str, ApiError> {
+fn query_body_source(req: &Req) -> Result<(&str, &str), ApiError> {
     let source = req.param("source").ok_or_else(|| {
         ApiError::new("parse_exception", "request body or source parameter is required", 400)
     })?;
     let content_type = req.param("source_content_type").ok_or_else(|| {
         ApiError::new("illegal_state_exception", "source and source_content_type parameters are required", 500)
     })?;
+    Ok((source, content_type))
+}
+
+fn msearch_url_source(req: &Req) -> Result<&str, ApiError> {
+    let (source, content_type) = query_body_source(req)?;
     let media_type = content_type
         .split_once(';')
         .map_or(content_type, |(media_type, _)| media_type.trim_end_matches([' ', '\t']));
@@ -499,14 +521,6 @@ fn msearch_url_source(req: &Req) -> Result<&str, ApiError> {
     }
 }
 
-fn msearch_template_object_error(column: usize, token: &str) -> ApiError {
-    ApiError::new(
-        "x_content_parse_exception",
-        &format!("[1:{column}] [search_template] Expected START_OBJECT but was: {token}"),
-        400,
-    )
-}
-
 /// Reads the body of an msearch request (an _msearch/template one) as
 /// OpenSearch does, a line at a time, a header then a body: a first newline is
 /// skipped, an empty header is an empty object, an empty body is refused, and
@@ -528,7 +542,7 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
         if l.trim().is_empty() {
             if body {
                 if template {
-                    return Err(msearch_template_object_error(0, "null"));
+                    return Err(template_field_parse_error(l, None, &template_object_expected("null")));
                 }
                 let mut e = ApiError::new("parsing_exception", "Expected [START_OBJECT] but found [null]", 400);
                 e.fields.insert("line".into(), json!(1));
@@ -555,8 +569,10 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
         if template {
             let Some(template_body) = body.as_object() else {
                 let raw_body = lines[i + 1];
-                let column = raw_body.len() - raw_body.trim_start_matches([' ', '\r', '\t']).len() + 1;
-                return Err(msearch_template_object_error(column, template_json_token(&body)));
+                let offset = raw_body.len() - raw_body.trim_start_matches([' ', '\r', '\t']).len();
+                return Err(template_field_parse_error(
+                    raw_body, Some(offset), &template_object_expected(template_json_token(&body)),
+                ));
             };
             if let Some(e) = template_field_error(template_body, lines[i + 1]) {
                 return Err(e);
@@ -620,13 +636,10 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
     if !TEMPLATE_METHODS.contains(&req.method.as_str()) {
         return crate::http::method_not_allowed(req, TEMPLATE_METHODS);
     }
-    let body = match req.json_body() {
+    let body = match read_template_request(req) {
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    if let Some(e) = request_template_field_error(req, &body) {
-        return err_response(e);
-    }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
     let source = match template_source(store, Some(&body), None) {
         Ok(s) => s,

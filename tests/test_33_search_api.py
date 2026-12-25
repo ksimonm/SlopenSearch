@@ -4209,6 +4209,37 @@ def test_template_routes_accept_get_with_body(client, corpus):
     assert _ok(r) == {"template_output": body["source"]}
 
 
+@pytest.mark.parametrize("path", ["/_search/template", "/_render/template", "/_render/template/unused"])
+def test_single_template_requires_body_or_source(client, path):
+    err = _err(client.post(path), 400, "parse_exception")
+    assert err["reason"] == "request body or source parameter is required"
+
+
+@pytest.mark.parametrize("body,location,token", [
+    (" \r\n", "1:0", "null"), ("[]", "1:1", "START_ARRAY"),
+    ("null", "1:1", "VALUE_NULL"), ("true", "1:1", "VALUE_BOOLEAN"),
+    ('"text"', "1:1", "VALUE_STRING"), ("0", "1:1", "VALUE_NUMBER"),
+    ("\n  []", "2:3", "START_ARRAY"),
+])
+@pytest.mark.parametrize("path", ["/_search/template", "/_render/template"])
+def test_single_template_requires_object_body(client, path, body, location, token):
+    r = client.post(path, content=body.encode(), headers={"Content-Type": "application/json"})
+    err = _err(r, 400, "x_content_parse_exception")
+    assert err["reason"] == f"[{location}] [search_template] Expected START_OBJECT but was: {token}"
+
+
+def test_single_template_url_source_needs_content_type(client):
+    r = client.get("/_search/template", params={"source": '{"source":{}}'})
+    err = _err(r, 500, "illegal_state_exception")
+    assert err["reason"] == "source and source_content_type parameters are required"
+
+
+def test_single_template_requires_object_url_source(client):
+    r = client.get("/_render/template", params={"source": "", "source_content_type": "application/json"})
+    err = _err(r, 400, "x_content_parse_exception")
+    assert err["reason"] == "[1:0] [search_template] Expected START_OBJECT but was: null"
+
+
 @pytest.mark.parametrize("endpoint,body", [
     ("_msearch", {"size": 0}),
     ("_msearch/template", {"source": {"size": 0}}),

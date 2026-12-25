@@ -180,8 +180,16 @@ func templateFieldError(raw string, offset int, message string) *apierr.Error {
 	prefix := raw[:offset]
 	line := strings.Count(prefix, "\n") + strings.Count(prefix, "\r") - strings.Count(prefix, "\r\n") + 1
 	column := offset - strings.LastIndexAny(prefix, "\r\n")
+	return templateParseError(line, column, message)
+}
+
+func templateParseError(line, column int, message string) *apierr.Error {
 	return &apierr.Error{Type: "x_content_parse_exception", Status: 400,
 		Reason: fmt.Sprintf("[%d:%d] [search_template] %s", line, column, message)}
+}
+
+func templateObjectExpected(token string) string {
+	return "Expected START_OBJECT but was: " + token
 }
 
 // Read the original order to locate the first invalid field or choose the last script.
@@ -296,16 +304,45 @@ func acceptTemplateMethod(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+func readTemplateRequest(r *http.Request) (map[string]any, *apierr.Error) {
+	raw, err := ioReadAll(r)
+	if err != nil {
+		return nil, apierr.BadRequest("failed to read body")
+	}
+	if len(raw) == 0 {
+		source, _, apiErr := queryBodySource(r.URL.Query())
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		raw = []byte(source)
+	}
+	bodyStart := bytes.TrimLeft(raw, " \t\r\n")
+	if len(bodyStart) == 0 {
+		return nil, templateParseError(1, 0, templateObjectExpected("null"))
+	}
+	if bodyStart[0] != '{' {
+		var value any
+		if err := jsonv.Unmarshal(bodyStart, &value); err != nil {
+			return nil, &apierr.Error{Type: "json_parse_exception", Status: 400, Reason: "Failed to parse request body: " + err.Error()}
+		}
+		return nil, templateFieldError(string(raw), len(raw)-len(bodyStart), templateObjectExpected(templateJSONToken(value)))
+	}
+	body, apiErr := decodeJSONObject(bytes.TrimSpace(raw))
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if apiErr := parseTemplateFields(body, string(raw)); apiErr != nil {
+		return nil, apiErr
+	}
+	return body, nil
+}
+
 func (s *Server) handleSearchTemplate(w http.ResponseWriter, r *http.Request, name string) {
 	if !acceptTemplateMethod(w, r) {
 		return
 	}
-	body, raw, apiErr := readJSONRaw(r)
+	body, apiErr := readTemplateRequest(r)
 	if apiErr != nil {
-		writeError(w, apiErr)
-		return
-	}
-	if apiErr := parseTemplateFields(body, string(raw)); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}
@@ -328,12 +365,8 @@ func (s *Server) handleRenderTemplate(w http.ResponseWriter, r *http.Request, id
 	if !acceptTemplateMethod(w, r) {
 		return
 	}
-	body, raw, apiErr := readJSONRaw(r)
+	body, apiErr := readTemplateRequest(r)
 	if apiErr != nil {
-		writeError(w, apiErr)
-		return
-	}
-	if apiErr := parseTemplateFields(body, string(raw)); apiErr != nil {
 		writeError(w, apiErr)
 		return
 	}

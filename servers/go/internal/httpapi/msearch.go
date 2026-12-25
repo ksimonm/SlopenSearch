@@ -236,22 +236,28 @@ func checkMsearchShardParams(q url.Values) *apierr.Error {
 var errMsearchNewline = &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 	Reason: "The msearch request must be terminated by a newline [\n]"}
 
+func queryBodySource(query url.Values) (source, contentType string, err *apierr.Error) {
+	if !query.Has("source") {
+		return "", "", &apierr.Error{Type: "parse_exception", Status: 400,
+			Reason: "request body or source parameter is required"}
+	}
+	if !query.Has("source_content_type") {
+		return "", "", &apierr.Error{Type: "illegal_state_exception", Status: 500,
+			Reason: "source and source_content_type parameters are required"}
+	}
+	return query.Get("source"), query.Get("source_content_type"), nil
+}
+
 // msearchBody takes source from the URL only when there is no HTTP body.
 // Both URL parameters are consumed together so they pass the later URL check.
 func msearchBody(raw []byte, query url.Values) ([]byte, *apierr.Error) {
 	if len(raw) != 0 {
 		return raw, nil
 	}
-	if !query.Has("source") {
-		return nil, &apierr.Error{Type: "parse_exception", Status: 400,
-			Reason: "request body or source parameter is required"}
+	source, contentType, apiErr := queryBodySource(query)
+	if apiErr != nil {
+		return nil, apiErr
 	}
-	if !query.Has("source_content_type") {
-		return nil, &apierr.Error{Type: "illegal_state_exception", Status: 500,
-			Reason: "source and source_content_type parameters are required"}
-	}
-	source := query.Get("source")
-	contentType := query.Get("source_content_type")
 	mediaType, _, hasParameters := strings.Cut(contentType, ";")
 	if hasParameters {
 		mediaType = strings.TrimRight(mediaType, " \t")
@@ -283,11 +289,6 @@ func msearchBody(raw []byte, query url.Values) ([]byte, *apierr.Error) {
 	return []byte(source), nil
 }
 
-func msearchTemplateObjectError(column int, token string) *apierr.Error {
-	return &apierr.Error{Type: "x_content_parse_exception", Status: 400,
-		Reason: fmt.Sprintf("[1:%d] [search_template] Expected START_OBJECT but was: %s", column, token)}
-}
-
 // msearchItem is one header and body of an msearch request.
 type msearchItem struct {
 	header        msearchHeader
@@ -316,7 +317,7 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 		if strings.TrimSpace(lines[i]) == "" {
 			if body {
 				if template {
-					return nil, msearchTemplateObjectError(0, "null")
+					return nil, templateParseError(1, 0, templateObjectExpected("null"))
 				}
 				return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
 					Reason: "Expected [START_OBJECT] but found [null]", Fields: map[string]any{"line": 1, "col": 0}}
@@ -353,8 +354,8 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 		body, _ := bv.(map[string]any)
 		if template && body == nil {
 			rawBody := lines[i+1]
-			column := len(rawBody) - len(strings.TrimLeft(rawBody, " \r\t")) + 1
-			return nil, msearchTemplateObjectError(column, templateJSONToken(bv))
+			offset := len(rawBody) - len(strings.TrimLeft(rawBody, " \r\t"))
+			return nil, templateFieldError(rawBody, offset, templateObjectExpected(templateJSONToken(bv)))
 		}
 		item := msearchItem{header: h, body: body}
 		if template {

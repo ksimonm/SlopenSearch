@@ -180,19 +180,24 @@ func readJSONRaw(r *http.Request) (map[string]any, []byte, *apierr.Error) {
 			return map[string]any{}, body, nil
 		}
 	}
+	out, apiErr := decodeJSONObject(trimmed)
+	return out, body, apiErr
+}
+
+func decodeJSONObject(trimmed []byte) (map[string]any, *apierr.Error) {
 	if err := checkDuplicateJSONKeys(trimmed); err != nil {
-		return nil, body, &apierr.Error{Type: "json_parse_exception", Status: 400, Reason: err.Error()}
+		return nil, &apierr.Error{Type: "json_parse_exception", Status: 400, Reason: err.Error()}
 	}
 	if len(trimmed) > 0 && trimmed[0] == '[' {
-		return nil, body, &apierr.Error{Type: "parsing_exception", Status: 400,
+		return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
 			Reason: "Expected [START_OBJECT] but found [START_ARRAY]"}
 	}
 	var out map[string]any
 	if err := jsonv.Unmarshal(trimmed, &out); err != nil {
-		return nil, body, &apierr.Error{Type: "json_parse_exception", Status: 400,
+		return nil, &apierr.Error{Type: "json_parse_exception", Status: 400,
 			Reason: "Failed to parse request body: " + err.Error()}
 	}
-	return out, body, nil
+	return out, nil
 }
 
 // checkDuplicateJSONKeys scans JSON bytes directly to reject duplicate object
