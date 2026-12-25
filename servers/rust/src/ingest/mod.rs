@@ -281,11 +281,21 @@ fn validate_processor(p: &Value, _top: bool) -> Result<(), ApiError> {
     if typ == "csv" || typ == "split_to_fields" {
         required.push("target_fields");
     }
+    if typ == "kv" {
+        required.push("field_split");
+        required.push("value_split");
+    }
+    if typ == "foreach" {
+        required.push("processor");
+    }
     if typ == "date_index_name" {
         required.push("date_rounding");
     }
     if typ == "remove" && !c.contains_key("field") && !c.contains_key("exclude_field") {
-        required.push("field");
+        let mut e = parse_exception("[field] either field or exclude_field must be set");
+        e.fields.insert("processor_type".to_string(), json!(typ));
+        e.fields.insert("property_name".to_string(), json!("field"));
+        return Err(e);
     }
     if typ == "date" && !c.contains_key("formats") {
         let mut e = parse_exception("[formats] required property is missing");

@@ -2254,3 +2254,20 @@ def test_ingest_simulate_http_methods(client):
         assert r.json()["error"] == (
             f"Incorrect HTTP method for uri [/_ingest/pipeline/_simulate] and method [{method}], allowed: [POST, GET]"
         )
+
+
+@pytest.mark.parametrize("proc,reason", [
+    ({"remove": {}}, "[field] either field or exclude_field must be set"),
+    ({"kv": {"field": "a", "value_split": "="}}, "[field_split] required property is missing"),
+    ({"kv": {"field": "a", "field_split": "&"}}, "[value_split] required property is missing"),
+    ({"foreach": {"processor": {"lowercase": {"field": "_ingest._value"}}}}, "[field] required property is missing"),
+    ({"foreach": {"field": "a"}}, "[processor] required property is missing"),
+])
+def test_ingest_processor_required_properties(client, proc, reason):
+    r = client.post(
+        "/_ingest/pipeline/_simulate",
+        json={"pipeline": {"processors": [proc]}, "docs": [{"_source": {"a": "hello"}}]},
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "parse_exception"
+    assert r.json()["error"]["reason"] == reason

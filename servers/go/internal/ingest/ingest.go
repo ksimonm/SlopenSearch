@@ -519,7 +519,16 @@ func (s *Engine) validateProcessorConfig(typ string, cfg map[string]any) *apierr
 		"date": {"field", "formats"}, "date_index_name": {"field", "date_rounding"},
 		"json": {"field"}, "kv": {"field", "field_split", "value_split"}, "csv": {"field", "target_fields"},
 		"split_to_fields": {"field", "separator", "target_fields"}, "fail": {"message"},
-		"pipeline": {"name"}, "user_agent": {"field"},
+		"pipeline": {"name"}, "user_agent": {"field"}, "foreach": {"field", "processor"},
+	}
+	if typ == "remove" {
+		_, hasF := cfg["field"]
+		_, hasE := cfg["exclude_field"]
+		if !hasF && !hasE {
+			return &apierr.Error{Type: "parse_exception", Status: 400,
+				Reason: "[field] either field or exclude_field must be set",
+				Fields: map[string]any{"processor_type": typ, "property_name": "field"}}
+		}
 	}
 	for _, key := range required[typ] {
 		if _, ok := cfg[key]; !ok {
