@@ -2741,3 +2741,7 @@ def test_multi_match_empty_and_missing_query(client, cq):
     assert len(_q(client, cq, {"multi_match": {"query": "", "fields": ["title"], "zero_terms_query": "all"}})) == 5
     r = _raw(client, cq, {"query": {"multi_match": {"fields": ["title"]}}})
     _parse_error(r, "No text specified for multi_match query", etype="parsing_exception")
+
+
+def test_query_string_star_colon_star_matches_all(client, cq):
+    assert len(_q(client, cq, {"query_string": {"query": "*:*"}})) == 5

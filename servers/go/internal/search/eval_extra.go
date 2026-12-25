@@ -4466,6 +4466,9 @@ func (p *QueryStringParser) parseTerm() (map[string]any, *apierr.Error) {
 		if strings.Contains(value, ":") {
 			return nil, apierr.Parsing("invalid field syntax")
 		}
+		if rawField == "*" && value == "*" {
+			return map[string]any{"match_all": map[string]any{}}, nil
+		}
 		field = unescapeQueryString(field)
 		if strings.Contains(rawField, "\\*") || strings.Contains(rawField, "\\?") {
 			field = p.Default_
@@ -4748,6 +4751,9 @@ func (p *QueryStringParser) valueQuery(field, value string) (map[string]any, *ap
 		return map[string]any{"match_none": map[string]any{}}, nil
 	}
 	if value == "*" {
+		if field == "*" {
+			return map[string]any{"match_all": map[string]any{}}, nil
+		}
 		return map[string]any{"exists": map[string]any{"field": field}}, nil
 	}
 	// range syntax field:>=5 / field:[a TO b] / field:{a TO b}
