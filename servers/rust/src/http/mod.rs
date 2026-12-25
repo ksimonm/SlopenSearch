@@ -840,7 +840,7 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
                     }
                     alias::head_aliases_global(store, req, &alias_spec)
                 }
-                _ => method_not_allowed(req, &["GET", "POST", "HEAD"]),
+                _ => method_not_allowed(req, &["POST", "GET"]),
             };
         }
         "_cat" => return cat::handle_cat(store, req, &segs[1..]),

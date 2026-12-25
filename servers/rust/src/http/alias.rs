@@ -85,10 +85,13 @@ pub fn get_aliases_indexed(store: &mut Store, req: &Req, index_spec: &str, alias
 
 pub fn get_aliases_global(
     store: &mut Store,
-    _req: &Req,
+    req: &Req,
     alias_spec: &str,
     include_no_alias: bool,
 ) -> Response {
+    if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
+        return err_response(e);
+    }
     let mut out = Map::new();
     let mut missing = String::new();
     if alias_spec.is_empty() {
@@ -353,6 +356,24 @@ fn expand_names(def: &Map<String, Value>) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn post_aliases(store: &mut Store, req: &Req) -> Response {
+    if let Some(v) = req.param("timeout") {
+        if let Err(reason) = crate::painless::decay::time_value_millis(v, "timeout") {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
+    for key in ["cluster_manager_timeout", "master_timeout"] {
+        let Some(value) = req.param(key) else { continue };
+        if key == "master_timeout" && req.has_param("cluster_manager_timeout") {
+            return err_response(ApiError::new(
+                "parse_exception",
+                "Please only use one of the request parameters [master_timeout, cluster_manager_timeout].",
+                400,
+            ));
+        }
+        if let Err(reason) = crate::painless::decay::time_value_millis(value, key) {
+            return err_response(ApiError::bad(&reason));
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),

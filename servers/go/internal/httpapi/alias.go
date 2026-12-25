@@ -86,6 +86,10 @@ func (s *Server) getAliasesIndexed(w http.ResponseWriter, r *http.Request, index
 
 // global alias view: GET /_alias, /_alias/{names}, /_aliases
 func (s *Server) getAliasesGlobal(w http.ResponseWriter, r *http.Request, aliasSpec string, includeNoAlias bool) {
+	if _, apiErr := paramAsBoolean(r.URL.Query(), "local", false); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	defer s.lockAllIndicesRead()()
 	out := map[string]any{}
 	missing := ""
@@ -327,6 +331,27 @@ type aliasAction struct {
 }
 
 func (s *Server) postAliases(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Has("timeout") {
+		if _, reason := search.ParseTimeValueMillis(q.Get("timeout"), "timeout"); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
+	for _, key := range [...]string{"cluster_manager_timeout", "master_timeout"} {
+		if !q.Has(key) {
+			continue
+		}
+		if key == "master_timeout" && q.Has("cluster_manager_timeout") {
+			writeError(w, &apierr.Error{Type: "parse_exception", Status: 400,
+				Reason: "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."})
+			return
+		}
+		if _, reason := search.ParseTimeValueMillis(q.Get(key), key); reason != "" {
+			writeError(w, apierr.BadRequest(reason))
+			return
+		}
+	}
 	body, apiErr2 := readJSON(r)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)

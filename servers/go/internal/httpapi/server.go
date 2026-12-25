@@ -732,7 +732,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			}
 			s.headAliasesGlobal(w, r, aliasSpec)
 		default:
-			methodNotAllowed(w, r, "GET", "POST", "HEAD")
+			methodNotAllowed(w, r, "POST", "GET")
 		}
 		return
 	}

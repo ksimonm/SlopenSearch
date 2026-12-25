@@ -1291,6 +1291,36 @@ def test_aliases_empty_actions_reason(client):
     assert _reason(r) == "No action specified"
 
 
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_aliases_wrong_method_405(client, method):
+    r = client.request(method, "/_aliases")
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [/_aliases] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+@pytest.mark.parametrize("method,params,etype,reason", [
+    ("GET", {"local": "bogus"}, "illegal_argument_exception",
+     "Failed to parse value [bogus] as only [true] or [false] are allowed."),
+    ("POST", {"timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", {"master_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [master_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", {"cluster_manager_timeout": "1"}, "illegal_argument_exception",
+     "failed to parse setting [cluster_manager_timeout] with value [1] as a time value: unit is missing or unrecognized"),
+    ("POST", {"master_timeout": "1s", "cluster_manager_timeout": "1s"}, "parse_exception",
+     "Please only use one of the request parameters [master_timeout, cluster_manager_timeout]."),
+])
+def test_aliases_validates_query_params(client, method, params, etype, reason):
+    r = client.request(method, "/_aliases", params=params, json={"actions": []} if method == "POST" else None)
+    assert r.status_code == 400, r.text
+    assert _err(r) == etype
+    assert _reason(r) == reason
+
+
 def test_aliases_add_to_missing_index(client, pfx):
     r = _aliases(client, [{"add": {"index": f"{pfx}-missing", "alias": f"{pfx}-x"}}])
     assert r.status_code == 404
