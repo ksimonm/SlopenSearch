@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -14,7 +17,7 @@ var mgetParams = map[string]bool{
 	"realtime": true, "preference": true, "refresh": true, "routing": true,
 	"_source": true, "_source_includes": true, "_source_excludes": true,
 	"stored_fields": true, "error_trace": true, "human": true, "pretty": true,
-	"filter_path": true,
+	"filter_path": true, "source": true, "source_content_type": true,
 }
 
 func validateMgetSourceFilters(includes, excludes []string) *apierr.Error {
@@ -59,7 +62,7 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		writeError(w, err)
 		return
 	}
-	body, _, berr := readDocBody(r)
+	body, berr := readMgetBody(r)
 	if berr != nil {
 		writeError(w, berr)
 		return
@@ -228,6 +231,35 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		docs = append(docs, doc)
 	}
 	writeJSON(w, 200, map[string]any{"docs": docs})
+}
+
+func readMgetBody(r *http.Request) (map[string]any, *apierr.Error) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, apierr.BadRequest("failed to read body")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		src := strings.TrimSpace(r.URL.Query().Get("source"))
+		if src == "" {
+			return nil, &apierr.Error{Type: "parse_exception", Status: 400,
+				Reason: "request body or source parameter is required"}
+		}
+		trimmed = []byte(src)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, &apierr.Error{Type: "parse_exception", Status: 400,
+			Reason: "Failed to parse request body"}
+	}
+	m, ok := val.(map[string]any)
+	if !ok {
+		return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
+			Reason: "unexpected token [" + mgetTokenName(val) + "], expected [START_OBJECT]"}
+	}
+	return m, nil
 }
 
 func mgetTokenName(v any) string {

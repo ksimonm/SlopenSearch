@@ -1929,6 +1929,46 @@ fn mget_value_token(value: &Value) -> &'static str {
     }
 }
 
+fn parse_mget_body(req: &Req) -> Result<Map<String, Value>, ApiError> {
+    let raw = String::from_utf8_lossy(&req.body);
+    let src = if raw.trim().is_empty() {
+        match req.param("source").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s,
+            None => {
+                return Err(ApiError::new(
+                    "parse_exception",
+                    "request body or source parameter is required",
+                    400,
+                ));
+            }
+        }
+    } else {
+        raw.trim()
+    };
+    match serde_json::from_str::<Value>(src) {
+        Ok(mut v @ Value::Object(_)) => {
+            crate::jsonv::fix_exponent_literals(src, &mut v);
+            match v {
+                Value::Object(m) => Ok(m),
+                _ => Ok(Map::new()),
+            }
+        }
+        Ok(other) => Err(ApiError::new(
+            "parsing_exception",
+            &format!(
+                "unexpected token [{}], expected [START_OBJECT]",
+                mget_value_token(&other)
+            ),
+            400,
+        )),
+        Err(e) => Err(ApiError::new(
+            "json_parse_exception",
+            &format!("Failed to parse request body: {}", e),
+            400,
+        )),
+    }
+}
+
 fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
     let url_source_spec = source_spec_from_query(req);
     if req.param("_source_excludes").is_some() {
@@ -1936,7 +1976,7 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             return err_response(error);
         }
     }
-    let body = match req.json_body() {
+    let body = match parse_mget_body(req) {
         Ok(b) => b,
         Err(e) => return err_response(e),
     };

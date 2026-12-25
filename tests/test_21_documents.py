@@ -1143,6 +1143,40 @@ def test_mget_rejects_disallowed_http_methods(client, idx, path, method):
     }
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_mget_requires_body_or_source_param(client, idx, method):
+    r = client.request(method, f"/{idx}/_mget")
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "parse_exception"
+    assert r.json()["error"]["reason"] == "request body or source parameter is required"
+
+
+@pytest.mark.parametrize("raw,token", [
+    ("[]", "START_ARRAY"),
+    ("123", "VALUE_NUMBER"),
+    ('"str"', "VALUE_STRING"),
+    ("true", "VALUE_BOOLEAN"),
+    ("null", "VALUE_NULL"),
+])
+def test_mget_rejects_non_object_body(client, idx, raw, token):
+    r = client.post(f"/{idx}/_mget", content=raw, headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "parsing_exception"
+    assert r.json()["error"]["reason"] == f"unexpected token [{token}], expected [START_OBJECT]"
+
+
+def test_mget_accepts_url_source_param(client, idx):
+    _put(client, idx, "src1", {"title": "from-source"})
+    r = client.get(
+        f"/{idx}/_mget",
+        params={"source": '{"ids":["src1"]}', "source_content_type": "application/json"},
+    )
+    assert r.status_code == 200, r.text
+    doc = r.json()["docs"][0]
+    assert doc["found"] is True
+    assert doc["_source"] == {"title": "from-source"}
+
+
 def test_mget_missing_index_in_path_returns_per_doc_error(client):
     name = _uniq("slopensearch-missing")
     r = client.post(f"/{name}/_mget", json={"ids": ["1"]})
