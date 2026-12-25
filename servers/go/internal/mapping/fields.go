@@ -2165,11 +2165,11 @@ func (c *ParseContext) parseRangeValue(path, typ string, def map[string]any, v a
 	}
 	gte, hasLower := out["gte"]
 	if !hasLower {
-		gte = out["gt"]
+		gte, hasLower = out["gt"]
 	}
 	lte, hasUpper := out["lte"]
 	if !hasUpper {
-		lte = out["lt"]
+		lte, hasUpper = out["lt"]
 	}
 	if hasLower && hasUpper {
 		if compareValuesForType(typ, gte, lte) > 0 {

@@ -3679,3 +3679,14 @@ def test_unicode_values_roundtrip_in_keyword_and_text(client, index_factory):
     assert _ids(client, idx, {"term": {"k": "Привіт 🌍"}}) == ["1"]
     assert _ids(client, idx, {"match": {"t": "привіт"}}) == ["1"]
     assert json.dumps(client.get(f"/{idx}/_doc/1").json()["_source"], ensure_ascii=False) == '{"k": "Привіт 🌍", "t": "Привіт світ"}'
+
+
+def test_ip_field_rejects_cidr_and_range_rejects_inverted_exclusive_bounds(client, index_factory):
+    idx = _mk(index_factory, {"properties": {"ip": {"type": "ip"}, "ir": {"type": "integer_range"}}})
+    r = _put(client, idx, {"ip": "10.0.0.0/24"}, "1")
+    assert r.status_code == 400, r.text
+    assert _err(r) == ("mapper_parsing_exception", "illegal_argument_exception")
+
+    r = _put(client, idx, {"ir": {"gt": 10, "lt": 5}}, "2")
+    assert r.status_code == 400, r.text
+    assert _err(r) == ("mapper_parsing_exception", "illegal_argument_exception")

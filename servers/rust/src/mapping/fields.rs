@@ -1685,7 +1685,20 @@ impl<'doc> IndexCtx<'doc> {
             }
             "boolean" => self.parse_boolean_value(path, v),
             "date" | "date_nanos" => self.parse_date_value(path, typ, def, v),
-            "ip" => self.parse_ip_value(path, v),
+            "ip" => {
+                if let Some(s) = value_to_string(v) {
+                    if s.contains('/') {
+                        return Err(self.field_value_error(
+                            path,
+                            "ip",
+                            v,
+                            "illegal_argument_exception",
+                            &format!("'{}' is not an IP string literal.", s),
+                        ));
+                    }
+                }
+                self.parse_ip_value(path, v)
+            }
             "binary" => match value_scalar_string(v) {
                 Some(s) => {
                     let needs_check = def.get("store").and_then(|x| x.as_bool()) == Some(true)
