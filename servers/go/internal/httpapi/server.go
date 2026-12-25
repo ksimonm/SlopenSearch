@@ -608,15 +608,22 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if segs[0] == "_settings" {
-		filter := ""
-		if len(segs) > 1 {
-			filter = strings.Join(segs[1:], "/")
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w, r, "GET", "HEAD")
+		if len(segs) == 1 {
+			switch r.Method {
+			case http.MethodGet:
+				s.getSettingsAPI(w, r, "*", "")
+			case http.MethodPut:
+				s.putSettingsAPI(w, r, "*")
+			default:
+				methodNotAllowed(w, r, "PUT", "GET")
+			}
 			return
 		}
-		s.getSettingsAPI(w, r, "*", filter)
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
+		s.getSettingsAPI(w, r, "*", strings.Join(segs[1:], "/"))
 		return
 	}
 	switch segs[0] {
@@ -699,10 +706,18 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (segs[0] == "_mapping" || segs[0] == "_mappings") && len(segs) == 1 {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
 		s.getMappingAPI(w, r, "*", "")
 		return
 	}
 	if segs[0] == "_mapping" && len(segs) >= 3 && segs[1] == "field" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
 		s.getMappingAPI(w, r, "*", strings.Join(segs[2:], ","))
 		return
 	}

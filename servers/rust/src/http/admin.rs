@@ -1206,6 +1206,15 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
 // ------------------------------------------------------------------ blocks
 
 pub fn put_block_api(store: &mut Store, req: &Req, spec: &str, block: &str) -> Response {
+    for k in ["timeout", "master_timeout", "cluster_manager_timeout"] {
+        if let Some(raw) = req.param(k) {
+            if !raw.is_empty() {
+                if let Err(msg) = crate::painless::decay::time_value_millis(raw, k) {
+                    return err_response(ApiError::bad(&msg));
+                }
+            }
+        }
+    }
     if !matches!(
         block,
         "write" | "read" | "read_only" | "read_only_allow_delete" | "metadata"

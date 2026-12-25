@@ -3304,3 +3304,26 @@ def test_resize_endpoints_methods_and_timeout(client, pfx, op):
     assert _reason(r) == (
         "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"
     )
+
+
+@pytest.mark.parametrize("method,path,allowed", [
+    ("POST", "/_mapping", "GET"),
+    ("DELETE", "/_mapping", "GET"),
+    ("POST", "/_settings", "PUT, GET"),
+])
+def test_root_mapping_and_settings_wrong_methods(client, method, path, allowed):
+    r = client.request(method, path)
+    assert r.status_code == 405, r.text
+    assert r.json()["error"] == (
+        f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed}]"
+    )
+
+
+def test_put_block_validates_timeout_param(client, pfx):
+    _mk(client, pfx)
+    r = client.put(f"/{pfx}/_block/write", params={"timeout": "1"})
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == (
+        "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"
+    )

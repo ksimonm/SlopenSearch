@@ -1582,6 +1582,10 @@ var validBlockNames = map[string]bool{
 }
 
 func (s *Server) putBlockAPI(w http.ResponseWriter, r *http.Request, indexSpec, block string) {
+	if err := validateTimeoutParam(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	if !validBlockNames[block] {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: "No block found with name " + block})

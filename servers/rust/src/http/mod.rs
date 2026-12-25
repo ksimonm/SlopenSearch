@@ -756,11 +756,17 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         "_field_caps" => return search::handle_field_caps(store, req, ""),
         "_rank_eval" => return search::handle_rank_eval(store, req, ""),
         "_settings" => {
-            let filter = segs[1..].join("/");
-            if req.method != "GET" && req.method != "HEAD" {
-                return method_not_allowed(req, &["GET", "HEAD"]);
+            if segs.len() == 1 {
+                return match req.method.as_str() {
+                    "GET" => admin::get_settings_api(store, req, "*", ""),
+                    "PUT" => admin::put_settings_api(store, req, "*"),
+                    _ => method_not_allowed(req, &["PUT", "GET"]),
+                };
             }
-            return admin::get_settings_api(store, req, "*", &filter);
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
+            return admin::get_settings_api(store, req, "*", &segs[1..].join("/"));
         }
         "_refresh" | "_flush" => {
             if req.method != "POST" && req.method != "GET" {
@@ -822,9 +828,15 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             };
         }
         "_mapping" | "_mappings" if segs.len() == 1 => {
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
             return admin::get_mapping_api(store, req, "*", "");
         }
         "_mapping" if segs.len() >= 3 && segs[1] == "field" => {
+            if req.method != "GET" {
+                return method_not_allowed(req, &["GET"]);
+            }
             return admin::get_mapping_api(store, req, "*", &segs[2..].join(","));
         }
         "_plugins" => {
