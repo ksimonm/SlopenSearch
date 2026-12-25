@@ -574,6 +574,34 @@ def test_health_accepts_valid_cluster_manager_timeout(client, key, value):
     assert r.json()["timed_out"] is False
 
 
+@pytest.mark.parametrize("expression,number", [
+    ("oops", "oops"), (">= 1", " 1"), ("lt(x)", "x"),
+    ("2147483648", "2147483648"), (" ", " "), ("ge(1", ""), ("eq(1)", "eq(1)"),
+])
+def test_health_wait_for_nodes_reports_invalid_numbers(client, expression, number):
+    r = client.get("/_cluster/health", params={"timeout": "0s", "wait_for_nodes": expression})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "number_format_exception"
+    assert _err_reason(r) == f'For input string: "{number}"'
+
+
+def test_health_wait_for_nodes_rejects_truncated_comparison(client):
+    r = client.get("/_cluster/health", params={"timeout": "0s", "wait_for_nodes": "ge("})
+    assert r.status_code == 500, r.text
+    assert _err_type(r) == "string_index_out_of_bounds_exception"
+    assert _err_reason(r) == "Range [3, 2) out of bounds for length 3"
+
+
+@pytest.mark.parametrize("expression,status", [
+    ("<2", 200), (">0", 200), (">1", 408), ("<=+1", 200),
+    ("ge(12", 200), ("１", 200),
+])
+def test_health_wait_for_nodes_comparisons(client, expression, status):
+    r = client.get("/_cluster/health", params={"timeout": "0s", "wait_for_nodes": expression})
+    assert r.status_code == status, r.text
+    assert r.json()["timed_out"] is (status == 408)
+
+
 @pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
 def test_health_wrong_method_405(client, method):
     r = client.request(method, "/_cluster/health")

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/cluster"
@@ -201,6 +203,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			return
 		}
 	}
+	nodeCondition, apiErr := parseHealthNodeCondition(q.Get("wait_for_nodes"))
+	if apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 
 	level := q.Get("level")
 	includeIndices := level == "indices" || level == "shards"
@@ -246,8 +253,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	}
 	snap := s.clusterSnapshot()
 	if snap.MultiNode {
-		needNodes := q.Get("wait_for_nodes")
-		if (!isLocal && snap.ManagerID == "") || (needNodes != "" && !waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
+		if (!isLocal && snap.ManagerID == "") || !nodeCondition.satisfied(len(snap.Nodes)) {
 			waitDur := 5 * time.Second
 			if timeout > 0 && timeout < waitDur {
 				waitDur = timeout
@@ -256,7 +262,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			for time.Now().Before(deadline) {
 				time.Sleep(100 * time.Millisecond)
 				snap = s.clusterSnapshot()
-				if (isLocal || snap.ManagerID != "") && (needNodes == "" || waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
+				if (isLocal || snap.ManagerID != "") && nodeCondition.satisfied(len(snap.Nodes)) {
 					break
 				}
 			}
@@ -276,13 +282,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			status = "red"
 		}
 	}
-	if !timedOut {
-		if v := q.Get("wait_for_nodes"); v != "" {
-			if !waitForNodesSatisfied(v, len(snap.Nodes)) {
-				timedOut = true
-			}
-		}
-	}
+	timedOut = timedOut || !nodeCondition.satisfied(len(snap.Nodes))
 
 	total := totalActive + totalUnassigned
 	pct := 100.0
@@ -351,36 +351,70 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	writeJSON(w, code, body)
 }
 
-func waitForNodesSatisfied(expr string, nodes int) bool {
-	expr = strings.TrimSpace(expr)
-	if strings.HasPrefix(expr, ">=") {
-		n, err := strconv.Atoi(strings.TrimPrefix(expr, ">="))
-		return err == nil && nodes >= n
+type healthNodeCondition struct {
+	operator string
+	count    int
+}
+
+func parseHealthNodeCondition(expr string) (healthNodeCondition, *apierr.Error) {
+	if expr == "" {
+		return healthNodeCondition{}, nil
 	}
-	if strings.HasPrefix(expr, "<=") {
-		n, err := strconv.Atoi(strings.TrimPrefix(expr, "<="))
-		return err == nil && nodes <= n
-	}
-	for _, prefix := range []string{"le(", "ge(", "lt(", "gt("} {
-		if strings.HasPrefix(expr, prefix) && strings.HasSuffix(expr, ")") {
-			n, err := strconv.Atoi(expr[len(prefix) : len(expr)-1])
-			if err != nil {
-				return false
+	operator, number := "=", expr
+	for _, prefix := range [...]string{">=", "<=", ">", "<", "ge(", "le(", "gt(", "lt("} {
+		rest, ok := strings.CutPrefix(expr, prefix)
+		if !ok {
+			continue
+		}
+		operator, number = prefix, rest
+		if strings.HasSuffix(prefix, "(") {
+			if number == "" {
+				return healthNodeCondition{}, &apierr.Error{Type: "string_index_out_of_bounds_exception", Status: 500,
+					Reason: "Range [3, 2) out of bounds for length 3"}
 			}
-			switch prefix {
-			case "le(":
-				return nodes <= n
-			case "ge(":
-				return nodes >= n
-			case "lt(":
-				return nodes < n
-			case "gt(":
-				return nodes > n
+			// The named comparisons remove the last UTF-16 code unit, even
+			// if it is not a closing parenthesis.
+			last, size := utf8.DecodeLastRuneInString(number)
+			if last <= '\uffff' {
+				number = number[:len(number)-size]
 			}
 		}
+		break
 	}
-	n, err := strconv.Atoi(expr)
-	return err == nil && nodes == n
+	// Integer.parseInt accepts decimal digits represented by one UTF-16 code unit.
+	normalized := strings.Map(func(ch rune) rune {
+		if ch <= unicode.MaxASCII || ch > '\uffff' || !unicode.IsDigit(ch) {
+			return ch
+		}
+		start := ch
+		for unicode.IsDigit(start - 1) {
+			start--
+		}
+		return '0' + (ch-start)%10
+	}, number)
+	count, err := strconv.ParseInt(normalized, 10, 32)
+	if err != nil {
+		return healthNodeCondition{}, &apierr.Error{Type: "number_format_exception", Status: 400,
+			Reason: fmt.Sprintf("For input string: \"%s\"", number)}
+	}
+	return healthNodeCondition{operator: operator, count: int(count)}, nil
+}
+
+func (condition healthNodeCondition) satisfied(nodes int) bool {
+	switch condition.operator {
+	case ">=", "ge(":
+		return nodes >= condition.count
+	case "<=", "le(":
+		return nodes <= condition.count
+	case ">", "gt(":
+		return nodes > condition.count
+	case "<", "lt(":
+		return nodes < condition.count
+	case "=":
+		return nodes == condition.count
+	default:
+		return true
+	}
 }
 
 // -------------------------------------------------------------------- state

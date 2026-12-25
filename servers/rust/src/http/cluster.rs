@@ -1,4 +1,5 @@
 use serde_json::{json, Map, Number, Value};
+use std::borrow::Cow;
 
 use crate::errors::{err_response, json_response, ApiError};
 use crate::http::method_not_allowed;
@@ -309,31 +310,71 @@ pub(crate) fn worst_status(a: &str, b: &str) -> String {
     }
 }
 
-fn wait_for_nodes_satisfied(expr: &str, nodes: i64) -> bool {
-    let expr = expr.trim();
-    if let Some(rest) = expr.strip_prefix(">=") {
-        return rest.trim().parse::<i64>().map(|n| nodes >= n).unwrap_or(false);
+#[derive(Default)]
+struct HealthNodeCondition {
+    operator: &'static str,
+    count: i32,
+}
+
+impl HealthNodeCondition {
+    fn parse(expr: &str) -> Result<Self, ApiError> {
+        if expr.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut operator = "=";
+        let mut number = expr;
+        for prefix in [">=", "<=", ">", "<", "ge(", "le(", "gt(", "lt("] {
+            let Some(rest) = expr.strip_prefix(prefix) else { continue };
+            operator = prefix;
+            number = rest;
+            if prefix.ends_with('(') {
+                let Some((last_pos, last)) = number.char_indices().next_back() else {
+                    return Err(ApiError::new(
+                        "string_index_out_of_bounds_exception",
+                        "Range [3, 2) out of bounds for length 3",
+                        500,
+                    ));
+                };
+                // OpenSearch removes the last UTF-16 code unit even for an incomplete expression.
+                if last.len_utf16() == 1 {
+                    number = &number[..last_pos];
+                }
+            }
+            break;
+        }
+        // Integer.parseInt accepts decimal digits represented by one UTF-16 code unit.
+        let normalized = if number.is_ascii() {
+            Cow::Borrowed(number)
+        } else {
+            Cow::Owned(number.chars().map(|ch| {
+                if ch.is_ascii() || ch.len_utf16() != 1 || !crate::uchar::is_digit(ch) {
+                    return ch;
+                }
+                let mut start = u32::from(ch);
+                while char::from_u32(start - 1).is_some_and(crate::uchar::is_digit) {
+                    start -= 1;
+                }
+                char::from(b'0' + ((u32::from(ch) - start) % 10) as u8)
+            }).collect::<String>())
+        };
+        let count = normalized.parse::<i32>().map_err(|_| {
+            ApiError::new("number_format_exception", &format!("For input string: \"{number}\""), 400)
+        })?;
+        Ok(Self { operator, count })
     }
-    if let Some(rest) = expr.strip_prefix("<=") {
-        return rest.trim().parse::<i64>().map(|n| nodes <= n).unwrap_or(false);
-    }
-    for prefix in ["le(", "ge(", "lt(", "gt("] {
-        if expr.starts_with(prefix) && expr.ends_with(')') {
-            let inner = &expr[prefix.len()..expr.len() - 1];
-            let n = match inner.parse::<i64>() {
-                Ok(n) => n,
-                Err(_) => return false,
-            };
-            return match prefix {
-                "le(" => nodes <= n,
-                "ge(" => nodes >= n,
-                "lt(" => nodes < n,
-                "gt(" => nodes > n,
-                _ => false,
-            };
+
+    fn satisfied(&self, nodes: usize) -> bool {
+        let nodes = nodes as i64;
+        let count = i64::from(self.count);
+        match self.operator {
+            ">=" | "ge(" => nodes >= count,
+            "<=" | "le(" => nodes <= count,
+            ">" | "gt(" => nodes > count,
+            "<" | "lt(" => nodes < count,
+            "=" => nodes == count,
+            _ => true,
         }
     }
-    expr.parse::<i64>().map(|n| nodes == n).unwrap_or(false)
 }
 
 fn one_decimal(v: f64) -> Value {
@@ -455,6 +496,10 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         }
     }
 
+    let node_condition = match HealthNodeCondition::parse(req.param("wait_for_nodes").unwrap_or_default()) {
+        Ok(condition) => condition,
+        Err(e) => return err_response(e),
+    };
     let level = req.param("level").unwrap_or("").to_string();
     let include_indices = level == "indices" || level == "shards";
     // Health waits for named indices to exist. Unmatched wildcards contribute no indices.
@@ -513,10 +558,7 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     }
     let mut snap = crate::cluster::snapshot();
     if snap.multi_node {
-        let need_nodes = req.param("wait_for_nodes").unwrap_or("");
-        if (!is_local && snap.manager_id.is_empty())
-            || (!need_nodes.is_empty() && !wait_for_nodes_satisfied(need_nodes, snap.nodes.len() as i64))
-        {
+        if (!is_local && snap.manager_id.is_empty()) || !node_condition.satisfied(snap.nodes.len()) {
             let wait_dur = req
                 .param("timeout")
                 .and_then(|t| {
@@ -536,7 +578,7 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 snap = crate::cluster::snapshot();
                 if (is_local || !snap.manager_id.is_empty())
-                    && (need_nodes.is_empty() || wait_for_nodes_satisfied(need_nodes, snap.nodes.len() as i64))
+                    && node_condition.satisfied(snap.nodes.len())
                 {
                     break;
                 }
@@ -559,13 +601,7 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
             status = "red".to_string();
         }
     }
-    if !missing {
-        if let Some(v) = req.param("wait_for_nodes") {
-            if !v.is_empty() && !wait_for_nodes_satisfied(v, snap.nodes.len() as i64) {
-                timed_out = true;
-            }
-        }
-    }
+    timed_out = timed_out || !node_condition.satisfied(snap.nodes.len());
 
     let total = total_active + total_unassigned;
     let pct = if total > 0 {
