@@ -98,17 +98,61 @@ var searchTemplateKeys = map[string]bool{"source": true, "inline": true, "templa
 	"explain": true, "profile": true}
 
 func validateTemplateFields(body map[string]any, raw string) *apierr.Error {
-	for key := range body {
-		if !searchTemplateKeys[key] {
-			return unknownTemplateField(raw)
+	for key, value := range body {
+		if !searchTemplateKeys[key] || unsupportedTemplateToken(key, value) != "" {
+			return firstTemplateFieldError(body, raw)
 		}
 	}
 	return nil
 }
 
-// The decoded map is enough for valid input. For an unknown field, read the
-// original key tokens to find the first one and its position in the request.
-func unknownTemplateField(raw string) *apierr.Error {
+func templateJSONToken(value any) string {
+	switch value.(type) {
+	case map[string]any:
+		return "START_OBJECT"
+	case []any:
+		return "START_ARRAY"
+	case string:
+		return "VALUE_STRING"
+	case bool:
+		return "VALUE_BOOLEAN"
+	case float64, json.Number:
+		return "VALUE_NUMBER"
+	default:
+		return "VALUE_NULL"
+	}
+}
+
+func unsupportedTemplateToken(key string, value any) string {
+	token := templateJSONToken(value)
+	var supported bool
+	switch key {
+	case "source", "inline", "template":
+		supported = token == "START_OBJECT" || token == "VALUE_STRING"
+	case "id":
+		supported = token == "VALUE_STRING"
+	case "params":
+		supported = token == "START_OBJECT"
+	case "explain", "profile":
+		supported = token == "VALUE_BOOLEAN" || token == "VALUE_STRING"
+	}
+	if supported {
+		return ""
+	}
+	return token
+}
+
+func templateFieldError(raw string, offset int, message string) *apierr.Error {
+	prefix := raw[:offset]
+	line := strings.Count(prefix, "\n") + strings.Count(prefix, "\r") - strings.Count(prefix, "\r\n") + 1
+	column := offset - strings.LastIndexAny(prefix, "\r\n")
+	return &apierr.Error{Type: "x_content_parse_exception", Status: 400,
+		Reason: fmt.Sprintf("[%d:%d] [search_template] %s", line, column, message)}
+}
+
+// The decoded map is enough for valid input. On errors, read the original
+// tokens to locate the first invalid field in the order it was sent.
+func firstTemplateFieldError(body map[string]any, raw string) *apierr.Error {
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	if _, err := decoder.Token(); err != nil {
 		return nil
@@ -120,16 +164,20 @@ func unknownTemplateField(raw string) *apierr.Error {
 			return nil
 		}
 		key, ok := token.(string)
-		if ok && !searchTemplateKeys[key] {
+		if !ok {
+			return nil
+		}
+		if !searchTemplateKeys[key] {
 			offset := len(raw) - len(strings.TrimLeft(raw[beforeKey:], ", \t\r\n"))
-			prefix := raw[:offset]
-			line := strings.Count(prefix, "\n") + strings.Count(prefix, "\r") - strings.Count(prefix, "\r\n") + 1
-			column := offset - strings.LastIndexAny(prefix, "\r\n")
-			reason := fmt.Sprintf("[%d:%d] [search_template] unknown field [%s]", line, column, key)
+			reason := fmt.Sprintf("unknown field [%s]", key)
 			if suggestion := unknownNameSuggestion(key, searchTemplateKeys); suggestion != "" {
 				reason += " " + suggestion
 			}
-			return &apierr.Error{Type: "x_content_parse_exception", Status: 400, Reason: reason}
+			return templateFieldError(raw, offset, reason)
+		}
+		if invalidToken := unsupportedTemplateToken(key, body[key]); invalidToken != "" {
+			offset := len(raw) - len(strings.TrimLeft(raw[decoder.InputOffset():], ": \t\r\n"))
+			return templateFieldError(raw, offset, key+" doesn't support values of type: "+invalidToken)
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {

@@ -352,20 +352,9 @@ func parseMsearchItems(q url.Values, raw []byte, template bool) ([]msearchItem, 
 		}
 		body, _ := bv.(map[string]any)
 		if template && body == nil {
-			token := "VALUE_NULL"
-			switch bv.(type) {
-			case []any:
-				token = "START_ARRAY"
-			case string:
-				token = "VALUE_STRING"
-			case bool:
-				token = "VALUE_BOOLEAN"
-			case float64:
-				token = "VALUE_NUMBER"
-			}
 			rawBody := lines[i+1]
 			column := len(rawBody) - len(strings.TrimLeft(rawBody, " \r\t")) + 1
-			return nil, msearchTemplateObjectError(column, token)
+			return nil, msearchTemplateObjectError(column, templateJSONToken(bv))
 		}
 		item := msearchItem{header: h, body: body}
 		if template {

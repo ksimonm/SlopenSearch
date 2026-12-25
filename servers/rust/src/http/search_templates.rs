@@ -50,24 +50,66 @@ const SEARCH_TEMPLATE_FIELDS: &[&str] = &["source", "inline", "template", "id", 
 
 // Find the key in the original object without mistaking a nested key or value
 // for the outer field. The body was already parsed before we need its location.
-fn template_field_offset(raw: &str, field: &str) -> Option<usize> {
+fn template_field_offsets(raw: &str, field: &str) -> Option<(usize, usize)> {
     let mut rest = raw.trim_start().strip_prefix('{')?;
     loop {
         rest = rest.trim_start();
         let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-        if key.next()?.ok()? == field {
-            return Some(raw.len() - rest.len());
+        let name = key.next()?.ok()?;
+        let value = rest[key.byte_offset()..].trim_start().strip_prefix(':')?.trim_start();
+        if name == field {
+            return Some((raw.len() - rest.len(), raw.len() - value.len()));
         }
-        let value = rest[key.byte_offset()..].trim_start().strip_prefix(':')?;
         let mut value_parser = serde_json::Deserializer::from_str(value).into_iter::<IgnoredAny>();
         value_parser.next()?.ok()?;
         rest = value[value_parser.byte_offset()..].trim_start().strip_prefix(',')?;
     }
 }
 
-fn unknown_template_field(body: &Map<String, Value>, raw: &str) -> Option<ApiError> {
-    let key = body.keys().find(|key| !SEARCH_TEMPLATE_FIELDS.contains(&key.as_str()))?;
-    let (line, column) = match template_field_offset(raw, key) {
+fn template_json_token(value: &Value) -> &'static str {
+    match value {
+        Value::Object(_) => "START_OBJECT",
+        Value::Array(_) => "START_ARRAY",
+        Value::String(_) => "VALUE_STRING",
+        Value::Bool(_) => "VALUE_BOOLEAN",
+        Value::Number(_) => "VALUE_NUMBER",
+        Value::Null => "VALUE_NULL",
+    }
+}
+
+fn unsupported_template_token(key: &str, value: &Value) -> Option<&'static str> {
+    let supported = match key {
+        "source" | "inline" | "template" => value.is_object() || value.is_string(),
+        "id" => value.is_string(),
+        "params" => value.is_object(),
+        "explain" | "profile" => value.is_boolean() || value.is_string(),
+        _ => true,
+    };
+    (!supported).then(|| template_json_token(value))
+}
+
+fn template_field_error(body: &Map<String, Value>, raw: &str) -> Option<ApiError> {
+    for (key, value) in body {
+        if !SEARCH_TEMPLATE_FIELDS.contains(&key.as_str()) {
+            let mut message = format!("unknown field [{key}]");
+            if let Some(suggestion) = crate::errors::unknown_name_suggestion(key, SEARCH_TEMPLATE_FIELDS) {
+                message.push(' ');
+                message.push_str(&suggestion);
+            }
+            let offset = template_field_offsets(raw, key).map(|(key_offset, _)| key_offset);
+            return Some(template_field_parse_error(raw, offset, &message));
+        }
+        if let Some(token) = unsupported_template_token(key, value) {
+            let offset = template_field_offsets(raw, key).map(|(_, value_offset)| value_offset);
+            let message = format!("{key} doesn't support values of type: {token}");
+            return Some(template_field_parse_error(raw, offset, &message));
+        }
+    }
+    None
+}
+
+fn template_field_parse_error(raw: &str, offset: Option<usize>, message: &str) -> ApiError {
+    let (line, column) = match offset {
         Some(offset) => {
             let prefix = &raw[..offset];
             let line = prefix.matches('\n').count() + prefix.matches('\r').count() - prefix.matches("\r\n").count() + 1;
@@ -76,22 +118,17 @@ fn unknown_template_field(body: &Map<String, Value>, raw: &str) -> Option<ApiErr
         }
         None => (1, 0),
     };
-    let mut reason = format!("[{line}:{column}] [search_template] unknown field [{key}]");
-    if let Some(suggestion) = crate::errors::unknown_name_suggestion(key, SEARCH_TEMPLATE_FIELDS) {
-        reason.push(' ');
-        reason.push_str(&suggestion);
-    }
-    Some(ApiError::new("x_content_parse_exception", &reason, 400))
+    ApiError::new("x_content_parse_exception", &format!("[{line}:{column}] [search_template] {message}"), 400)
 }
 
-fn unknown_request_template_field(req: &Req, body: &Map<String, Value>) -> Option<ApiError> {
+fn request_template_field_error(req: &Req, body: &Map<String, Value>) -> Option<ApiError> {
     let body_text = String::from_utf8_lossy(&req.body);
     let raw = if body_text.trim().is_empty() {
         req.param("source").unwrap_or_default()
     } else {
         &body_text
     };
-    unknown_template_field(body, raw)
+    template_field_error(body, raw)
 }
 
 pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Response {
@@ -102,7 +139,7 @@ pub fn handle_render(store: &mut Store, req: &Req, path_id: Option<&str>) -> Res
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    if let Some(e) = unknown_request_template_field(req, &body) {
+    if let Some(e) = request_template_field_error(req, &body) {
         return err_response(e);
     }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -510,20 +547,12 @@ fn parse_msearch_items(req: &Req, raw: &str, template: bool) -> Result<Vec<Msear
         let body = line(i + 1, true)?;
         let mut empty_template = false;
         if template {
-            let token = match &body {
-                Value::Object(_) => None,
-                Value::Array(_) => Some("START_ARRAY"),
-                Value::String(_) => Some("VALUE_STRING"),
-                Value::Bool(_) => Some("VALUE_BOOLEAN"),
-                Value::Number(_) => Some("VALUE_NUMBER"),
-                Value::Null => Some("VALUE_NULL"),
-            };
-            if let Some(token) = token {
+            let Some(template_body) = body.as_object() else {
                 let raw_body = lines[i + 1];
                 let column = raw_body.len() - raw_body.trim_start_matches([' ', '\r', '\t']).len() + 1;
-                return Err(msearch_template_object_error(column, token));
-            }
-            if let Some(e) = body.as_object().and_then(|body| unknown_template_field(body, lines[i + 1])) {
+                return Err(msearch_template_object_error(column, template_json_token(&body)));
+            };
+            if let Some(e) = template_field_error(template_body, lines[i + 1]) {
                 return Err(e);
             }
             let mut scripts = ["source", "inline", "template", "id"]
@@ -592,7 +621,7 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
-    if let Some(e) = unknown_request_template_field(req, &body) {
+    if let Some(e) = request_template_field_error(req, &body) {
         return err_response(e);
     }
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));

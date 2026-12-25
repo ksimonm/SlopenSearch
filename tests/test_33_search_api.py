@@ -4080,6 +4080,29 @@ def test_single_template_unknown_field_reports_its_location(client, path):
     assert err["reason"] == "[3:3] [search_template] unknown field [profi] did you mean [profile]?"
 
 
+@pytest.mark.parametrize("body,field,column,token", [
+    ('{"source":  null,"bogus":1}', "source", 13, "VALUE_NULL"),
+    ('{"inline":[]}', "inline", 11, "START_ARRAY"),
+    ('{"template":false}', "template", 13, "VALUE_BOOLEAN"),
+    ('{"id":{}}', "id", 7, "START_OBJECT"),
+    ('{"params":"text","source":{}}', "params", 11, "VALUE_STRING"),
+    ('{"explain":1,"source":{}}', "explain", 12, "VALUE_NUMBER"),
+    ('{"profile":[],"source":{}}', "profile", 12, "START_ARRAY"),
+])
+def test_msearch_template_rejects_invalid_field_types(client, body, field, column, token):
+    payload = '{}\n{"source":{"size":0}}\n{}\n' + body + "\n"
+    err = _err(_msearch_raw(client, payload, "/_msearch/template"), 400, "x_content_parse_exception")
+    assert err["reason"] == f"[1:{column}] [search_template] {field} doesn't support values of type: {token}"
+
+
+@pytest.mark.parametrize("path", ["/_render/template", "/_search/template"])
+def test_single_template_rejects_invalid_field_types(client, path):
+    body = '{\n  "source": {"query":{"match_none":{}}},\n  "params": []\n}'
+    r = client.post(path, content=body.encode(), headers={"Content-Type": "application/json"})
+    err = _err(r, 400, "x_content_parse_exception")
+    assert err["reason"] == "[3:13] [search_template] params doesn't support values of type: START_ARRAY"
+
+
 @pytest.mark.parametrize("endpoint,body", [
     ("_msearch", {"size": 0}),
     ("_msearch/template", {"source": {"size": 0}}),
