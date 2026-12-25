@@ -4389,7 +4389,24 @@ pub fn handle_mtermvectors(store: &mut Store, req: &Req, name: &str) -> Response
     json_response(200, json!({"docs": docs_out}))
 }
 
+const EXPLAIN_KNOWN_PARAMS: &[&str] = &[
+    "q", "df", "analyzer", "default_operator", "routing", "preference", "stored_fields",
+    "_source", "_source_includes", "_source_excludes", "source", "source_content_type",
+    "pretty", "human", "error_trace", "filter_path", "format",
+];
+
 pub fn handle_explain(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
+    if req.method != "GET" && req.method != "POST" {
+        return crate::http::method_not_allowed(req, &["POST", "GET"]);
+    }
+    for (k, _) in &req.query {
+        if !EXPLAIN_KNOWN_PARAMS.contains(&k.as_str()) {
+            return err_response(ApiError::bad(&format!(
+                "request [{}] contains unrecognized parameter: [{}]",
+                req.path, k
+            )));
+        }
+    }
     // explain reads the last refreshed version of the document, like a search
     crate::model::visibility::with_view(store, |store| explain_at(store, req, name, id))
 }

@@ -2677,6 +2677,25 @@ def test_explain_q_param(client, tv_idx):
     assert r.json()["matched"] is True
 
 
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_explain_wrong_method_405(client, tv_idx, method):
+    uri = f"/{tv_idx}/_explain/1"
+    r = client.request(method, uri)
+    assert r.status_code == 405, r.text
+    assert r.headers["allow"] == "POST,GET"
+    assert r.json() == {
+        "error": f"Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [POST, GET]",
+        "status": 405,
+    }
+
+
+def test_explain_rejects_unrecognized_param(client, tv_idx):
+    r = client.post(f"/{tv_idx}/_explain/1", params={"bogus": "1"}, json={"query": {"match_all": {}}})
+    assert r.status_code == 400, r.text
+    assert _err_type(r) == "illegal_argument_exception"
+    assert r.json()["error"]["reason"] == f"request [/{tv_idx}/_explain/1] contains unrecognized parameter: [bogus]"
+
+
 # =========================================================================== round-trips
 
 

@@ -7,7 +7,23 @@ import (
 	"slopensearch/internal/search"
 )
 
+var explainKnownParams = map[string]bool{
+	"q": true, "df": true, "analyzer": true, "default_operator": true,
+	"routing": true, "preference": true, "stored_fields": true,
+	"_source": true, "_source_includes": true, "_source_excludes": true,
+	"source": true, "source_content_type": true,
+	"pretty": true, "human": true, "error_trace": true, "filter_path": true, "format": true,
+}
+
 func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request, name, id string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST", "GET")
+		return
+	}
+	if err := validateKnownParams(r, explainKnownParams, r.URL.Path); err != nil {
+		writeError(w, err)
+		return
+	}
 	defer s.lockSearchView()()
 	idx, apiErr := s.resolveReadTarget(name)
 	if apiErr != nil {
