@@ -8,11 +8,13 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"sync"
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
+	"slopensearch/internal/ojson"
 )
 
 func segIsNumericType(ft string) bool {
@@ -97,38 +99,49 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 	sort.Strings(numFields)
 
 	nan := math.NaN()
+	numColsSlice := make([][]float64, len(numFields))
 	numCols := make(map[string][]float64, len(numFields))
-	for _, f := range numFields {
+	for fi, f := range numFields {
 		col := make([]float64, n)
 		for i := range col {
 			col[i] = nan
 		}
+		numColsSlice[fi] = col
 		numCols[f] = col
 	}
+	kwColsSlice := make([][][]string, len(kwFields))
 	kwCols := make(map[string][][]string, len(kwFields))
-	for _, f := range kwFields {
-		kwCols[f] = make([][]string, n)
-	}
+	invKw := make([]*model.SegInvInput, len(kwFields))
 	invFields := make(map[string]*model.SegInvInput, len(textFields)+len(kwFields))
-	for _, f := range textFields {
-		invFields["t\x01"+f] = &model.SegInvInput{
+	for fi, f := range kwFields {
+		col := make([][]string, n)
+		kwColsSlice[fi] = col
+		kwCols[f] = col
+		fin := &model.SegInvInput{
+			IsText:   false,
+			Postings: make(map[string][]model.TextTermPosting),
+		}
+		invKw[fi] = fin
+		invFields["k\x01"+f] = fin
+	}
+	invText := make([]*model.SegInvInput, len(textFields))
+	for fi, f := range textFields {
+		fin := &model.SegInvInput{
 			IsText:   true,
 			Postings: make(map[string][]model.TextTermPosting),
 			Lens:     make([]uint32, n),
 		}
-	}
-	for _, f := range kwFields {
-		invFields["k\x01"+f] = &model.SegInvInput{
-			IsText:   false,
-			Postings: make(map[string][]model.TextTermPosting),
-		}
+		invText[fi] = fin
+		invFields["t\x01"+f] = fin
 	}
 
 	qc := &QueryCtx{Idx: idx}
 	aidx := mapping.AnalysisIndex(idx)
-	textAnalyzers := make(map[string]string, len(textFields))
-	for _, f := range textFields {
-		textAnalyzers[f] = qc.indexAnalyzerName(f)
+	textAnalyzers := make([]string, len(textFields))
+	textResolved := make([]string, len(textFields))
+	for fi, f := range textFields {
+		textAnalyzers[fi] = qc.indexAnalyzerName(f)
+		textResolved[fi] = mapping.ResolveAliasField(idx, f)
 	}
 	var buf1 [1]any
 	for i, id := range ids {
@@ -145,16 +158,16 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 		}
 		dv := idx.DocValues[id]
 		if !dv.IsNil() {
-			for _, f := range numFields {
+			for fi, f := range numFields {
 				if v, present, isSingle := dv.Single(f); present && isSingle {
 					if fv, ok := jsonv.ToFloat(v); ok {
-						numCols[f][i] = fv
+						numColsSlice[fi][i] = fv
 					}
 				}
 			}
-			for _, f := range kwFields {
+			for fi, f := range kwFields {
 				if vals, ok := dv.GetInto(f, &buf1); ok && len(vals) > 0 {
-					fin := invFields["k\x01"+f]
+					fin := invKw[fi]
 					docTerms := make([]string, 0, len(vals))
 					for _, v := range vals {
 						if s, ok := jsonv.ScalarString(v); ok {
@@ -168,39 +181,7 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 					if len(docTerms) > 0 {
 						fin.DocsWith++
 					}
-					kwCols[f][i] = docTerms
-				}
-			}
-			for _, f := range textFields {
-				resolved := mapping.ResolveAliasField(idx, f)
-				if vals, ok := dv.GetInto(resolved, &buf1); ok && len(vals) > 0 {
-					aname := textAnalyzers[f]
-					var tokens []string
-					for _, v := range vals {
-						if s, ok := v.(string); ok {
-							for _, tk := range analysis.Tokens(aidx, aname, s) {
-								tokens = append(tokens, tk.Term)
-							}
-						} else if s, ok := jsonv.ScalarString(v); ok {
-							for _, tk := range analysis.Tokens(aidx, aname, s) {
-								tokens = append(tokens, tk.Term)
-							}
-						}
-					}
-					if len(tokens) > 0 {
-						fin := invFields["t\x01"+f]
-						fin.Lens[i] = uint32(len(tokens))
-						fin.DocsWith++
-						fin.SumLen += uint64(len(tokens))
-						for _, t := range tokens {
-							list := fin.Postings[t]
-							if len(list) > 0 && list[len(list)-1].Ord == int32(docU32) {
-								list[len(list)-1].TF++
-							} else {
-								fin.Postings[t] = append(list, model.TextTermPosting{Ord: int32(docU32), TF: 1})
-							}
-						}
-					}
+					kwColsSlice[fi][i] = docTerms
 				}
 			}
 		}
@@ -210,6 +191,68 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 		}
 		if r := idx.Routing[id]; r != "" {
 			routing = append(routing, struct{ Doc uint32; R string }{docU32, r})
+		}
+	}
+
+	// Build text inverted postings in parallel across text fields!
+	if len(textFields) > 0 {
+		buildTextField := func(fi int) {
+			resolved := textResolved[fi]
+			aname := textAnalyzers[fi]
+			fin := invText[fi]
+			var lbuf [1]any
+			var tokens []string
+			for i, id := range ids {
+				dv := idx.DocValues[id]
+				if dv.IsNil() {
+					continue
+				}
+				vals, ok := dv.GetInto(resolved, &lbuf)
+				if !ok || len(vals) == 0 {
+					continue
+				}
+				tokens = tokens[:0]
+				for _, v := range vals {
+					if s, ok := v.(string); ok {
+						for _, tk := range analysis.Tokens(aidx, aname, s) {
+							tokens = append(tokens, tk.Term)
+						}
+					} else if s, ok := jsonv.ScalarString(v); ok {
+						for _, tk := range analysis.Tokens(aidx, aname, s) {
+							tokens = append(tokens, tk.Term)
+						}
+					}
+				}
+				if len(tokens) > 0 {
+					docU32 := uint32(i)
+					fin.Lens[i] = uint32(len(tokens))
+					fin.DocsWith++
+					fin.SumLen += uint64(len(tokens))
+					for _, t := range tokens {
+						list := fin.Postings[t]
+						if len(list) > 0 && list[len(list)-1].Ord == int32(docU32) {
+							list[len(list)-1].TF++
+						} else {
+							fin.Postings[t] = append(list, model.TextTermPosting{Ord: int32(docU32), TF: 1})
+						}
+					}
+				}
+			}
+		}
+		if len(textFields) >= 2 && n >= 128 {
+			var wg sync.WaitGroup
+			for fi := range textFields {
+				wg.Add(1)
+				go func(idxField int) {
+					defer wg.Done()
+					buildTextField(idxField)
+				}(fi)
+			}
+			wg.Wait()
+		} else {
+			for fi := range textFields {
+				buildTextField(fi)
+			}
 		}
 	}
 
@@ -250,7 +293,9 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 	idx.ResetPostings()
 	idx.DVGen++
 	idx.MemtableBytes = 0
-	debug.FreeOSMemory()
+	if lim := debug.SetMemoryLimit(-1); lim > 0 && lim <= 200<<20 {
+		debug.FreeOSMemory()
+	}
 	return true, nil
 }
 
@@ -1075,23 +1120,38 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 		metricAggs[i] = metricAcc{min: math.Inf(1), max: math.Inf(-1)}
 	}
 
-	for segIdx, seg := range visSegs {
+	type segPartial struct {
+		totalHits   int
+		hasMaxScore bool
+		maxScore    float64
+		items       []segTopHit
+		termAggs    []map[string]uint64
+		metricAggs  []metricAcc
+	}
+	evalOneSeg := func(segIdx int, seg *model.DiskSegment) segPartial {
+		var p segPartial
 		matches := evalSegQuery(seg, segQ, needScore, bm25)
 		if len(matches) == 0 {
-			continue
+			return p
 		}
-		totalHits += len(matches)
+		p.totalHits = len(matches)
 
 		if len(aggs) > 0 {
+			p.termAggs = make([]map[string]uint64, len(aggs))
+			p.metricAggs = make([]metricAcc, len(aggs))
+			for i := range aggs {
+				p.termAggs[i] = map[string]uint64{}
+				p.metricAggs[i] = metricAcc{min: math.Inf(1), max: math.Inf(-1)}
+			}
 			docIDs := make([]uint32, len(matches))
 			for i, m := range matches {
 				docIDs[i] = m.doc
 			}
 			for ai, agg := range aggs {
 				if agg.kind == "terms" {
-					seg.AggKwTerms(agg.field, docIDs, termAggs[ai])
+					seg.AggKwTerms(agg.field, docIDs, p.termAggs[ai])
 				} else {
-					acc := &metricAggs[ai]
+					acc := &p.metricAggs[ai]
 					var rawBuf []byte
 					var vals []float64
 					const chunkDocs = uint32(8192)
@@ -1126,6 +1186,8 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 		}
 
 		if kLimit > 0 {
+			lhh := &segHitHeap{sorts: sorts}
+			heap.Init(lhh)
 			const chunkDocs = uint32(8192)
 			numSorts := len(sorts)
 			colRaw := make([][]byte, numSorts)
@@ -1167,13 +1229,13 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 			}
 
 			for _, m := range matches {
-				if needScore && (!hasMaxScore || m.score > maxScore) {
-					maxScore = m.score
-					hasMaxScore = true
+				if needScore && (!p.hasMaxScore || m.score > p.maxScore) {
+					p.maxScore = m.score
+					p.hasMaxScore = true
 				}
 				k0 := readKey(0, sorts[0], m.doc, m.score)
-				if hh.Len() >= kLimit {
-					worst0 := hh.items[0].keys[0]
+				if lhh.Len() >= kLimit {
+					worst0 := lhh.items[0].keys[0]
 					if sorts[0].desc {
 						if k0 < worst0 {
 							continue
@@ -1190,11 +1252,64 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 					keys[si] = readKey(si, sorts[si], m.doc, m.score)
 				}
 				cand := segTopHit{keys: keys, segIdx: segIdx, docID: m.doc, score: m.score}
-				if hh.Len() < kLimit {
-					heap.Push(hh, cand)
-				} else if cmpSegHit(cand, hh.items[0], sorts) < 0 {
-					hh.items[0] = cand
-					heap.Fix(hh, 0)
+				if lhh.Len() < kLimit {
+					heap.Push(lhh, cand)
+				} else if cmpSegHit(cand, lhh.items[0], sorts) < 0 {
+					lhh.items[0] = cand
+					heap.Fix(lhh, 0)
+				}
+			}
+			p.items = lhh.items
+		}
+		return p
+	}
+
+	partials := make([]segPartial, len(visSegs))
+	if len(visSegs) >= 2 {
+		var wg sync.WaitGroup
+		for i, seg := range visSegs {
+			wg.Add(1)
+			go func(si int, sg *model.DiskSegment) {
+				defer wg.Done()
+				partials[si] = evalOneSeg(si, sg)
+			}(i, seg)
+		}
+		wg.Wait()
+	} else {
+		for i, seg := range visSegs {
+			partials[i] = evalOneSeg(i, seg)
+		}
+	}
+
+	for _, p := range partials {
+		totalHits += p.totalHits
+		if p.hasMaxScore && (!hasMaxScore || p.maxScore > maxScore) {
+			maxScore = p.maxScore
+			hasMaxScore = true
+		}
+		for _, cand := range p.items {
+			if hh.Len() < kLimit {
+				heap.Push(hh, cand)
+			} else if cmpSegHit(cand, hh.items[0], sorts) < 0 {
+				hh.items[0] = cand
+				heap.Fix(hh, 0)
+			}
+		}
+		for ai := range p.termAggs {
+			for k, c := range p.termAggs[ai] {
+				termAggs[ai][k] += c
+			}
+		}
+		for ai := range p.metricAggs {
+			if p.metricAggs[ai].cnt > 0 {
+				acc := &metricAggs[ai]
+				acc.cnt += p.metricAggs[ai].cnt
+				acc.sum += p.metricAggs[ai].sum
+				if p.metricAggs[ai].min < acc.min {
+					acc.min = p.metricAggs[ai].min
+				}
+				if p.metricAggs[ai].max > acc.max {
+					acc.max = p.metricAggs[ai].max
 				}
 			}
 		}
@@ -1230,11 +1345,8 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 			hit["_score"] = h.score
 		}
 		if wantSource {
-			if raw, err := seg.ReadSourceBytes(h.docID); err == nil {
-				var src map[string]any
-				if jsonv.Unmarshal(raw, &src) == nil && src != nil {
-					hit["_source"] = src
-				}
+			if raw, err := seg.ReadSourceBytes(h.docID); err == nil && len(raw) > 0 {
+				hit["_source"] = ojson.Verbatim(raw)
 			}
 		}
 		if hasExplicitSort {

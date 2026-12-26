@@ -71,7 +71,6 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
 
     let n = ids.len();
     let mut sources = Vec::with_capacity(n);
-    let mut doc_values_json = Vec::with_capacity(n);
     let mut seq_nos = Vec::with_capacity(n);
     let mut versions = Vec::new();
     let mut routing = Vec::new();
@@ -96,43 +95,19 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
     num_fields.sort();
     geo_fields.sort();
 
-    let mut num_cols: HashMap<String, Vec<f64>> = num_fields
+    let mut num_cols_vec: Vec<Vec<f64>> = num_fields.iter().map(|_| vec![f64::NAN; n]).collect();
+    let mut kw_cols_vec: Vec<Vec<Vec<String>>> = kw_fields.iter().map(|_| vec![Vec::new(); n]).collect();
+    let mut geo_cols_vec: Vec<Vec<(f64, f64)>> = geo_fields.iter().map(|_| vec![(f64::NAN, f64::NAN); n]).collect();
+    let mut inv_kw: Vec<FieldTokensInput> = kw_fields
         .iter()
-        .map(|f| (f.clone(), vec![f64::NAN; n]))
+        .map(|_| FieldTokensInput {
+            is_text: false,
+            postings: hashbrown::HashMap::new(),
+            lens: Vec::new(),
+            docs_with: 0,
+            sum_len: 0,
+        })
         .collect();
-    let mut kw_cols: HashMap<String, Vec<Vec<String>>> = kw_fields
-        .iter()
-        .map(|f| (f.clone(), vec![Vec::new(); n]))
-        .collect();
-    let mut geo_cols: HashMap<String, Vec<(f64, f64)>> = geo_fields
-        .iter()
-        .map(|f| (f.clone(), vec![(f64::NAN, f64::NAN); n]))
-        .collect();
-    let mut inv_fields: HashMap<String, FieldTokensInput> = HashMap::new();
-    for f in &text_fields {
-        inv_fields.insert(
-            format!("t\u{1}{}", f),
-            FieldTokensInput {
-                is_text: true,
-                postings: hashbrown::HashMap::new(),
-                lens: vec![0u32; n],
-                docs_with: 0,
-                sum_len: 0,
-            },
-        );
-    }
-    for f in &kw_fields {
-        inv_fields.insert(
-            format!("k\u{1}{}", f),
-            FieldTokensInput {
-                is_text: false,
-                postings: hashbrown::HashMap::new(),
-                lens: Vec::new(),
-                docs_with: 0,
-                sum_len: 0,
-            },
-        );
-    }
 
     // Resolve text analyzers once for the flush
     let ctx = QueryCtx::new(idx, "", &NULL);
@@ -151,9 +126,8 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
             sources.push(b"{}".to_vec());
         }
         if let Some(dv) = idx.doc_values.get(id) {
-            doc_values_json.push(serde_json::to_vec(dv).unwrap_or_else(|_| b"{}".to_vec()));
             // Numeric columns
-            for f in &num_fields {
+            for (fi, f) in num_fields.iter().enumerate() {
                 if let Some(raw) = dv.get(f) {
                     let vals = match raw {
                         Value::Array(a) => a.as_slice(),
@@ -161,20 +135,20 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
                     };
                     if vals.len() == 1 {
                         if let Some(v) = to_f64(&vals[0]) {
-                            num_cols.get_mut(f).unwrap()[doc_i] = v;
+                            num_cols_vec[fi][doc_i] = v;
                         }
                     }
                 }
             }
             // Keyword columns & inverted postings
-            for f in &kw_fields {
+            for (fi, f) in kw_fields.iter().enumerate() {
                 if let Some(raw) = dv.get(f) {
                     let vals = match raw {
                         Value::Array(a) => a.as_slice(),
                         other => std::slice::from_ref(other),
                     };
                     let mut doc_terms = Vec::with_capacity(vals.len());
-                    let fin = inv_fields.get_mut(&format!("k\u{1}{}", f)).unwrap();
+                    let fin = &mut inv_kw[fi];
                     for v in vals {
                         if let Some(s) = value_scalar_string(v) {
                             doc_terms.push(s.clone());
@@ -193,11 +167,11 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
                     if !doc_terms.is_empty() {
                         fin.docs_with += 1;
                     }
-                    kw_cols.get_mut(f).unwrap()[doc_i] = doc_terms;
+                    kw_cols_vec[fi][doc_i] = doc_terms;
                 }
             }
             // Geo columns
-            for f in &geo_fields {
+            for (fi, f) in geo_fields.iter().enumerate() {
                 if let Some(raw) = dv.get(f) {
                     let vals = match raw {
                         Value::Array(a) => a.as_slice(),
@@ -205,14 +179,47 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
                     };
                     if vals.len() == 1 {
                         if let Some((lat, lon)) = crate::mapping::geo::geo_point_of(&vals[0]) {
-                            geo_cols.get_mut(f).unwrap()[doc_i] = (lat, lon);
+                            geo_cols_vec[fi][doc_i] = (lat, lon);
                         }
                     }
                 }
             }
-            // Text inverted postings
-            for (f, path, analyzer) in &text_analyzers {
-                if let Some(raw) = dv.get(path) {
+        }
+        seq_nos.push(idx.seq_nos.get(id).copied().unwrap_or(0));
+        let ver = idx.versions.get(id).copied().unwrap_or(1);
+        if ver != 1 {
+            versions.push((doc_u32, ver));
+        }
+        if let Some(r) = idx.routing.get(id) {
+            if !r.is_empty() {
+                routing.push((doc_u32, r.clone()));
+            }
+        }
+    }
+
+    // Build text inverted postings in parallel across text fields with rayon!
+    let mut inv_fields: HashMap<String, FieldTokensInput> =
+        HashMap::with_capacity(text_fields.len() + kw_fields.len());
+    for (f, fin) in kw_fields.iter().zip(inv_kw.into_iter()) {
+        inv_fields.insert(format!("k\u{1}{}", f), fin);
+    }
+    {
+        use rayon::prelude::*;
+        let text_results: Vec<(String, FieldTokensInput)> = text_analyzers
+            .par_iter()
+            .map(|(f, path, analyzer)| {
+                let lctx = QueryCtx::new(idx, "", &NULL);
+                let mut fin = FieldTokensInput {
+                    is_text: true,
+                    postings: hashbrown::HashMap::new(),
+                    lens: vec![0u32; n],
+                    docs_with: 0,
+                    sum_len: 0,
+                };
+                for (doc_i, id) in ids.iter().enumerate() {
+                    let doc_u32 = doc_i as u32;
+                    let Some(dv) = idx.doc_values.get(id) else { continue };
+                    let Some(raw) = dv.get(path) else { continue };
                     let vals = match raw {
                         Value::Array(a) => a.as_slice(),
                         other => std::slice::from_ref(other),
@@ -223,11 +230,10 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
                             Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
                             other => std::borrow::Cow::Owned(value_scalar_string(other).unwrap_or_default()),
                         };
-                        tokens.extend(ctx.terms_ref(analyzer, &s));
+                        tokens.extend(lctx.terms_ref(analyzer, &s));
                     }
                     let len = tokens.len() as u32;
                     if len > 0 {
-                        let fin = inv_fields.get_mut(&format!("t\u{1}{}", f)).unwrap();
                         fin.lens[doc_i] = len;
                         fin.docs_with += 1;
                         fin.sum_len += len as u64;
@@ -244,21 +250,17 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
                         }
                     }
                 }
-            }
-        } else {
-            doc_values_json.push(b"{}".to_vec());
-        }
-        seq_nos.push(idx.seq_nos.get(id).copied().unwrap_or(0));
-        let ver = idx.versions.get(id).copied().unwrap_or(1);
-        if ver != 1 {
-            versions.push((doc_u32, ver));
-        }
-        if let Some(r) = idx.routing.get(id) {
-            if !r.is_empty() {
-                routing.push((doc_u32, r.clone()));
-            }
+                (format!("t\u{1}{}", f), fin)
+            })
+            .collect();
+        for (k, v) in text_results {
+            inv_fields.insert(k, v);
         }
     }
+
+    let num_cols: HashMap<String, Vec<f64>> = num_fields.into_iter().zip(num_cols_vec.into_iter()).collect();
+    let kw_cols: HashMap<String, Vec<Vec<String>>> = kw_fields.into_iter().zip(kw_cols_vec.into_iter()).collect();
+    let geo_cols: HashMap<String, Vec<(f64, f64)>> = geo_fields.into_iter().zip(geo_cols_vec.into_iter()).collect();
 
     let seg_id = idx.segments.next_seg_id.max(1);
     idx.segments.next_seg_id = seg_id + 1;
@@ -266,7 +268,6 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
     let input = SegmentBuildInput {
         ids,
         sources,
-        doc_values_json,
         seq_nos,
         versions,
         routing,
@@ -924,23 +925,30 @@ pub fn try_search_segments(
         .map(|_| (0u64, 0.0f64, f64::INFINITY, f64::NEG_INFINITY))
         .collect();
 
-    for (seg_idx, seg) in vis_segs.iter().enumerate() {
-        let matches = eval_seg_query(seg, &seg_q, need_score, &bm25_stats);
-        if matches.is_empty() {
-            continue;
-        }
-        total_hits += matches.len();
+    let eval_one_seg = |seg_idx: usize, seg: &Arc<Segment>| {
+        let mut local_heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(k_limit.min(4096) + 1);
+        let mut local_max_score: Option<f64> = None;
+        let mut local_terms: Vec<HashMap<String, u64>> = aggs.iter().map(|_| HashMap::new()).collect();
+        let mut local_metrics: Vec<(u64, f64, f64, f64)> = aggs
+            .iter()
+            .map(|_| (0u64, 0.0f64, f64::INFINITY, f64::NEG_INFINITY))
+            .collect();
 
-        // Accumulate aggregations directly from segment columns
+        let matches = eval_seg_query(seg, &seg_q, need_score, &bm25_stats);
+        let local_total = matches.len();
+        if local_total == 0 {
+            return (0usize, None, local_heap, local_terms, local_metrics);
+        }
+
         if !aggs.is_empty() {
             let doc_ids: Vec<u32> = matches.iter().map(|&(d, _)| d).collect();
             for (ai, agg) in aggs.iter().enumerate() {
                 match agg {
                     AggSpec::Terms { field, .. } => {
-                        seg.agg_kw_terms(field, &doc_ids, &mut term_aggs[ai]);
+                        seg.agg_kw_terms(field, &doc_ids, &mut local_terms[ai]);
                     }
                     AggSpec::Metric { field, .. } => {
-                        let acc = &mut metric_aggs[ai];
+                        let acc = &mut local_metrics[ai];
                         for &d in &doc_ids {
                             if let Some(v) = seg.read_num_value(field, d) {
                                 acc.0 += 1;
@@ -954,7 +962,6 @@ pub fn try_search_segments(
             }
         }
 
-        // Maintain bounded top-k heap using chunked numeric column reads (no per-doc syscalls!)
         if k_limit > 0 {
             const CHUNK_DOCS: u32 = 8192;
             let num_sorts = sorts_arc.len();
@@ -965,12 +972,11 @@ pub fn try_search_segments(
 
             for &(doc_id, score) in &matches {
                 if need_score {
-                    max_score = Some(match max_score {
+                    local_max_score = Some(match local_max_score {
                         Some(m) => m.max(score),
                         None => score,
                     });
                 }
-                // Fast reject on primary sort key before allocating a Vec for all keys
                 let mut read_key = |si: usize, spec: &SortSpec| -> f64 {
                     if spec.field == "_score" {
                         score
@@ -998,8 +1004,8 @@ pub fn try_search_segments(
                     }
                 };
                 let k0 = read_key(0, &sorts_arc[0]);
-                if heap.len() >= k_limit {
-                    if let Some(worst) = heap.peek() {
+                if local_heap.len() >= k_limit {
+                    if let Some(worst) = local_heap.peek() {
                         let ord0 = if sorts_arc[0].desc {
                             worst.hit.keys[0].total_cmp(&k0)
                         } else {
@@ -1016,14 +1022,64 @@ pub fn try_search_segments(
                     keys.push(read_key(si, &sorts_arc[si]));
                 }
                 let cand = TopHit { keys, seg_idx, doc_id, score };
-                if heap.len() < k_limit {
-                    heap.push(HeapHit { hit: cand, sorts: sorts_arc.clone() });
-                } else if let Some(worst) = heap.peek() {
+                if local_heap.len() < k_limit {
+                    local_heap.push(HeapHit { hit: cand, sorts: sorts_arc.clone() });
+                } else if let Some(worst) = local_heap.peek() {
                     if cmp_hit(&cand, &worst.hit, &sorts_arc) == Ordering::Less {
-                        heap.pop();
-                        heap.push(HeapHit { hit: cand, sorts: sorts_arc.clone() });
+                        local_heap.pop();
+                        local_heap.push(HeapHit { hit: cand, sorts: sorts_arc.clone() });
                     }
                 }
+            }
+        }
+        (local_total, local_max_score, local_heap, local_terms, local_metrics)
+    };
+
+    let seg_results: Vec<_> = if vis_segs.len() >= 2 {
+        use rayon::prelude::*;
+        vis_segs
+            .par_iter()
+            .enumerate()
+            .map(|(i, seg)| eval_one_seg(i, seg))
+            .collect()
+    } else {
+        vis_segs
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| eval_one_seg(i, seg))
+            .collect()
+    };
+
+    for (ltotal, lmax, lheap, lterms, lmetrics) in seg_results {
+        total_hits += ltotal;
+        if let Some(lm) = lmax {
+            max_score = Some(match max_score {
+                Some(m) => m.max(lm),
+                None => lm,
+            });
+        }
+        for hh in lheap {
+            if heap.len() < k_limit {
+                heap.push(hh);
+            } else if let Some(worst) = heap.peek() {
+                if cmp_hit(&hh.hit, &worst.hit, &sorts_arc) == Ordering::Less {
+                    heap.pop();
+                    heap.push(hh);
+                }
+            }
+        }
+        for (ai, tm) in lterms.into_iter().enumerate() {
+            for (k, c) in tm {
+                *term_aggs[ai].entry(k).or_insert(0) += c;
+            }
+        }
+        for (ai, m) in lmetrics.into_iter().enumerate() {
+            if m.0 > 0 {
+                let acc = &mut metric_aggs[ai];
+                acc.0 += m.0;
+                acc.1 += m.1;
+                if m.2 < acc.2 { acc.2 = m.2; }
+                if m.3 > acc.3 { acc.3 = m.3; }
             }
         }
     }

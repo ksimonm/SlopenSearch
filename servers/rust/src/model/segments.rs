@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 const BLOCK_TARGET_BYTES: usize = 16 * 1024;
 const ID_BLOCK_DOCS: usize = 128;
@@ -467,7 +467,6 @@ pub struct FieldTokensInput {
 pub struct SegmentBuildInput {
     pub ids: Vec<String>,
     pub sources: Vec<Vec<u8>>,
-    pub doc_values_json: Vec<Vec<u8>>,
     pub seq_nos: Vec<i64>,
     pub versions: Vec<(u32, i64)>,
     pub routing: Vec<(u32, String)>,
@@ -494,16 +493,7 @@ pub fn write_segment(dir: &Path, seg_id: u64, tier: u8, input: SegmentBuildInput
         sw.finish()?;
     }
 
-    // 2. dv.src
-    {
-        let mut dvw = BlockStoreWriter::create(&tmp_dir.join("dv.src"))?;
-        for dv in &input.doc_values_json {
-            dvw.push(dv)?;
-        }
-        dvw.finish()?;
-    }
-
-    // 3. bloom.bin & ids.bin
+    // 2. bloom.bin & ids.bin
     let mut bloom = BloomFilter::new(input.ids.len());
     let mut sorted_ids: Vec<(&str, u32)> = Vec::with_capacity(input.ids.len());
     for (i, id) in input.ids.iter().enumerate() {
@@ -796,7 +786,6 @@ pub struct Segment {
     pub bloom: BloomFilter,
     pub live: LiveBits,
     docs_store: BlockStoreReader,
-    dv_store: BlockStoreReader,
     meta_file: File,
     ids_file: File,
     cols_file: File,
@@ -815,7 +804,6 @@ impl Segment {
         let bloom = BloomFilter::read_from(&seg_dir.join("bloom.bin"))?;
         let live = LiveBits::read_from(header.num_docs, seg_dir.join("live.bits"))?;
         let docs_store = BlockStoreReader::open(&seg_dir.join("docs.src"))?;
-        let dv_store = BlockStoreReader::open(&seg_dir.join("dv.src"))?;
         let meta_file = File::open(seg_dir.join("meta.bin"))?;
         let ids_file = File::open(seg_dir.join("ids.bin"))?;
         let cols_file = File::open(seg_dir.join("cols.bin"))?;
@@ -864,7 +852,6 @@ impl Segment {
             bloom,
             live,
             docs_store,
-            dv_store,
             meta_file,
             ids_file,
             cols_file,
@@ -965,15 +952,6 @@ impl Segment {
 
     pub fn read_source(&self, doc_id: u32) -> io::Result<Value> {
         let bytes = self.docs_store.read_doc(doc_id)?;
-        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    }
-
-    pub fn read_doc_values_bytes(&self, doc_id: u32) -> io::Result<Vec<u8>> {
-        self.dv_store.read_doc(doc_id)
-    }
-
-    pub fn read_doc_values(&self, doc_id: u32) -> io::Result<Map<String, Value>> {
-        let bytes = self.dv_store.read_doc(doc_id)?;
         serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
@@ -1267,10 +1245,9 @@ pub fn merge_segments(dir: &Path, new_seg_id: u64, new_tier: u8, sources: &[Arc<
         doc_maps.push(map);
     }
 
-    // 1. Stream docs.src & dv.src (O(1) RAM: 16 KiB blocks written straight to disk!)
+    // 1. Stream docs.src (O(1) RAM: 16 KiB blocks written straight to disk!)
     {
         let mut sw = BlockStoreWriter::create(&tmp_dir.join("docs.src"))?;
-        let mut dvw = BlockStoreWriter::create(&tmp_dir.join("dv.src"))?;
         for (si, seg) in sources.iter().enumerate() {
             let bits = &live_snapshots[si];
             for d in 0..seg.num_docs() {
@@ -1278,11 +1255,9 @@ pub fn merge_segments(dir: &Path, new_seg_id: u64, new_tier: u8, sources: &[Arc<
                     continue;
                 }
                 sw.push(&seg.read_source_bytes(d)?)?;
-                dvw.push(&seg.read_doc_values_bytes(d)?)?;
             }
         }
         sw.finish()?;
-        dvw.finish()?;
     }
 
     // 2. Stream meta.bin, bloom.bin, ids.bin
@@ -2071,7 +2046,6 @@ mod tests {
         let input = SegmentBuildInput {
             ids: vec!["doc-1".into(), "doc-2".into()],
             sources: vec![br#"{"title":"hello world","price":10.5}"#.to_vec(), br#"{"title":"hello","price":20.0}"#.to_vec()],
-            doc_values_json: vec![br#"{"title":["hello world"],"price":[10.5]}"#.to_vec(), br#"{"title":["hello"],"price":[20.0]}"#.to_vec()],
             seq_nos: vec![0, 1],
             versions: vec![(1, 2)],
             routing: vec![],

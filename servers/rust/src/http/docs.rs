@@ -4027,11 +4027,11 @@ pub(crate) fn try_fast_bulk(
             }
         }
     }
-    // Build inverted index postings under a shared read lock only when memtable has docs.
+    // Build inverted index postings under a shared read lock only when memtable has visible (refreshed) docs.
     {
         let guard = store.read().unwrap_or_else(|e| e.into_inner());
         if let Some(idx) = guard.indices.get(&target) {
-            if !idx.docs.is_empty() {
+            if !idx.docs.is_empty() && idx.pending.len() < idx.docs.len() {
                 crate::search::index::index_now(idx);
             }
         }
