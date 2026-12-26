@@ -325,6 +325,27 @@ pub struct ClusterManager {
     inner: Mutex<Inner>,
     apply_mu: tokio::sync::Mutex<()>,
     store: OnceLock<crate::http::Shared>,
+    cross_dc_zone_attr: String,
+    cross_dc_delay_ms: u64,
+    cross_dc_jitter_ms: u64,
+    rpc_timeout_ms: u64,
+    election_base_ms: u64,
+    leader_ping_timeout: Duration,
+}
+
+fn env_u64(key: &str, def: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(def)
+}
+
+fn random_election_timeout_base(base_ms: u64) -> Duration {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 2];
+    let _ = rng.fill(&mut buf);
+    let n = u16::from_le_bytes(buf) as u64 % 400;
+    Duration::from_millis(base_ms + n)
 }
 
 fn random_node_id() -> String {
@@ -332,14 +353,6 @@ fn random_node_id() -> String {
     let mut buf = [0u8; 16];
     let _ = rng.fill(&mut buf);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
-}
-
-fn random_election_timeout() -> Duration {
-    let rng = SystemRandom::new();
-    let mut buf = [0u8; 2];
-    let _ = rng.fill(&mut buf);
-    let n = u16::from_le_bytes(buf) as u64 % 400;
-    Duration::from_millis(250 + n)
 }
 
 pub fn init(cfg: Config) -> Arc<ClusterManager> {
@@ -402,11 +415,34 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
         committed.push(local.id.clone());
         accepted.push(local.id.clone());
     }
+    let delay_ms = env_u64("SLOP_CROSS_DC_DELAY_MS", 0);
+    let jitter_ms = env_u64("SLOP_CROSS_DC_JITTER_MS", 0);
+    let zone_attr = std::env::var("SLOP_CROSS_DC_ZONE_ATTR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zone".to_string());
+    let rpc_timeout_ms = env_u64(
+        "SLOP_TRANSPORT_TIMEOUT_MS",
+        (4 * (delay_ms + jitter_ms) + 1200).max(2500),
+    );
+    let election_base_ms = env_u64(
+        "SLOP_ELECTION_TIMEOUT_MS",
+        (4 * (delay_ms + jitter_ms) + 250).max(250),
+    );
+    let leader_ping_ms = (6 * (delay_ms + jitter_ms) + 1000).max(1500);
+
     let mgr = Arc::new(ClusterManager {
         cfg,
         meta_path,
         store: OnceLock::new(),
         apply_mu: tokio::sync::Mutex::new(()),
+        cross_dc_zone_attr: zone_attr,
+        cross_dc_delay_ms: delay_ms,
+        cross_dc_jitter_ms: jitter_ms,
+        rpc_timeout_ms,
+        election_base_ms,
+        leader_ping_timeout: Duration::from_millis(leader_ping_ms),
         inner: Mutex::new(Inner {
             manager_id: if !multi || standalone_single {
                 local.id.clone()
@@ -419,7 +455,7 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
             term,
             voted_for,
             last_leader_ping: Instant::now(),
-            election_timeout: random_election_timeout(),
+            election_timeout: random_election_timeout_base(election_base_ms),
             peers,
             peer_seen,
             committed_config: committed,
@@ -573,6 +609,43 @@ impl ClusterManager {
         Ok(())
     }
 
+    fn maybe_cross_dc_delay(&self, addr: &str) {
+        if self.cross_dc_delay_ms == 0 && self.cross_dc_jitter_ms == 0 {
+            return;
+        }
+        let (local_zone, peer_zone) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let lz = g
+                .local
+                .attrs
+                .get(&self.cross_dc_zone_attr)
+                .cloned()
+                .unwrap_or_default();
+            let pz = g
+                .peers
+                .values()
+                .find(|p| p.transport_addr == addr)
+                .and_then(|p| p.attrs.get(&self.cross_dc_zone_attr))
+                .cloned()
+                .unwrap_or_default();
+            (lz, pz)
+        };
+        if local_zone.is_empty() || peer_zone.is_empty() || local_zone == peer_zone {
+            return;
+        }
+        let mut delay = self.cross_dc_delay_ms;
+        if self.cross_dc_jitter_ms > 0 {
+            let rng = SystemRandom::new();
+            let mut buf = [0u8; 2];
+            let _ = rng.fill(&mut buf);
+            let n = u16::from_le_bytes(buf) as u64;
+            delay += n % (self.cross_dc_jitter_ms + 1);
+        }
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
     fn do_rpc<T: for<'de> Deserialize<'de>>(
         &self,
         method: &str,
@@ -580,10 +653,12 @@ impl ClusterManager {
         path: &str,
         body: Option<&[u8]>,
     ) -> Option<T> {
+        self.maybe_cross_dc_delay(addr);
         let sa: SocketAddr = addr.parse().ok()?;
-        let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let tmo = Duration::from_millis(self.rpc_timeout_ms);
+        let mut stream = TcpStream::connect_timeout(&sa, tmo).ok()?;
+        let _ = stream.set_read_timeout(Some(tmo));
+        let _ = stream.set_write_timeout(Some(tmo));
         let body_bytes = body.unwrap_or(&[]);
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -611,11 +686,17 @@ impl ClusterManager {
     }
 
     fn discover_peers(&self) {
-        let (detached, decom_attr, decom_val) = {
+        let (skip, decom_attr, decom_val) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (g.detached, g.decom_attr.clone(), g.decom_value.clone())
+            let is_active_follower =
+                !g.manager_id.is_empty() && g.manager_id != g.local.id && g.has_quorum;
+            (
+                g.detached || is_active_follower,
+                g.decom_attr.clone(),
+                g.decom_value.clone(),
+            )
         };
-        if detached {
+        if skip {
             return;
         }
         for addr in &self.cfg.seed_hosts {
@@ -633,15 +714,23 @@ impl ClusterManager {
             {
                 continue;
             }
-            let (existed, nid) = {
+            let (existed, nid, skipped) = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let existed = g.peers.contains_key(&resp.node.id);
-                let nid = resp.node.id.clone();
-                g.peers.insert(resp.node.id.clone(), resp.node.clone());
-                g.peer_seen.insert(resp.node.id, Instant::now());
-                (existed, nid)
+                let decom = g.detached
+                    || (!g.decom_attr.is_empty()
+                        && resp.node.attrs.get(&g.decom_attr).map(|s| s.as_str())
+                            == Some(g.decom_value.as_str()));
+                if decom {
+                    (true, String::new(), true)
+                } else {
+                    let existed = g.peers.contains_key(&resp.node.id);
+                    let nid = resp.node.id.clone();
+                    g.peers.insert(resp.node.id.clone(), resp.node.clone());
+                    g.peer_seen.insert(resp.node.id, Instant::now());
+                    (existed, nid, false)
+                }
             };
-            if !existed {
+            if !skipped && !existed {
                 self.notify_node_joined(&nid);
             }
         }
@@ -813,7 +902,7 @@ impl ClusterManager {
                 return;
             }
             let is_mgr = g.manager_id == g.local.id;
-            if !is_mgr && !g.manager_id.is_empty() && g.last_leader_ping.elapsed() > Duration::from_millis(1500) {
+            if !is_mgr && !g.manager_id.is_empty() && g.last_leader_ping.elapsed() > self.leader_ping_timeout {
                 g.manager_id.clear();
                 g.has_quorum = false;
             }
@@ -846,7 +935,7 @@ impl ClusterManager {
             let term = g.term;
             g.voted_for = g.local.id.clone();
             g.last_leader_ping = Instant::now();
-            g.election_timeout = random_election_timeout();
+            g.election_timeout = random_election_timeout_base(self.election_base_ms);
             self.save_meta_locked(&g);
             let targets: Vec<NodeInfo> = g
                 .peers
@@ -924,7 +1013,7 @@ impl ClusterManager {
             let stale: Vec<String> = g
                 .peer_seen
                 .iter()
-                .filter(|(id, seen)| *id != &local_id && seen.elapsed() > Duration::from_millis(1500))
+                .filter(|(id, seen)| *id != &local_id && seen.elapsed() > self.leader_ping_timeout)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in &stale {
@@ -977,10 +1066,16 @@ impl ClusterManager {
                 }
                 if resp.ok {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    g.peers.insert(resp.node.id.clone(), resp.node.clone());
-                    g.peer_seen.insert(resp.node.id, Instant::now());
-                    if p.has_role("cluster_manager") {
-                        acked_eligible += 1;
+                    let decom = g.detached
+                        || (!g.decom_attr.is_empty()
+                            && resp.node.attrs.get(&g.decom_attr).map(|s| s.as_str())
+                                == Some(g.decom_value.as_str()));
+                    if !decom {
+                        g.peers.insert(resp.node.id.clone(), resp.node.clone());
+                        g.peer_seen.insert(resp.node.id, Instant::now());
+                        if p.has_role("cluster_manager") {
+                            acked_eligible += 1;
+                        }
                     }
                 }
             }

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -298,6 +297,12 @@ type Manager struct {
 	cancel       context.CancelFunc
 	localHandler http.Handler
 
+	crossDCZoneAttr   string
+	crossDCDelayMs    int64
+	crossDCJitterMs   int64
+	electionBaseMs    int64
+	leaderPingTimeout time.Duration
+
 	mu               sync.Mutex
 	local            NodeInfo
 	clusterUUID      string
@@ -329,11 +334,6 @@ func randomNodeID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return base64.RawURLEncoding.EncodeToString(b[:])
-}
-
-func randomElectionTimeout() time.Duration {
-	n, _ := rand.Int(rand.Reader, big.NewInt(400))
-	return time.Duration(250+n.Int64()) * time.Millisecond
 }
 
 // New creates a Manager (in single-node mode when TransportAddr is empty).
@@ -375,24 +375,39 @@ func New(cfg Config) (*Manager, error) {
 		TransportAddr: cfg.TransportAddr,
 		ClusterName:   cfg.ClusterName,
 	}
+	delayMs := envInt64("SLOP_CROSS_DC_DELAY_MS", 0)
+	jitterMs := envInt64("SLOP_CROSS_DC_JITTER_MS", 0)
+	zoneAttr := strings.TrimSpace(os.Getenv("SLOP_CROSS_DC_ZONE_ATTR"))
+	if zoneAttr == "" {
+		zoneAttr = "zone"
+	}
+	rpcTimeoutMs := envInt64("SLOP_TRANSPORT_TIMEOUT_MS", max(2500, 4*(delayMs+jitterMs)+1200))
+	elecBaseMs := envInt64("SLOP_ELECTION_TIMEOUT_MS", max(250, 4*(delayMs+jitterMs)+250))
+	leaderPingMs := max(1500, 6*(delayMs+jitterMs)+1000)
+
 	m := &Manager{
-		cfg:              cfg,
-		metaPath:         metaPath,
-		client:           &http.Client{Timeout: 800 * time.Millisecond},
-		local:            local,
-		clusterUUID:      meta.ClusterUUID,
-		term:             meta.Term,
-		votedFor:         meta.VotedFor,
-		committedConfig:  meta.LastCommittedConfig,
-		acceptedConfig:   meta.LastAcceptedConfig,
-		votingExclusions: meta.VotingConfigExclusions,
-		opSeq:            meta.OpSeq,
-		baseOpSeq:        meta.OpSeq,
-		appliedSeqs:      map[int64]bool{},
-		peers:            map[string]NodeInfo{local.ID: local},
-		peerSeen:         map[string]time.Time{local.ID: time.Now()},
-		lastLeaderPing:   time.Now(),
-		electionTimeout:  randomElectionTimeout(),
+		cfg:               cfg,
+		metaPath:          metaPath,
+		client:            &http.Client{Timeout: time.Duration(rpcTimeoutMs) * time.Millisecond},
+		crossDCZoneAttr:   zoneAttr,
+		crossDCDelayMs:    delayMs,
+		crossDCJitterMs:   jitterMs,
+		electionBaseMs:    elecBaseMs,
+		leaderPingTimeout: time.Duration(leaderPingMs) * time.Millisecond,
+		local:             local,
+		clusterUUID:       meta.ClusterUUID,
+		term:              meta.Term,
+		votedFor:          meta.VotedFor,
+		committedConfig:   meta.LastCommittedConfig,
+		acceptedConfig:    meta.LastAcceptedConfig,
+		votingExclusions:  meta.VotingConfigExclusions,
+		opSeq:             meta.OpSeq,
+		baseOpSeq:         meta.OpSeq,
+		appliedSeqs:       map[int64]bool{},
+		peers:             map[string]NodeInfo{local.ID: local},
+		peerSeen:          map[string]time.Time{local.ID: time.Now()},
+		lastLeaderPing:    time.Now(),
+		electionTimeout:   randomElectionTimeoutBase(elecBaseMs),
 	}
 	if !multi {
 		m.managerID = local.ID
@@ -744,7 +759,55 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+func envInt64(key string, def int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+		return n
+	}
+	return def
+}
+
+func randomElectionTimeoutBase(baseMs int64) time.Duration {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	n := int64(b[0]) | (int64(b[1]) << 8)
+	return time.Duration(baseMs+(n%400)) * time.Millisecond
+}
+
+func (m *Manager) maybeCrossDCDelay(addr string) {
+	if m.crossDCDelayMs <= 0 && m.crossDCJitterMs <= 0 {
+		return
+	}
+	m.mu.Lock()
+	localZone := m.local.Attrs[m.crossDCZoneAttr]
+	peerZone := ""
+	for _, p := range m.peers {
+		if p.TransportAddr == addr {
+			peerZone = p.Attrs[m.crossDCZoneAttr]
+			break
+		}
+	}
+	m.mu.Unlock()
+	if localZone == "" || peerZone == "" || localZone == peerZone {
+		return
+	}
+	delay := m.crossDCDelayMs
+	if m.crossDCJitterMs > 0 {
+		var b [2]byte
+		_, _ = rand.Read(b[:])
+		n := int64(b[0]) | (int64(b[1]) << 8)
+		delay += n % (m.crossDCJitterMs + 1)
+	}
+	if delay > 0 {
+		time.Sleep(time.Duration(delay) * time.Millisecond)
+	}
+}
+
 func (m *Manager) doRPC(method, addr, path string, body any, out any) bool {
+	m.maybeCrossDCDelay(addr)
 	var reader *bytes.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -796,9 +859,10 @@ func (m *Manager) loop(ctx context.Context) {
 func (m *Manager) discoverPeers() {
 	m.mu.Lock()
 	detached := m.detached
+	isActiveFollower := m.managerID != "" && m.managerID != m.local.ID && m.hasQuorum
 	decomAttr, decomVal := m.decomAttr, m.decomValue
 	m.mu.Unlock()
-	if detached {
+	if detached || isActiveFollower {
 		return
 	}
 	for _, addr := range m.cfg.SeedHosts {
@@ -816,6 +880,10 @@ func (m *Manager) discoverPeers() {
 			continue
 		}
 		m.mu.Lock()
+		if m.detached || (m.decomAttr != "" && resp.Node.Attrs[m.decomAttr] == m.decomValue) {
+			m.mu.Unlock()
+			continue
+		}
 		_, existed := m.peers[resp.Node.ID]
 		m.peers[resp.Node.ID] = resp.Node
 		m.peerSeen[resp.Node.ID] = time.Now()
@@ -1017,7 +1085,7 @@ func (m *Manager) step() {
 		return
 	}
 	isManager := m.managerID == m.local.ID
-	if !isManager && m.managerID != "" && time.Since(m.lastLeaderPing) > 1500*time.Millisecond {
+	if !isManager && m.managerID != "" && time.Since(m.lastLeaderPing) > m.leaderPingTimeout {
 		m.managerID = ""
 		m.hasQuorum = false
 	}
@@ -1042,7 +1110,7 @@ func (m *Manager) runElection() {
 	term := m.term
 	m.votedFor = m.local.ID
 	m.lastLeaderPing = time.Now()
-	m.electionTimeout = randomElectionTimeout()
+	m.electionTimeout = randomElectionTimeoutBase(m.electionBaseMs)
 	_ = m.saveMetaLocked()
 	var targets []NodeInfo
 	for _, p := range m.peers {
@@ -1124,7 +1192,7 @@ func (m *Manager) sendHeartbeats() {
 	now := time.Now()
 	var leftIDs []string
 	for id, seen := range m.peerSeen {
-		if id != m.local.ID && now.Sub(seen) > 1500*time.Millisecond {
+		if id != m.local.ID && now.Sub(seen) > m.leaderPingTimeout {
 			delete(m.peers, id)
 			delete(m.peerSeen, id)
 			leftIDs = append(leftIDs, id)
@@ -1182,10 +1250,13 @@ func (m *Manager) sendHeartbeats() {
 			}
 			if resp.OK {
 				m.mu.Lock()
-				m.peers[resp.Node.ID] = resp.Node
-				m.peerSeen[resp.Node.ID] = time.Now()
+				decom := m.detached || (m.decomAttr != "" && resp.Node.Attrs[m.decomAttr] == m.decomValue)
+				if !decom {
+					m.peers[resp.Node.ID] = resp.Node
+					m.peerSeen[resp.Node.ID] = time.Now()
+				}
 				m.mu.Unlock()
-				if p.HasRole("cluster_manager") {
+				if !decom && p.HasRole("cluster_manager") {
 					ackedEligible++
 				}
 			}

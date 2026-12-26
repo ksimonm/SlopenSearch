@@ -9,6 +9,7 @@ pub(crate) mod allocation_api;
 pub(crate) mod analyze_api;
 pub(crate) mod byquery_multi;
 pub(crate) mod cat;
+pub(crate) mod ccr;
 pub(crate) mod ccs_api;
 pub(crate) mod cluster;
 pub(crate) mod compression;
@@ -739,6 +740,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         }
         "_plugins" if segs.len() >= 2 && segs[1] == "_ism" => {
             return ism::handle(store, req, &segs[1..]);
+        }
+        "_plugins" if segs.len() >= 2 && segs[1] == "_replication" => {
+            return ccr::handle(store, req, &segs[1..]);
         }
         "_mget" => return docs::handle_mget(store, req, ""),
         "_mtermvectors" => return docs::handle_mtermvectors(store, req, ""),

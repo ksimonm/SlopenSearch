@@ -129,11 +129,29 @@ func (s *Server) applyAutoExpandSetting(idx *model.Index) {
 	}
 }
 
+func countStarted(copies []cluster.ShardCopy) int {
+	n := 0
+	for _, c := range copies {
+		if c.State == "STARTED" && c.NodeID != "" {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Server) recordAllocLocked(idx *model.Index) {
 	if s.lastAlloc == nil {
 		s.lastAlloc = map[string]cluster.IndexAllocation{}
 	}
-	s.lastAlloc[idx.Name] = s.indexAllocation(idx)
+	next := s.indexAllocation(idx)
+	if prev, ok := s.lastAlloc[idx.Name]; ok && len(prev.Shards) == len(next.Shards) {
+		for sh := range next.Shards {
+			if countStarted(next.Shards[sh]) < countStarted(prev.Shards[sh]) {
+				next.Shards[sh] = prev.Shards[sh]
+			}
+		}
+	}
+	s.lastAlloc[idx.Name] = next
 }
 
 func (s *Server) onNodeLeft(leftNodeID string) {
@@ -201,11 +219,13 @@ func (s *Server) onNodeLeft(leftNodeID string) {
 func (s *Server) onNodeJoined(joinedNodeID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	snap := s.clusterSnapshot()
+	_, alive := snap.NodeByID(joinedNodeID)
 	for _, idx := range s.Indices {
 		if idx.Closed {
 			continue
 		}
-		if s.allocOverrides != nil {
+		if alive && s.allocOverrides != nil {
 			for _, ov := range s.allocOverrides[idx.Name] {
 				if ov.LeftNodeID == joinedNodeID {
 					ov.LeftNodeID = ""
@@ -213,10 +233,7 @@ func (s *Server) onNodeJoined(joinedNodeID string) {
 			}
 		}
 		s.applyAutoExpandSetting(idx)
-		if s.lastAlloc == nil {
-			s.lastAlloc = map[string]cluster.IndexAllocation{}
-		}
-		s.lastAlloc[idx.Name] = s.indexAllocation(idx)
+		s.recordAllocLocked(idx)
 	}
 }
 

@@ -180,11 +180,27 @@ pub(crate) fn apply_auto_expand_setting(idx: &mut Index) {
     }
 }
 
+fn count_started(copies: &[crate::cluster::allocation::ShardCopy]) -> usize {
+    copies
+        .iter()
+        .filter(|c| c.state == "STARTED" && !c.node_id.is_empty())
+        .count()
+}
+
 pub(crate) fn record_alloc(store: &mut Store, name: &str) {
     if let Some(idx) = store.indices.get(name) {
         if !idx.closed {
-            let alloc = index_allocation(store, idx);
-            store.last_alloc.insert(name.to_string(), alloc);
+            let mut next = index_allocation(store, idx);
+            if let Some(prev) = store.last_alloc.get(name) {
+                if prev.shards.len() == next.shards.len() {
+                    for sh in 0..next.shards.len() {
+                        if count_started(&next.shards[sh]) < count_started(&prev.shards[sh]) {
+                            next.shards[sh] = prev.shards[sh].clone();
+                        }
+                    }
+                }
+            }
+            store.last_alloc.insert(name.to_string(), next);
         }
     }
 }
@@ -247,6 +263,8 @@ pub(crate) fn on_node_left(store: &mut Store, left_node_id: &str) {
 }
 
 pub(crate) fn on_node_joined(store: &mut Store, joined_node_id: &str) {
+    let snap = crate::cluster::snapshot();
+    let alive = snap.node_by_id(joined_node_id).is_some();
     let names: Vec<String> = store
         .indices
         .values()
@@ -254,10 +272,12 @@ pub(crate) fn on_node_joined(store: &mut Store, joined_node_id: &str) {
         .map(|idx| idx.name.clone())
         .collect();
     for name in names {
-        if let Some(m) = store.alloc_overrides.get_mut(&name) {
-            for ov in m.values_mut() {
-                if ov.left_node_id == joined_node_id {
-                    ov.left_node_id.clear();
+        if alive {
+            if let Some(m) = store.alloc_overrides.get_mut(&name) {
+                for ov in m.values_mut() {
+                    if ov.left_node_id == joined_node_id {
+                        ov.left_node_id.clear();
+                    }
                 }
             }
         }

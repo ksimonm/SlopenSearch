@@ -86,10 +86,10 @@ jobs:
           trap 'servers/slop-cluster.sh down || true' EXIT
           eval "$(servers/slop-cluster.sh env)"
           python -m pytest --tb=line tests/test_96_multinode.py tests/test_97_cross_dc.py
-      - name: HTTPS, memory breaker, storage failures and cold restore
+      - name: HTTPS, memory breaker, storage failures, cold restore, WAN cross-DC & CCR
         env:
           SLOP_TEST_BINARY: ${{ runner.temp }}/slopensearch
-        run: python -m pytest --tb=short tests/test_98_server_config.py
+        run: python -m pytest --tb=short tests/test_98_server_config.py tests/test_99_cross_dc_wan.py
       - name: Print server log on failure
         if: failure()
         run: test ! -f "$RESTART_LOG" || cat "$RESTART_LOG"

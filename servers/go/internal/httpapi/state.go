@@ -51,6 +51,7 @@ type Server struct {
 	decomValue      string
 	decomStatus         string
 	decomReqID          string
+	ccrTasks            map[string]*ccrTask
 	startTime           time.Time
 	httpRequestsTotal   atomic.Int64
 	searchRequestsTotal atomic.Int64

@@ -527,6 +527,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleIsm(w, r, segs[1:])
 		return
 	}
+	if segs[0] == "_plugins" && len(segs) >= 2 && segs[1] == "_replication" {
+		s.handleCCR(w, r, segs[1:])
+		return
+	}
 	if segs[0] == "_bulk" {
 		s.handleBulk(w, r, "")
 		return
