@@ -19,7 +19,7 @@ pub fn validate_query(idx: &Index, query: &Value) -> Result<(), ApiError> {
         let known = matches!(
             clause.as_str(),
             "match_all" | "match" | "term" | "terms" | "range" | "bool" | "match_phrase"
-                | "multi_match" | "wildcard" | "fuzzy" | "exists" | "prefix"
+                | "multi_match" | "wildcard" | "fuzzy" | "exists" | "prefix" | "hybrid"
         );
         if !known {
             return Err(ApiError::parsing(&format!("unknown query [{}]", clause)));

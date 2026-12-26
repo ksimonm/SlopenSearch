@@ -403,7 +403,7 @@ fn known_query_type(k: &str) -> bool {
             | "rank_feature" | "distance_feature" | "wrapper" | "percolate" | "terms_set"
             | "span_term" | "span_near" | "span_or" | "span_first" | "span_not"
             | "span_containing" | "span_within" | "span_multi" | "intervals"
-            | "random_score" | "knn" | "geo_distance" | "geo_bounding_box" | "geo_polygon"
+            | "random_score" | "knn" | "hybrid" | "geo_distance" | "geo_bounding_box" | "geo_polygon"
             | "geo_shape"
     )
 }

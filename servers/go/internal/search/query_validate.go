@@ -25,7 +25,7 @@ var knownClauses = map[string]bool{
 	"terms_set": true, "span_term": true, "span_near": true, "span_or": true,
 	"span_first": true, "span_not": true, "span_containing": true, "span_within": true,
 	"span_multi": true, "field_masking_span": true, "intervals": true,
-	"random_score": true, "knn": true,
+	"random_score": true, "knn": true, "hybrid": true,
 }
 
 // ValidateQuery checks a query against the mappings of idx before any

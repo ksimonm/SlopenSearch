@@ -428,7 +428,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 
 	// Fast disk-backed segment search path when all docs of the single target index
 	// live in immutable disk segments.
-	if len(indices) == 1 && pitCtx == nil && pipe == nil &&
+	_, isTopHybrid := func() (map[string]any, bool) {
+		qm, _ := body["query"].(map[string]any)
+		_, ok := qm["hybrid"]
+		return qm, ok
+	}()
+	if len(indices) == 1 && pitCtx == nil && pipe == nil && !isTopHybrid &&
 		urlQuery.Get("routing") == "" && urlQuery.Get("preference") == "" &&
 		urlQuery.Get("scroll") == "" && urlQuery.Get("typed_keys") == "" &&
 		urlQuery.Get("q") == "" && urlQuery.Get("sort") == "" {
@@ -984,11 +989,108 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		aggHits = make([]aggs.Hit, 0, len(indices[0].Docs))
 	}
 	dfsSearch := urlQuery.Get("search_type") == "dfs_query_then_fetch"
-	matchAllPage := plainWindow && sf == nil && len(indices) == 1 && indices[0].Name == name &&
+	hybridSpec, isHybrid, hybridErr := parseHybridQuery(query, from+size)
+	if hybridErr != nil {
+		writeError(w, hybridErr)
+		return
+	}
+	matchAllPage := !isHybrid && plainWindow && sf == nil && len(indices) == 1 && indices[0].Name == name &&
 		!hasAggs && !hasMinScore && len(postFilter) == 0 && len(query) == 1 && query["match_all"] != nil
 	matchAllScore := 0.0
 	ctx := r.Context()
-	if allDocsDirectAggs {
+	if isHybrid {
+		for _, idx := range indices {
+			if err := readBlockError(idx); err != nil {
+				writeError(w, err)
+				return
+			}
+			if sf != nil {
+				shards += len(sf.allowed[idx])
+			} else {
+				shards += idx.NumShards()
+			}
+		}
+		subResults := make([][]hybridSubHit, len(hybridSpec.queries))
+		for qi, subq := range hybridSpec.queries {
+			effQ := injectHybridFilter(subq, hybridSpec.filter)
+			var qHits []hybridSubHit
+			for _, idx := range indices {
+				q := effQ
+				if f := searchAliasFilter(idx, name); f != nil {
+					q = map[string]any{"bool": map[string]any{"must": []any{effQ, f}}}
+				}
+				var subPlan search.QueryPlan
+				if access != nil {
+					subPlan.CheckQuery = func(v any) *apierr.Error { return s.checkLookups(access, v) }
+				}
+				shardScore := prepareShardScore(idx, q, dfsSearch)
+				hasPending := len(idx.Pending) > 0
+				idxBoost, hasIdxBoost := boostMap[idx]
+				for pos, id := range idx.Order {
+					if pos&255 == 0 && ctx.Err() != nil {
+						return
+					}
+					if !sf.allows(idx, id) {
+						continue
+					}
+					doc, live := idx.Docs[id]
+					if !live {
+						continue
+					}
+					if hasPending {
+						if _, pending := idx.Pending[id]; pending {
+							continue
+						}
+					}
+					qc := subPlan.ForDoc(idx, id, doc)
+					ok, score, err := qc.Eval(q)
+					if err != nil {
+						if isQueryShardCause(err) {
+							writeQueryShardError(w, idx, err)
+						} else {
+							writeError(w, err)
+						}
+						return
+					}
+					if !ok {
+						continue
+					}
+					if shardScore != nil {
+						score *= shardScore(id)
+					}
+					if hasIdxBoost {
+						score *= idxBoost
+					}
+					qHits = append(qHits, hybridSubHit{idx: idx, id: id, doc: doc, score: score, ordinal: pos + 1})
+				}
+			}
+			sort.SliceStable(qHits, func(i, j int) bool {
+				if qHits[i].score != qHits[j].score {
+					return qHits[i].score > qHits[j].score
+				}
+				if qHits[i].idx.Name != qHits[j].idx.Name {
+					return qHits[i].idx.Name < qHits[j].idx.Name
+				}
+				return qHits[i].ordinal < qHits[j].ordinal
+			})
+			if len(qHits) > hybridSpec.depth {
+				qHits = qHits[:hybridSpec.depth]
+			}
+			subResults[qi] = qHits
+		}
+		fusedHits, ferr := fuseHybridResults(subResults, pipe, hybridSpec.boost)
+		if ferr != nil {
+			writeError(w, ferr)
+			return
+		}
+		query = hybridHighlightQuery(hybridSpec)
+		if hasAggs && len(indices) > 0 {
+			aggTerms = queryHighlightTerms(query)
+		}
+		for _, fh := range fusedHits {
+			collectHit(fh.idx, fh.id, fh.doc, fh.score, fh.ordinal)
+		}
+	} else if allDocsDirectAggs {
 		idx := indices[0]
 		if err := readBlockError(idx); err != nil {
 			writeError(w, err)

@@ -16,6 +16,7 @@ pub(crate) mod datastreams;
 pub(crate) mod decommission_api;
 pub(crate) mod docs;
 pub(crate) mod human;
+pub(crate) mod hybrid;
 pub(crate) mod ingest_api;
 pub(crate) mod knn_api;
 pub(crate) mod maintenance;
@@ -67,6 +68,7 @@ struct RestState {
 }
 
 /// Common request abstraction shared by all handlers.
+#[derive(Clone)]
 pub struct Req {
     pub method: String,
     pub path: String,

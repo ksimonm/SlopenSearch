@@ -48,6 +48,17 @@ pub fn run_search(
     body: &Value,
     req: &Req,
 ) -> Result<Value, ApiError> {
+    run_search_with_phase(store, url_name, names, body, req, &[])
+}
+
+pub fn run_search_with_phase(
+    store: &Store,
+    url_name: &str,
+    names: &[String],
+    body: &Value,
+    req: &Req,
+    phase_processors: &[Value],
+) -> Result<Value, ApiError> {
     if let Some(access) = &req.index_access {
         access.check_indices(names)?;
         access.check_lookups_in(store, body)?;
@@ -259,9 +270,11 @@ pub fn run_search(
         .and_then(|p| p.strip_prefix("_shards:"))
         .and_then(|n| n.parse::<i64>().ok());
 
+    let is_top_hybrid = query.len() == 1 && query.contains_key("hybrid");
     // Fast disk-backed segment search path when all docs of the single target index
     // live in immutable segments.
     if names.len() == 1
+        && !is_top_hybrid
         && routing_tokens.is_none()
         && pref_shard.is_none()
         && req.param("scroll").is_none()
@@ -524,6 +537,114 @@ pub fn run_search(
     let mut total_matches: Option<usize> = None;
     let mut unretained_sort_hits = 0;
     let mut sorted_matches_max_score = None::<f64>;
+    let hybrid_spec = crate::http::hybrid::parse_hybrid_query(
+        query,
+        (from.max(0) + size.max(0)) as usize,
+    )?;
+    let mut hybrid_hl_query: Option<Value> = None;
+    if let Some(hspec) = hybrid_spec {
+        for n in names {
+            let idx = &store.indices[n];
+            if let Some(e) = shared::read_block_error(idx) {
+                return Err(e);
+            }
+            let nsh = idx.num_shards();
+            if let Some(tokens) = &routing_tokens {
+                let mut used = HashSet::new();
+                for t in tokens {
+                    used.extend(idx.routing_shards(t));
+                }
+                shards += used.len() as i64;
+            } else if let Some(ps) = pref_shard {
+                shards += if ps < nsh { 1 } else { 0 };
+            } else {
+                shards += nsh;
+            }
+        }
+        let mut sub_req = req.clone();
+        sub_req.query.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "from" | "size" | "sort" | "_source" | "_source_includes" | "_source_excludes"
+                    | "track_total_hits" | "scroll" | "q"
+            )
+        });
+        let mut sub_results: Vec<Vec<crate::http::hybrid::HybridSubHit>> =
+            Vec::with_capacity(hspec.queries.len());
+        for subq in &hspec.queries {
+            let eff_q = crate::http::hybrid::inject_hybrid_filter(subq, hspec.filter.as_ref());
+            let mut sub_body = Map::new();
+            sub_body.insert("query".to_string(), eff_q);
+            sub_body.insert("from".to_string(), json!(0));
+            sub_body.insert("size".to_string(), json!(hspec.depth));
+            sub_body.insert("_source".to_string(), json!(false));
+            sub_body.insert("track_total_hits".to_string(), json!(true));
+            if let Some(ib) = bodym.get("indices_boost") {
+                sub_body.insert("indices_boost".to_string(), ib.clone());
+            }
+            let sub_resp = run_search_with_phase(
+                store,
+                url_name,
+                names,
+                &Value::Object(sub_body),
+                &sub_req,
+                &[],
+            )?;
+            let mut qhits = Vec::new();
+            if let Some(arr) = sub_resp
+                .get("hits")
+                .and_then(|h| h.get("hits"))
+                .and_then(Value::as_array)
+            {
+                for (ord, item) in arr.iter().enumerate() {
+                    let idx_s = item
+                        .get("_index")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let id_s = item
+                        .get("_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sc = item.get("_score").and_then(to_f64).unwrap_or(0.0);
+                    qhits.push(crate::http::hybrid::HybridSubHit {
+                        index: idx_s,
+                        id: id_s,
+                        score: sc,
+                        ordinal: ord,
+                    });
+                }
+            }
+            sub_results.push(qhits);
+        }
+        let fused = crate::http::hybrid::fuse_hybrid_results(
+            &sub_results,
+            phase_processors,
+            hspec.boost,
+        )?;
+        let name_by_str: HashMap<&str, &String> =
+            names.iter().map(|n| (n.as_str(), n)).collect();
+        for fh in fused {
+            if let Some(&n_ref) = name_by_str.get(fh.index.as_str()) {
+                let idx = &store.indices[n_ref];
+                if let Some(pos) = idx.order.iter().position(|x| x == &fh.id) {
+                    let id_ref = &idx.order[pos];
+                    if let Some(doc) = idx.docs.get(id_ref) {
+                        matched.push(MultiHit {
+                            idx_name: n_ref,
+                            id: id_ref,
+                            doc,
+                            score: crate::mapping::knn::f32r(fh.score),
+                            pos: pos as i64,
+                            named: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        hybrid_hl_query = Some(crate::http::hybrid::hybrid_highlight_query(&hspec));
+    } else {
     for n in names {
         let idx = &store.indices[n];
         if let Some(e) = shared::read_block_error(idx) {
@@ -828,6 +949,12 @@ pub fn run_search(
             }
         }
     }
+    }
+    let query = hybrid_hl_query
+        .as_ref()
+        .and_then(Value::as_object)
+        .unwrap_or(query);
+    let _ = query;
     crate::search::index::trace("matched");
     if let Some(ib) = bodym.get("indices_boost") {
         let mut entries: Vec<(String, f64)> = Vec::new();
@@ -3608,11 +3735,11 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             let r = match st {
                 StoreRef::Mut(store) => {
                     let view = crate::model::visibility::enter(store, &names);
-                    let r = run_search(store, name, &names, &body, req);
+                    let r = run_search_with_phase(store, name, &names, &body, req, &sp_state.phase_results_processors);
                     crate::model::visibility::leave(store, view);
                     r
                 }
-                StoreRef::Shared(store) => run_search(store, name, &names, &body, req),
+                StoreRef::Shared(store) => run_search_with_phase(store, name, &names, &body, req, &sp_state.phase_results_processors),
             };
             crate::search::index::trace("run_search done");
             if let (Some(k), Ok(v)) = (cache_key, &r) {

@@ -4124,6 +4124,7 @@ pub fn run_ingest_pipeline(
 
 #[derive(Default)]
 pub struct SearchPipelineState {
+    pub phase_results_processors: Vec<Value>,
     pub response_processors: Vec<Value>,
     pub original_size: Option<usize>,
     pub verbose: bool,
@@ -4142,8 +4143,14 @@ fn search_processor_allowed(kind: &str, name: &str) -> bool {
 
 pub fn validate_search_pipeline(body: &Map<String, Value>) -> Result<(), ApiError> {
     for key in body.keys() {
-        if !["description", "version", "request_processors", "response_processors"]
-            .contains(&key.as_str())
+        if ![
+            "description",
+            "version",
+            "request_processors",
+            "phase_results_processors",
+            "response_processors",
+        ]
+        .contains(&key.as_str())
         {
             return Err(ApiError::bad(&format!(
                 "pipeline doesn't support one or more provided configuration parameters [{}]",
@@ -4151,6 +4158,7 @@ pub fn validate_search_pipeline(body: &Map<String, Value>) -> Result<(), ApiErro
             )));
         }
     }
+    crate::http::hybrid::validate_phase_results_processors(body)?;
     for kind in ["request_processors", "response_processors"] {
         if let Some(arr) = body.get(kind).and_then(|v| v.as_array()) {
             for p in arr {
@@ -4311,6 +4319,11 @@ pub fn prepare_search_pipeline(
         Some(p) => p,
         None => return Ok(state),
     };
+    state.phase_results_processors = pipeline
+        .get("phase_results_processors")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     state.response_processors = pipeline
         .get("response_processors")
         .and_then(|v| v.as_array())

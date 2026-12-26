@@ -123,6 +123,9 @@ func validateSearchPipeline(body map[string]any) *apierr.Error {
 	if err := check("request_processors", map[string]bool{"filter_query": true, "script": true, "oversample": true}); err != nil {
 		return err
 	}
+	if err := validatePhaseResultsProcessors(body); err != nil {
+		return err
+	}
 	return check("response_processors", map[string]bool{
 		"rename_field": true, "truncate_hits": true, "collapse": true,
 		"split": true, "sort": true, "script": true,
@@ -146,6 +149,9 @@ func (s *Server) resolveSearchPipeline(r *http.Request, body map[string]any, ind
 	}
 	switch t := spec.(type) {
 	case map[string]any:
+		if err := validateSearchPipeline(t); err != nil {
+			return nil, err
+		}
 		return t, nil
 	case string:
 		if t == "" || t == "_none" {
