@@ -527,3 +527,48 @@ class TestJWTOIDCAndCORS:
         finally:
             node.stop()
             shutil.rmtree(root, ignore_errors=True)
+
+
+class TestOpenSearchYmlConfig:
+    def test_config_flag_and_dash_e_override(self):
+        if not SLOP_BIN or not os.path.exists(SLOP_BIN):
+            pytest.skip("SLOP_TEST_BINARY is not set")
+
+        port = _free_port()
+        root = tempfile.mkdtemp(prefix="slop-yml-")
+        data_dir = os.path.join(root, "custom-data")
+        cfg_path = os.path.join(root, "opensearch.yml")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write(
+                f"cluster.name: yml-cluster\n"
+                f"node.name: yml-node\n"
+                f"network.host: 127.0.0.1\n"
+                f"http.port: {port}\n"
+                f"path.data: {data_dir}\n"
+                f"http.cors.allow-origin: http://localhost:5601\n"
+            )
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SLOP_", "HOST", "PORT", "OPENSEARCH_"))}
+        proc = subprocess.Popen(
+            [SLOP_BIN, "--config", cfg_path, "-Enode.name=cli-override-node"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            url = f"http://127.0.0.1:{port}"
+            _wait_ready(url)
+            r = httpx.get(f"{url}/", headers={"Origin": "http://localhost:5601"}, timeout=5.0)
+            assert r.status_code == 200
+            body = r.json()
+            assert body["cluster_name"] == "yml-cluster"
+            assert body["name"] == "cli-override-node"
+            assert r.headers.get("access-control-allow-origin") == "http://localhost:5601"
+            assert os.path.isdir(data_dir)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            shutil.rmtree(root, ignore_errors=True)

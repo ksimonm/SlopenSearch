@@ -111,6 +111,10 @@ func newLogger() *slog.Logger {
 }
 
 func main() {
+	if err := applyConfigFileAndEFlags(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "slopensearch: %v\n", err)
+		os.Exit(1)
+	}
 	logger := newLogger()
 	slog.SetDefault(logger)
 

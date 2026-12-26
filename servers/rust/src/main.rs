@@ -7,6 +7,7 @@ mod aggs;
 mod analysis;
 mod calendar;
 mod cluster;
+mod config;
 mod dates;
 mod errors;
 mod geohash;
@@ -34,6 +35,10 @@ mod uchar;
 use std::sync::{Arc, RwLock};
 
 fn main() {
+    if let Err(err) = config::apply_from_args_and_file() {
+        eprintln!("slopensearch (rust): {err}");
+        std::process::exit(1);
+    }
     // Requests run on the blocking pool (http::handle); its threads get a large
     // stack once instead of a fresh big-stack thread per scripted request.
     let runtime = tokio::runtime::Builder::new_multi_thread()
