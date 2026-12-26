@@ -519,6 +519,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	if segs[0] == "_plugins" && len(segs) >= 2 && segs[1] == "_knn" && s.handleKnnPlugin(w, r, segs) {
 		return
 	}
+	if segs[0] == "_plugins" && len(segs) >= 2 && (segs[1] == "_sql" || segs[1] == "_ppl") {
+		s.handleSqlPpl(w, r, segs[1:])
+		return
+	}
 	if segs[0] == "_bulk" {
 		s.handleBulk(w, r, "")
 		return

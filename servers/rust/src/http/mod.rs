@@ -39,6 +39,7 @@ pub(crate) mod search_templates;
 pub(crate) mod security;
 pub(crate) mod shared;
 pub(crate) mod snapshot;
+pub(crate) mod sql_ppl;
 pub(crate) mod tasks_async;
 pub(crate) mod templates;
 pub(crate) mod tls;
@@ -731,6 +732,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
     match segs[0].as_str() {
         "_bulk" => return docs::handle_bulk(store, req, ""),
         "_plugins" if segs.len() >= 2 && segs[1] == "_knn" => return knn_api::handle(store, req, &segs[2..]),
+        "_plugins" if segs.len() >= 2 && (segs[1] == "_sql" || segs[1] == "_ppl") => {
+            return sql_ppl::handle(store, req, &segs[1..]);
+        }
         "_mget" => return docs::handle_mget(store, req, ""),
         "_mtermvectors" => return docs::handle_mtermvectors(store, req, ""),
         "_analyze" => return analyze_api::handle_analyze(store, req, ""),
