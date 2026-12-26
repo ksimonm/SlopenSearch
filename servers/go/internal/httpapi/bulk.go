@@ -355,24 +355,23 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 				chunkBytes += int64(len(a.sourceRaw))
 			}
 			needsFlush := false
-			s.mu.RLock()
+			s.mu.Lock()
 			for _, idx := range s.Indices {
-				if len(idx.Docs) >= flushDocs || (len(idx.Docs) > 0 && idx.MemtableBytes+chunkBytes >= 32<<20) {
+				if len(idx.Docs) > 0 {
+					idx.MemtableBytes += chunkBytes
+				}
+				if len(idx.Docs) >= flushDocs || (len(idx.Docs) > 0 && idx.MemtableBytes >= 32<<20) {
 					needsFlush = true
-					break
 				}
 			}
-			s.mu.RUnlock()
+			s.mu.Unlock()
 
 			if needsFlush {
 				var detached []*search.DetachedMemtable
 				flushedSync := false
 				s.mu.Lock()
 				for _, idx := range s.Indices {
-					if len(idx.Docs) > 0 {
-						idx.MemtableBytes += chunkBytes
-					}
-					if len(idx.Docs) >= flushDocs || idx.MemtableBytes >= 32<<20 {
+					if len(idx.Docs) >= flushDocs || (len(idx.Docs) > 0 && idx.MemtableBytes >= 32<<20) {
 						if dm := search.DetachPendingMemtable(idx, segRoot); dm != nil {
 							detached = append(detached, dm)
 						} else if ok, _ := search.FlushMemtable(idx, segRoot); ok {
