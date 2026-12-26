@@ -351,6 +351,14 @@ pub fn data_stream_indices(store: &Store, ds: &DataStreamInfo) -> Vec<String> {
         .collect()
 }
 
+fn accept_ds_backing(idx: &Index, expand: &HashMap<String, bool>) -> bool {
+    if idx.closed {
+        expand.get("closed").copied().unwrap_or(false)
+    } else {
+        expand.get("open").copied().unwrap_or(false)
+    }
+}
+
 pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<String>, ApiError> {
     let spec = if spec.is_empty() { "_all" } else { spec };
     let empty_expand = default_expand();
@@ -386,6 +394,21 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
                     matched.push(name);
                 }
             }
+            if !o.reject_alias && !store.data_streams.is_empty() {
+                let mut ds_names: Vec<&String> = store.data_streams.keys().collect();
+                ds_names.sort();
+                let allow_hidden = expand.get("hidden").copied().unwrap_or(false);
+                for dn in ds_names {
+                    if dn.starts_with('.') && !allow_hidden {
+                        continue;
+                    }
+                    for bn in data_stream_indices(store, &store.data_streams[dn]) {
+                        if accept_ds_backing(&store.indices[&bn], expand) {
+                            matched.push(bn);
+                        }
+                    }
+                }
+            }
         } else if expand_patterns && (token.contains('*') || token.contains('?')) {
             let mut matched_name = false;
             for name in sorted_index_names(store) {
@@ -396,6 +419,25 @@ pub fn resolve_spec2(store: &Store, spec: &str, o: &ResolveOpts2) -> Result<Vec<
                 matched_name = true;
                 if accept_class(idx, expand) {
                     matched.push(name);
+                }
+            }
+            if !o.reject_alias && !store.data_streams.is_empty() {
+                let mut ds_names: Vec<&String> = store.data_streams.keys().collect();
+                ds_names.sort();
+                let allow_hidden = expand.get("hidden").copied().unwrap_or(false);
+                for dn in ds_names {
+                    if !glob_match(&token, dn) {
+                        continue;
+                    }
+                    if dn.starts_with('.') && !allow_hidden {
+                        continue;
+                    }
+                    matched_name = true;
+                    for bn in data_stream_indices(store, &store.data_streams[dn]) {
+                        if accept_ds_backing(&store.indices[&bn], expand) {
+                            matched.push(bn);
+                        }
+                    }
                 }
             }
             if matched.is_empty() {

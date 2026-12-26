@@ -585,6 +585,13 @@ func errIndexClosed(idx *model.Index) *apierr.Error {
 
 // resolveSpec resolves an index expression (comma list, wildcards, exclusions,
 // aliases) according to OpenSearch semantics.
+func acceptDataStreamBacking(idx *model.Index, expand map[string]bool) bool {
+	if idx.Closed {
+		return expand["closed"]
+	}
+	return expand["open"]
+}
+
 func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.Error) {
 	if spec == "" {
 		spec = "_all"
@@ -631,6 +638,23 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 					matched = append(matched, idx)
 				}
 			}
+			if !o.rejectAlias && len(s.DataStreams) > 0 {
+				dsNames := make([]string, 0, len(s.DataStreams))
+				for dn := range s.DataStreams {
+					dsNames = append(dsNames, dn)
+				}
+				sort.Strings(dsNames)
+				for _, dn := range dsNames {
+					if strings.HasPrefix(dn, ".") && !expand["hidden"] {
+						continue
+					}
+					for _, idx := range s.dataStreamIndices(s.DataStreams[dn]) {
+						if acceptDataStreamBacking(idx, expand) {
+							matched = append(matched, idx)
+						}
+					}
+				}
+			}
 		} else if expandPatterns && strings.ContainsAny(token, "*?") {
 			matchedName := false
 			for _, name := range sortedIndexNames(s) {
@@ -641,6 +665,27 @@ func (s *Server) resolveSpec(spec string, o specOpts) ([]*model.Index, *apierr.E
 				matchedName = true
 				if acceptClass(idx, expand) {
 					matched = append(matched, idx)
+				}
+			}
+			if !o.rejectAlias && len(s.DataStreams) > 0 {
+				dsNames := make([]string, 0, len(s.DataStreams))
+				for dn := range s.DataStreams {
+					dsNames = append(dsNames, dn)
+				}
+				sort.Strings(dsNames)
+				for _, dn := range dsNames {
+					if !wildcard.Match(token, dn) {
+						continue
+					}
+					if strings.HasPrefix(dn, ".") && !expand["hidden"] {
+						continue
+					}
+					matchedName = true
+					for _, idx := range s.dataStreamIndices(s.DataStreams[dn]) {
+						if acceptDataStreamBacking(idx, expand) {
+							matched = append(matched, idx)
+						}
+					}
 				}
 			}
 			if len(matched) == 0 {

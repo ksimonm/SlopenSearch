@@ -1,7 +1,24 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'ROADMAP.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'ROADMAP.md'
+      - 'LICENSE'
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -9,7 +26,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +55,7 @@ jobs:
         if: matrix.engine == 'go'
         working-directory: servers/go
         run: |
+          go vet ./...
           go test ./...
           go build -o "$RUNNER_TEMP/slopensearch" .
       - name: Build and unit test Rust
@@ -61,6 +79,13 @@ jobs:
           printf -v OS_RESTART_CMD '%q --signal KILL %q %q' "$PWD/servers/restart.sh" "$PORT" "$RUNNER_TEMP/slopensearch"
           export OS_RESTART_CMD
           python -m pytest --tb=line tests/test_95_persistence.py
+      - name: Multi-node and cross-DC tests
+        run: |
+          export SLOP_BIN="$RUNNER_TEMP/slopensearch"
+          servers/slop-cluster.sh up
+          trap 'servers/slop-cluster.sh down || true' EXIT
+          eval "$(servers/slop-cluster.sh env)"
+          python -m pytest --tb=line tests/test_96_multinode.py tests/test_97_cross_dc.py
       - name: HTTPS, memory breaker, storage failures and cold restore
         env:
           SLOP_TEST_BINARY: ${{ runner.temp }}/slopensearch
