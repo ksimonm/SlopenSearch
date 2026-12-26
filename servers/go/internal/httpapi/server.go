@@ -418,6 +418,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	normalizeQuery(r)
 	if e := s.breaker.check(r); e != nil {
+		if strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+			cw.h.Set("Connection", "close")
+		}
 		writeError(cw, e)
 		finish()
 		return

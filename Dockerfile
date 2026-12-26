@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim AS rust
 COPY --from=rust-build /slopensearch /usr/local/bin/slopensearch
-RUN mkdir -p /data && chown nobody:nobody /data
+RUN mkdir -p /data && chown nobody:nogroup /data
 ENV HOST=0.0.0.0 PORT=9200 SLOP_DATA_DIR=/data
 EXPOSE 9200
 USER nobody

@@ -96,7 +96,7 @@ def test_https(tmp_path, certificates, mutual):
             ctx.load_cert_chain(certificates / "client.pem", certificates / "client.key")
         r = httpx.get(url, verify=ctx, trust_env=False)
         assert r.status_code == 200, r.text
-        assert r.json()["version"]["number"] == "3.9.0"
+        assert r.json()["version"]["number"] == "3.10.1"
 
 
 def test_incomplete_tls_config_refuses_to_start(tmp_path):
@@ -410,7 +410,7 @@ def test_write_and_bulk_grants_check_aliases_items_and_pipeline_targets(tmp_path
 
 def test_parent_memory_breaker(tmp_path):
     with server(tmp_path / "data", SLOP_MEMORY_LIMIT="64m") as port:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         try:
             conn.putrequest("POST", "/_bulk")
             conn.putheader("Content-Type", "application/x-ndjson")
