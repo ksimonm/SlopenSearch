@@ -320,6 +320,26 @@ pub(crate) fn doc_values_output(
         .map(crate::search::eval::array_values);
     if text_like_type(&ftype) || !has_dv {
         if !fallback_source {
+            if text_like_type(&ftype)
+                && def.and_then(|d| d.get("fielddata")).and_then(|v| v.as_bool()) == Some(true)
+            {
+                if let Some(raw_vals) = vals {
+                    let qctx = crate::search::eval::QueryCtx::new(idx, id, &Value::Null);
+                    let mut toks: Vec<Value> = Vec::new();
+                    for v in &raw_vals {
+                        if let Some(s) = v.as_str() {
+                            for tok in qctx.analyze_field(field, None, s) {
+                                toks.push(Value::String(tok));
+                            }
+                        }
+                    }
+                    let toks = crate::mapping::fields::doc_value_order("keyword", toks);
+                    if !toks.is_empty() {
+                        return Ok(Some(toks));
+                    }
+                }
+                return Ok(None);
+            }
             if !has_dv && vals.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
                 let reason = format!(
                     "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
@@ -328,6 +348,22 @@ pub(crate) fn doc_values_output(
                 return Err(search_phase_error(&reason));
             }
             return Ok(None);
+        }
+        if let Some(v) = vals {
+            if !v.is_empty() {
+                if ftype == "geo_point" {
+                    return Ok(Some(
+                        v.iter()
+                            .map(|x| format_geo(x, out_format == "wkt", out_format.is_empty()))
+                            .collect(),
+                    ));
+                }
+                return Ok(Some(
+                    v.iter()
+                        .map(|x| format_doc_value(&ftype, x, &out_format))
+                        .collect(),
+                ));
+            }
         }
         if let Some(doc) = idx.docs.get(id) {
             if let Some(v) = field_value(doc, field) {

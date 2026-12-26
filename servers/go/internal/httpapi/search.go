@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"slopensearch/internal/aggs"
+	"slopensearch/internal/analysis"
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/cluster"
 	"slopensearch/internal/jsonv"
@@ -130,6 +131,22 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 	if search.TextLikeTypes[ftype] || !hasDV {
 		if !fallbackSource {
 			if search.TextLikeTypes[ftype] {
+				if fd, _ := def["fielddata"].(bool); fd {
+					analyzer, _ := def["analyzer"].(string)
+					anIdx := mapping.AnalysisIndex(idx)
+					toks := []any{}
+					for _, v := range vals {
+						s, _ := jsonv.ScalarString(v)
+						for _, tok := range analysis.Tokens(anIdx, analyzer, s) {
+							toks = append(toks, tok.Term)
+						}
+					}
+					toks = search.SortDocValues("keyword", toks)
+					if len(toks) == 0 {
+						return nil, false, nil
+					}
+					return toks, true, nil
+				}
 				reason := "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
 				return nil, false, &apierr.Error{Type: "search_phase_execution_exception", Status: 400, Reason: "all shards failed",
 					RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason},
@@ -142,6 +159,9 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 					CausedBy:  &apierr.Error{Type: "illegal_argument_exception", Reason: reason}}
 			}
 			return nil, false, nil
+		}
+		if len(vals) > 0 {
+			return formatted(vals), true, nil
 		}
 		// fall back to _source values
 		docSrc, _ := idx.DocSource(id)

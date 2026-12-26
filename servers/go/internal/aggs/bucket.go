@@ -1804,6 +1804,9 @@ func samplerAgg(spec map[string]any, docs []map[string]any, idx *model.Index, pa
 			if len(vals) == 0 {
 				continue
 			}
+			if len(vals) > 1 {
+				return nil, search.AllShardsFailed("illegal_argument_exception", "Sample diversifying key must be a single valued-field")
+			}
 			key, _ := jsonv.ToString(vals[0])
 			if counts[key] >= maxPer {
 				continue

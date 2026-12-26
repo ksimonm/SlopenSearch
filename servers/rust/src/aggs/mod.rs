@@ -1374,7 +1374,15 @@ fn eval_one(
                     break;
                 }
                 let mut picked = false;
-                for v in doc_field_values(idx, d, &dv_field, prefix) {
+                let vals = doc_field_values(idx, d, &dv_field, prefix);
+                if vals.len() > 1 {
+                    let reason = "Sample diversifying key must be a single valued-field";
+                    let mut e = ApiError::new("search_phase_execution_exception", "all shards failed", 400);
+                    e.root_cause = Some(Box::new(ApiError::new("illegal_argument_exception", reason, 400)));
+                    e.caused_by = Some(Box::new(ApiError::new("illegal_argument_exception", reason, 400)));
+                    return Err(e);
+                }
+                for v in vals {
                     let k = value_to_string(&v).unwrap_or_default();
                     let c = counts.entry(k).or_insert(0);
                     if *c < max_docs {

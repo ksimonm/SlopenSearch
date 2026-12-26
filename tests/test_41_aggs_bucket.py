@@ -3494,3 +3494,27 @@ def test_alias_into_object_array_and_ignore_above_keyword_multifield(client, ind
         ("_M_", 1),
         ("hi", 1),
     ]
+
+
+def test_diversified_sampler_rejects_multivalued_field(client, index_factory):
+    idx = index_factory(mappings={"properties": {"kw": {"type": "keyword"}}}, settings=SETTINGS)
+    assert client.put(f"/{idx}/_doc/1", json={"kw": ["a", "b"]}, params={"refresh": "true"}).status_code == 201
+
+    r = _search(
+        client,
+        idx,
+        {
+            "size": 0,
+            "aggs": {
+                "s": {
+                    "diversified_sampler": {"field": "kw", "shard_size": 10},
+                    "aggs": {"c": {"value_count": {"field": "kw"}}},
+                }
+            },
+        },
+    )
+    assert r.status_code == 400, r.text
+    err = r.json()["error"]
+    assert err["type"] == "search_phase_execution_exception"
+    assert err["root_cause"][0]["type"] == "illegal_argument_exception"
+    assert err["root_cause"][0]["reason"] == "Sample diversifying key must be a single valued-field"

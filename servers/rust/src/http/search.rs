@@ -927,19 +927,27 @@ pub fn run_search(
             )));
             return Err(e);
         }
-        for h in &matched {
-            if let Some(Value::Array(a)) = field_value(&h.doc, &field) {
-                if a.len() > 1 {
-                    let reason = "the collapse field must be single valued";
-                    let mut e =
-                        ApiError::new("search_phase_execution_exception", "all shards failed", 500);
-                    e.root_cause = Some(Box::new(ApiError::new(
-                        "illegal_state_exception",
-                        reason,
-                        500,
-                    )));
-                    return Err(e);
-                }
+        for (i, h) in matched.iter().enumerate() {
+            let multi = store
+                .indices
+                .get(h.idx_name)
+                .and_then(|idx| idx.doc_values.get(&h.id))
+                .and_then(|dv| dv.get(&field))
+                .map(|v| match v {
+                    Value::Array(a) => a.len() > 1,
+                    _ => false,
+                })
+                .unwrap_or_else(|| matches!(field_value(&h.doc, &field), Some(Value::Array(a)) if a.len() > 1));
+            if multi {
+                let reason = format!("failed to collapse {}, the collapse field must be single valued", i);
+                let mut e =
+                    ApiError::new("search_phase_execution_exception", "all shards failed", 500);
+                e.root_cause = Some(Box::new(ApiError::new(
+                    "illegal_state_exception",
+                    &reason,
+                    500,
+                )));
+                return Err(e);
             }
         }
     }
@@ -1251,7 +1259,9 @@ pub fn run_search(
                     );
                     return Err(search_phase_error(&reason));
                 }
-                if text_like_type(t) {
+                if text_like_type(t)
+                    && d.get("fielddata").and_then(|v| v.as_bool()) != Some(true)
+                {
                     let reason = format!(
                         "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
                         spec.name

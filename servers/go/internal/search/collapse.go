@@ -41,10 +41,10 @@ func ApplyCollapse(matched []MultiHit, body map[string]any) ([]MultiHit, map[str
 		return nil, nil, nil, &apierr.Error{Type: "search_phase_execution_exception", Status: 400, Reason: reason,
 			RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}}
 	}
-	for _, h := range matched {
+	for i, h := range matched {
 		if vals := h.Idx.DocValues[h.Id]; !vals.IsNil() {
 			if _, present, single := vals.Single(field); present && !single {
-				reason := "the collapse field must be single valued"
+				reason := "failed to collapse " + strconv.Itoa(i) + ", the collapse field must be single valued"
 				return nil, nil, nil, &apierr.Error{Type: "search_phase_execution_exception", Status: 500, Reason: "all shards failed",
 					RootCause: &apierr.Error{Type: "illegal_state_exception", Reason: reason},
 					CausedBy:  &apierr.Error{Type: "illegal_state_exception", Reason: reason}}

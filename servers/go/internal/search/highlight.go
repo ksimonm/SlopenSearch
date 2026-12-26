@@ -363,8 +363,20 @@ func (cfg *highlightConfig) Render(idx *model.Index, doc map[string]any) map[str
 			if !ok {
 				continue
 			}
-			text, ok := jsonv.ToString(val)
-			if !ok {
+			var texts []string
+			switch tv := val.(type) {
+			case []any:
+				for _, el := range tv {
+					if s, ok := jsonv.ToString(el); ok {
+						texts = append(texts, s)
+					}
+				}
+			default:
+				if s, ok := jsonv.ToString(val); ok {
+					texts = []string{s}
+				}
+			}
+			if len(texts) == 0 {
 				continue
 			}
 			terms, qfields, qpatterns := cfg.terms, cfg.queryFields, cfg.queryPatterns
@@ -386,41 +398,52 @@ func (cfg *highlightConfig) Render(idx *model.Index, doc map[string]any) map[str
 					}
 				}
 			}
-			var spans []hlSpan
-			if ftype == "text" {
-				spans = hlAnalyzedSpans(idx, target, text, query)
-			} else {
-				spans = hlTokenSpans(text, terms)
-			}
-			if ftype == "keyword" && len(spans) == 0 {
-				for t := range terms {
-					if strings.EqualFold(text, t) {
-						spans = append(spans, hlSpan{0, len(text)})
-						break
-					}
-				}
-			}
-			if len(spans) == 0 {
-				if f.noMatchSize > 0 {
-					n := f.noMatchSize
-					if n > len(text) {
-						n = len(text)
-					}
-					out[name] = []any{text[:n]}
-				}
-				continue
-			}
 			if !fieldAllowed {
 				if f.noMatchSize > 0 {
 					n := f.noMatchSize
-					if n > len(text) {
-						n = len(text)
+					if n > len(texts[0]) {
+						n = len(texts[0])
 					}
-					out[name] = []any{text[:n]}
+					out[name] = []any{texts[0][:n]}
 				}
 				continue
 			}
-			out[name] = hlFragments(text, spans, f)
+			allFrags := []any{}
+			for _, text := range texts {
+				var spans []hlSpan
+				if ftype == "text" {
+					spans = hlAnalyzedSpans(idx, target, text, query)
+				} else {
+					spans = hlTokenSpans(text, terms)
+				}
+				if ftype == "keyword" && len(spans) == 0 {
+					for t := range terms {
+						if strings.EqualFold(text, t) {
+							spans = append(spans, hlSpan{0, len(text)})
+							break
+						}
+					}
+				}
+				if len(spans) == 0 {
+					continue
+				}
+				allFrags = append(allFrags, hlFragments(text, spans, f)...)
+				if f.numFragments > 0 && len(allFrags) >= f.numFragments {
+					allFrags = allFrags[:f.numFragments]
+					break
+				}
+			}
+			if len(allFrags) == 0 {
+				if f.noMatchSize > 0 {
+					n := f.noMatchSize
+					if n > len(texts[0]) {
+						n = len(texts[0])
+					}
+					out[name] = []any{texts[0][:n]}
+				}
+				continue
+			}
+			out[name] = allFrags
 		}
 	}
 	return out

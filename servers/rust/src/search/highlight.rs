@@ -710,18 +710,11 @@ fn build_fragments(text: &str, terms: &[String], c: &Cfg, spans: Option<&[(usize
         .collect()
 }
 
-fn text_of(v: &Value) -> Option<String> {
+fn texts_of(v: &Value) -> Vec<String> {
     match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().filter_map(text_of).collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(" "))
-            }
-        }
-        _ => value_to_string(v),
+        Value::String(s) => vec![s.clone()],
+        Value::Array(arr) => arr.iter().flat_map(texts_of).collect(),
+        _ => value_to_string(v).into_iter().collect(),
     }
 }
 
@@ -794,8 +787,14 @@ pub fn render(
                     cfg.typ, name
                 )));
             }
-            let text = match field_value(doc, &target).and_then(text_of) {
-                Some(t) => t,
+            let texts = match field_value(doc, &target) {
+                Some(v) => {
+                    let ts = texts_of(v);
+                    if ts.is_empty() {
+                        continue;
+                    }
+                    ts
+                }
                 None => continue,
             };
             let fas = if ftype == "text" {
@@ -829,13 +828,22 @@ pub fn render(
                 collect_terms(query, None, &mut terms, &mut touched, an);
             }
 
-            let spans = fas.as_ref().map(|fa| fa.spans(&text, &terms));
-            let frags = build_fragments(&text, &terms, &cfg, spans.as_deref());
+            let mut frags: Vec<String> = Vec::new();
+            for text in &texts {
+                let spans = fas.as_ref().map(|fa| fa.spans(text, &terms));
+                frags.extend(build_fragments(text, &terms, &cfg, spans.as_deref()));
+                if let Some(limit) = cfg.nfrags {
+                    if limit > 0 && frags.len() >= limit {
+                        frags.truncate(limit);
+                        break;
+                    }
+                }
+            }
             if !frags.is_empty() {
                 out.insert(name, json!(frags));
             } else if let Some(n) = cfg.no_match_size {
-                if !text.is_empty() {
-                    let snippet: String = text.chars().take(n).collect();
+                if !texts[0].is_empty() {
+                    let snippet: String = texts[0].chars().take(n).collect();
                     out.insert(name, json!([snippet]));
                 }
             }

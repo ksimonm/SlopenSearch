@@ -4685,3 +4685,60 @@ def test_rank_eval_invalid_index_options(client, params, reason):
     r = client.post("/no_such_idx*/_rank_eval", params=params, json=body)
     err = _err(r, 400, "illegal_argument_exception")
     assert err["reason"] == reason
+
+
+def test_multivalued_highlight_fields_collapse_and_docvalue_fielddata(client, index_factory):
+    idx = index_factory(
+        mappings={
+            "properties": {
+                "tags_text": {"type": "text"},
+                "fd_text": {"type": "text", "fielddata": True},
+                "kw": {"type": "keyword"},
+                "items": {"properties": {"k": {"type": "keyword"}}},
+            }
+        }
+    )
+    r = client.put(
+        f"/{idx}/_doc/1",
+        json={
+            "tags_text": ["alpha quick fox", "beta quick dog"],
+            "fd_text": "hello world",
+            "kw": ["a", "b"],
+            "items": [{"k": "x", "dyn_text": "hello there"}, {"k": "y", "dyn_text": "world here"}],
+        },
+        params={"refresh": "true"},
+    )
+    assert r.status_code == 201, r.text
+
+    # 1. Multi-valued text highlight produces separate fragments per array element
+    r = client.post(
+        f"/{idx}/_search",
+        json={"query": {"match": {"tags_text": "quick"}}, "highlight": {"fields": {"tags_text": {}}}},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["hits"]["hits"][0]["highlight"] == {
+        "tags_text": ["alpha <em>quick</em> fox", "beta <em>quick</em> dog"]
+    }
+
+    # 2. fields API on dynamically mapped text inside an array of objects
+    r = client.post(
+        f"/{idx}/_search",
+        json={"query": {"ids": {"values": ["1"]}}, "_source": False, "fields": ["items.dyn_text"]},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["hits"]["hits"][0]["fields"] == {"items.dyn_text": ["hello there", "world here"]}
+
+    # 3. collapse rejects multi-valued keyword and arrays of objects with exact reason
+    for field in ("kw", "items.k"):
+        r = client.post(f"/{idx}/_search", json={"collapse": {"field": field}})
+        err = _err(r, 500, "search_phase_execution_exception")
+        assert err["root_cause"][0]["type"] == "illegal_state_exception"
+        assert err["root_cause"][0]["reason"] == "failed to collapse 0, the collapse field must be single valued"
+
+    # 4. docvalue_fields on text with fielddata=true returns sorted analyzed terms
+    r = client.post(
+        f"/{idx}/_search",
+        json={"query": {"ids": {"values": ["1"]}}, "_source": False, "docvalue_fields": ["fd_text"]},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["hits"]["hits"][0]["fields"] == {"fd_text": ["hello", "world"]}
