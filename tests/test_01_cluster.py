@@ -2566,3 +2566,23 @@ def test_nodes_subendpoints_param_validation(client, method, path, params, reaso
     assert r.status_code == 400, r.text
     assert _err_type(r) == "illegal_argument_exception"
     assert _err_reason(r) == reason
+
+
+def test_cat_indices_and_aliases_index_options(client):
+    r = client.get("/_cat/indices/no_such_idx*", params={"allow_no_indices": "false", "format": "json"})
+    assert r.status_code == 404, r.text
+    assert _err_type(r) == "index_not_found_exception"
+
+    for path, param in [
+        ("/_cat/indices/no_such_idx*", "allow_no_indices"),
+        ("/_cat/indices/no_such_idx*", "ignore_unavailable"),
+        ("/_cat/aliases/no_such_alias", "ignore_unavailable"),
+    ]:
+        r = client.get(path, params={param: "bogus", "format": "json"})
+        assert r.status_code == 400, r.text
+        assert _err_type(r) == "illegal_argument_exception"
+        assert _err_reason(r) == f"Could not convert [{param}] to boolean"
+
+    r = client.get("/_cat/aliases/no_such_alias", params={"allow_no_indices": "false", "format": "json"})
+    assert r.status_code == 200, r.text
+    assert r.json() == []

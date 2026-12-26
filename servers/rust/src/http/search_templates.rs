@@ -381,7 +381,7 @@ fn parse_msearch_header(header: &Value) -> Result<MsearchHeader, ApiError> {
     match get("search_type", "searchType") {
         Value::Null => {}
         v => {
-            let st = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+            let st = crate::http::shared::value_param_string(v);
             check_msearch_search_type(&st)?;
             params.push(("search_type".to_string(), st));
         }

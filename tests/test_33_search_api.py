@@ -4660,3 +4660,28 @@ def test_rescore_negative_window_size_errors(client, corpus):
     err = _err(r, 500, "search_phase_execution_exception")
     assert err["root_cause"][0]["type"] == "negative_array_size_exception"
     assert err["root_cause"][0]["reason"] == "-1"
+
+
+def test_msearch_header_search_type_array_error(client):
+    r = client.post(
+        "/_msearch",
+        content='{"search_type":["a","b"]}\n{}\n',
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == "No search type for [[a, b]]"
+
+
+@pytest.mark.parametrize("params,reason", [
+    ({"ignore_unavailable": "bogus"}, "Could not convert [ignore_unavailable] to boolean"),
+    ({"allow_no_indices": "bogus"}, "Could not convert [allow_no_indices] to boolean"),
+    ({"expand_wildcards": "bogus"}, "No valid expand wildcard value [bogus]"),
+])
+def test_rank_eval_invalid_index_options(client, params, reason):
+    body = {
+        "requests": [{"id": "q1", "request": {"query": {"match_all": {}}}, "ratings": []}],
+        "metric": {"precision": {"k": 1}},
+    }
+    r = client.post("/no_such_idx*/_rank_eval", params=params, json=body)
+    err = _err(r, 400, "illegal_argument_exception")
+    assert err["reason"] == reason

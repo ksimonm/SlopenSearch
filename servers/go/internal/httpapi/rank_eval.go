@@ -26,6 +26,10 @@ func (s *Server) handleRankEval(w http.ResponseWriter, r *http.Request, name str
 		methodNotAllowed(w, r, "POST", "GET")
 		return
 	}
+	if _, apiErr := s.parseResolveParams(r, specOpts{}); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	body, apiErr := readJSON(r)
 	if apiErr != nil {
 		if apiErr.Type == "parsing_exception" && apiErr.Reason == "Expected [START_OBJECT] but found [START_ARRAY]" {

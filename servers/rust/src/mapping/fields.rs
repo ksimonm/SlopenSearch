@@ -1206,9 +1206,25 @@ pub fn doc_value_order(ftype: &str, mut vals: Vec<Value>) -> Vec<Value> {
             std::net::IpAddr::V6(a) => Some(a.octets()),
         }
     };
+    if ftype == "ip" {
+        let mut keyed: Vec<([u8; 16], Value)> = Vec::with_capacity(vals.len());
+        for v in &vals {
+            let Some(k) = ip_key(v) else {
+                return vals;
+            };
+            keyed.push((k, v.clone()));
+        }
+        if keyed.windows(2).all(|w| if set { w[0].0 < w[1].0 } else { w[0].0 <= w[1].0 }) {
+            return vals;
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        if set {
+            keyed.dedup_by(|a, b| a.0 == b.0);
+        }
+        return keyed.into_iter().map(|(_, v)| v).collect();
+    }
     let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
         match (a, b) {
-            (Value::String(_), Value::String(_)) if ftype == "ip" => Some(ip_key(a)?.cmp(&ip_key(b)?)),
             (Value::String(x), Value::String(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
             (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
             (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {

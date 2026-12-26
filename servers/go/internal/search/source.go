@@ -91,7 +91,7 @@ func FilterSource(doc map[string]any, includes, excludes []string) map[string]an
 // subtreePatterns makes each pattern also name everything under what it
 // names.
 func subtreePatterns(patterns []string) []string {
-	out := make([]string, 0, len(patterns))
+	out := make([]string, 0, 2*len(patterns))
 	for _, p := range patterns {
 		out = append(out, p, p+".*")
 	}

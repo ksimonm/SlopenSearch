@@ -262,7 +262,7 @@ pub fn expand_wildcards_value(v: &Value) -> Result<Option<String>, ApiError> {
 
 /// A JSON value as the URL parameter it stands for, as Java's toString
 /// prints it: a list as "[a, b]", its strings unquoted.
-fn value_param_string(v: &Value) -> String {
+pub(crate) fn value_param_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(a) => format!("[{}]", a.iter().map(value_param_string).collect::<Vec<_>>().join(", ")),

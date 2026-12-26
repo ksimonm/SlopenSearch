@@ -100,6 +100,7 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 	switch endpoint {
 	case "indices":
 		known["creation_date"] = true
+		known["allow_no_indices"] = true
 	case "health":
 		known["epoch"] = true
 		known["timestamp"] = true
@@ -109,6 +110,7 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 	case "nodes":
 	case "cluster_manager", "master":
 	case "aliases":
+		known["allow_no_indices"] = true
 	case "count":
 	case "segments":
 	case "allocation":
@@ -157,7 +159,7 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 	case "count":
 		cols, rows, apiErr = s.catCount(r, spec)
 	case "aliases":
-		cols, rows = s.catAliases(r, spec)
+		cols, rows, apiErr = s.catAliases(r, spec)
 	case "shards":
 		cols, rows, apiErr = s.catShards(r, spec)
 	case "nodes":
@@ -608,17 +610,10 @@ func catIndicesColumns() []catCol {
 func (s *Server) catIndices(r *http.Request, spec, endpoint string) ([]catCol, []catRow, *apierr.Error) {
 	defer s.lockAllIndicesRead()()
 	all := catIndicesColumns()
-	expand := map[string]bool{"open": true, "closed": true}
-	if expandRaw, ok := r.URL.Query()["expand_wildcards"]; ok && len(expandRaw) > 0 {
-		parsed, apiErr := parseExpandWildcards(expandRaw[0])
-		if apiErr != nil {
-			return nil, nil, apiErr
-		}
-		expand = parsed
-		expand["closed"] = parsed["closed"]
+	o, apiErr := s.parseResolveParams(r, specOpts{expand: map[string]bool{"open": true, "closed": true}})
+	if apiErr != nil {
+		return nil, nil, apiErr
 	}
-	o := specOpts{expand: expand}
-	o.ignoreUnavailable = paramBool(r, "ignore_unavailable")
 	indices, apiErr := s.resolveSpec(spec, o)
 	if apiErr != nil {
 		return nil, nil, apiErr
@@ -868,7 +863,10 @@ func catAliasesColumns() []catCol {
 	}
 }
 
-func (s *Server) catAliases(r *http.Request, spec string) ([]catCol, []catRow) {
+func (s *Server) catAliases(r *http.Request, spec string) ([]catCol, []catRow, *apierr.Error) {
+	if _, apiErr := s.parseResolveParams(r, specOpts{expand: map[string]bool{"open": true, "closed": true}}); apiErr != nil {
+		return nil, nil, apiErr
+	}
 	defer s.lockAllIndicesRead()()
 	rows := []catRow{}
 	if spec == "" {
@@ -905,7 +903,7 @@ func (s *Server) catAliases(r *http.Request, spec string) ([]catCol, []catRow) {
 			rows = append(rows, row)
 		}
 	}
-	return catAliasesColumns(), rows
+	return catAliasesColumns(), rows, nil
 }
 
 // ----------------------------------------------------------------- shards

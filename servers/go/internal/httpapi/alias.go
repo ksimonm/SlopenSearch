@@ -90,6 +90,10 @@ func (s *Server) getAliasesGlobal(w http.ResponseWriter, r *http.Request, aliasS
 		writeError(w, apiErr)
 		return
 	}
+	if _, apiErr := s.parseResolveParams(r, specOpts{expand: map[string]bool{"open": true, "closed": true}}); apiErr != nil {
+		writeError(w, apiErr)
+		return
+	}
 	defer s.lockAllIndicesRead()()
 	out := map[string]any{}
 	missing := ""
@@ -134,14 +138,12 @@ func (s *Server) getAliasesGlobal(w http.ResponseWriter, r *http.Request, aliasS
 		}
 	}
 	for _, want := range names {
-		if !hasWildcard && !found[want] {
+		if !strings.ContainsAny(want, "*?") && !found[want] {
 			missing = want
 			break
 		}
 	}
-	if hasWildcard && len(out) == 0 {
-		missing = names[0]
-	}
+	_ = hasWildcard
 	if missing != "" {
 		if len(out) > 0 {
 			out["error"] = "alias [" + missing + "] missing"

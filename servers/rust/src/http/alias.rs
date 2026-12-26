@@ -92,6 +92,11 @@ pub fn get_aliases_global(
     if let Err(e) = crate::http::shared::param_as_boolean(req, "local", false) {
         return err_response(e);
     }
+    let mut defaults = crate::http::shared::ResolveOpts2::default();
+    defaults.expand = Some(["open", "closed"].into_iter().map(|s| (s.to_string(), true)).collect());
+    if let Err(e) = crate::http::shared::parse_resolve_params(req, defaults) {
+        return err_response(e);
+    }
     let mut out = Map::new();
     let mut missing = String::new();
     if alias_spec.is_empty() {
@@ -128,14 +133,12 @@ pub fn get_aliases_global(
         }
     }
     for want in &wants {
-        if !has_wildcard && !found.contains(want) {
+        if !(want.contains('*') || want.contains('?')) && !found.contains(want) {
             missing = want.clone();
             break;
         }
     }
-    if has_wildcard && out.is_empty() {
-        missing = wants[0].clone();
-    }
+    let _ = has_wildcard;
     if !missing.is_empty() {
         if !out.is_empty() {
             out.insert("error".to_string(), json!(format!("alias [{}] missing", missing)));

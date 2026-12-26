@@ -7,7 +7,7 @@ use crate::http::cluster::{
 };
 use crate::errors::{err_response, no_handler, text_response, ApiError};
 use crate::resp::encode_string;
-use crate::http::shared::{parse_expand_wildcards, resolve_indices, resolve_spec2, ResolveOpts2};
+use crate::http::shared::{parse_resolve_params, resolve_indices, resolve_spec2, ResolveOpts2};
 use crate::jsonv::to_f64;
 use crate::model::{CLUSTER_NAME, LUCENE_VERSION, NODE_ID, NODE_NAME, NODE_VERSION, Store, now_millis};
 use crate::http::Req;
@@ -533,14 +533,18 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
     }
     let mut known: Vec<&str> = cat_base_params();
     match endpoint {
-        "indices" => known.push("creation_date"),
+        "indices" => {
+            known.push("creation_date");
+            known.push("allow_no_indices");
+        }
         "health" => {
             known.push("epoch");
             known.push("timestamp");
         }
         "thread_pool" => known.push("size"),
         "recovery" => known.push("active_only"),
-        "shards" | "nodes" | "cluster_manager" | "master" | "aliases" | "count" | "segments"
+        "aliases" => known.push("allow_no_indices"),
+        "shards" | "nodes" | "cluster_manager" | "master" | "count" | "segments"
         | "allocation" | "templates" | "nodeattrs" | "plugins" | "pending_tasks"
         | "repositories" | "fielddata" | "tasks" => {}
         _ => return no_handler(&req.method, &req.path),
@@ -600,10 +604,10 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
             api_err = e;
         }
         "aliases" => {
-            let (c, r) = cat_aliases(store, &spec);
+            let (c, r, e) = cat_aliases(store, req, &spec);
             cols = c;
             rows = r;
-            api_err = None;
+            api_err = e;
         }
         "shards" => {
             let (c, r, e) = cat_shards(store, req, &spec);
@@ -830,15 +834,12 @@ fn cat_indices(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow
     let mut expand: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     expand.insert("open".to_string(), true);
     expand.insert("closed".to_string(), true);
-    if let Some(expand_raw) = req.param("expand_wildcards") {
-        match parse_expand_wildcards(expand_raw) {
-            Ok(parsed) => expand = parsed,
-            Err(e) => return (all, vec![], Some(e)),
-        }
-    }
-    let mut o = ResolveOpts2::default();
-    o.expand = Some(expand);
-    o.ignore_unavailable = req.bool_param("ignore_unavailable");
+    let mut defaults = ResolveOpts2::default();
+    defaults.expand = Some(expand);
+    let o = match parse_resolve_params(req, defaults) {
+        Ok(o) => o,
+        Err(e) => return (all, vec![], Some(e)),
+    };
     let names = match resolve_spec2(store, spec, &o) {
         Ok(n) => n,
         Err(e) => return (all, vec![], Some(e)),
@@ -1040,7 +1041,16 @@ fn cat_aliases_columns() -> Vec<CatCol> {
     ]
 }
 
-fn cat_aliases(store: &Store, spec: &str) -> (Vec<CatCol>, Vec<CatRow>) {
+fn cat_aliases(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow>, Option<ApiError>) {
+    let cols = cat_aliases_columns();
+    let mut expand: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    expand.insert("open".to_string(), true);
+    expand.insert("closed".to_string(), true);
+    let mut defaults = ResolveOpts2::default();
+    defaults.expand = Some(expand);
+    if let Err(e) = parse_resolve_params(req, defaults) {
+        return (cols, vec![], Some(e));
+    }
     let mut rows: Vec<CatRow> = vec![];
     let spec = if spec.is_empty() { "*" } else { spec };
     for name in sorted_index_names(store) {
@@ -1080,7 +1090,7 @@ fn cat_aliases(store: &Store, spec: &str) -> (Vec<CatCol>, Vec<CatRow>) {
             rows.push(CatRow { values });
         }
     }
-    (cat_aliases_columns(), rows)
+    (cols, rows, None)
 }
 
 // ------------------------------------------------------------------ shards

@@ -3327,3 +3327,18 @@ def test_put_block_validates_timeout_param(client, pfx):
     assert _reason(r) == (
         "failed to parse setting [timeout] with value [1] as a time value: unit is missing or unrecognized"
     )
+
+
+def test_global_alias_index_options_and_wildcard(client):
+    r = client.get("/_alias/no_such_alias*")
+    assert r.status_code == 200, r.text
+    assert r.json() == {}
+
+    r = client.get("/_alias/no_such_alias*", params={"allow_no_indices": "false"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {}
+
+    r = client.get("/_alias/no_such_alias", params={"ignore_unavailable": "bogus"})
+    assert r.status_code == 400, r.text
+    assert _err(r) == "illegal_argument_exception"
+    assert _reason(r) == "Could not convert [ignore_unavailable] to boolean"
