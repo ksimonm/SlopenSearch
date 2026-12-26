@@ -27,6 +27,7 @@ struct CacheStamp {
     delete_total: i64,
     seg_gen: i64,
     seq_len: usize,
+    seg_live: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -58,6 +59,9 @@ pub struct KnnVectorIndex {
     pub dim: usize,
     pub space: String,
     pub data: Vec<f32>,
+    pub sq_data: Vec<u8>,
+    pub sq_min: Vec<f32>,
+    pub sq_scale: Vec<f32>,
     pub norms: Vec<f64>,
     pub doc_ids: Vec<String>,
     pub positions: Vec<usize>,
@@ -76,6 +80,7 @@ impl Index {
             delete_total: self.delete_total,
             seg_gen: self.seg_gen,
             seq_len: self.seq_nos.len(),
+            seg_live: self.segments.visible_live_count(),
         }
     }
 
@@ -179,10 +184,55 @@ fn build_knn_vector_index(
         }
     }
 
+    // Also load live vectors from immutable disk-backed segments!
+    if !idx.segments.is_empty() {
+        for seg in idx.segments.visible_segments() {
+            let bits = seg.live.snapshot();
+            for d in 0..seg.num_docs() {
+                if !crate::model::segments::bit_is_set(&bits, d) {
+                    continue;
+                }
+                let Ok(id) = seg.read_id(d) else { continue };
+                if id_to_slot.contains_key(&id) {
+                    continue;
+                }
+                let Ok(doc) = seg.read_source(d) else { continue };
+                if source_vector_into(&doc, field, &mut scratch).is_none() || scratch.is_empty() {
+                    continue;
+                }
+                if dim == 0 {
+                    dim = scratch.len();
+                }
+                if scratch.len() != dim {
+                    continue;
+                }
+                let mut norm_sq = 0.0f64;
+                for &v in &scratch {
+                    let f = v as f32;
+                    data.push(f);
+                    if space == "cosinesimil" {
+                        let df = f as f64;
+                        norm_sq += df * df;
+                    }
+                }
+                let slot = doc_ids.len();
+                id_to_slot.insert(id.clone(), slot);
+                doc_ids.push(id);
+                positions.push(slot);
+                if space == "cosinesimil" {
+                    norms.push(norm_sq);
+                }
+            }
+        }
+    }
+
     let mut vi = KnnVectorIndex {
         dim,
         space: space.to_string(),
         data,
+        sq_data: Vec::new(),
+        sq_min: Vec::new(),
+        sq_scale: Vec::new(),
         norms,
         doc_ids,
         positions,
@@ -190,10 +240,29 @@ fn build_knn_vector_index(
         id_to_slot,
         hnsw: None,
     };
+    if knn_should_quantize_sq8(vi.doc_ids.len(), vi.dim, space) {
+        vi.quantize_sq8();
+    }
     if vi.doc_ids.len() > HNSW_BUILD_THRESHOLD && vi.dim > 0 {
         vi.hnsw = Some(build_hnsw(&vi, m, ef_construction));
     }
     vi
+}
+
+fn knn_should_quantize_sq8(n: usize, dim: usize, space: &str) -> bool {
+    if n == 0 || dim == 0 || space == "hamming" {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("SLOP_KNN_QUANTIZATION") {
+        let s = raw.trim().to_ascii_lowercase();
+        if s == "sq8" {
+            return true;
+        }
+        if s == "none" {
+            return false;
+        }
+    }
+    (n as u64).saturating_mul(dim as u64).saturating_mul(4) > (64 << 20)
 }
 
 pub fn query_norm(space: &str, q: &[f64]) -> f64 {
@@ -213,6 +282,52 @@ impl KnnVectorIndex {
         self.hnsw.is_some()
     }
 
+    pub fn has_sq8(&self) -> bool {
+        !self.sq_data.is_empty()
+    }
+
+    pub fn quantize_sq8(&mut self) {
+        let n = self.doc_ids.len();
+        let dim = self.dim;
+        if n == 0 || dim == 0 || self.data.len() != n * dim {
+            return;
+        }
+        let mut mins = self.data[..dim].to_vec();
+        let mut maxs = self.data[..dim].to_vec();
+        for slot in 1..n {
+            let base = slot * dim;
+            for d in 0..dim {
+                let v = self.data[base + d];
+                if v < mins[d] { mins[d] = v; }
+                if v > maxs[d] { maxs[d] = v; }
+            }
+        }
+        let mut scales = vec![0.0f32; dim];
+        let mut inv_scales = vec![0.0f32; dim];
+        for d in 0..dim {
+            let rng = maxs[d] - mins[d];
+            if rng > 0.0 {
+                scales[d] = rng / 255.0;
+                inv_scales[d] = 255.0 / rng;
+            }
+        }
+        let mut sq = vec![0u8; n * dim];
+        for slot in 0..n {
+            let base = slot * dim;
+            for d in 0..dim {
+                if inv_scales[d] == 0.0 {
+                    continue;
+                }
+                let q = ((self.data[base + d] - mins[d]) * inv_scales[d]).round();
+                sq[base + d] = q.clamp(0.0, 255.0) as u8;
+            }
+        }
+        self.sq_min = mins;
+        self.sq_scale = scales;
+        self.sq_data = sq;
+        self.data = Vec::new();
+    }
+
     #[inline]
     pub fn vector_at(&self, slot: usize) -> &[f32] {
         let off = slot * self.dim;
@@ -224,6 +339,9 @@ impl KnnVectorIndex {
     /// cosinesimil, `-ip` for innerproduct, squared L2 for l2, etc.).
     #[inline]
     pub fn distance_and_score(&self, q: &[f64], q_norm: f64, slot: usize) -> (f64, f64) {
+        if !self.sq_data.is_empty() {
+            return self.distance_and_score_sq8(q, q_norm, slot);
+        }
         let v = self.vector_at(slot);
         match self.space.as_str() {
             "cosinesimil" => {
@@ -291,6 +409,9 @@ impl KnnVectorIndex {
 
     #[inline]
     fn dist_slots(&self, a: usize, b: usize) -> f64 {
+        if !self.sq_data.is_empty() {
+            return self.dist_slots_sq8(a, b);
+        }
         let va = self.vector_at(a);
         let vb = self.vector_at(b);
         match self.space.as_str() {
@@ -349,6 +470,124 @@ impl KnnVectorIndex {
         }
     }
 
+    fn distance_and_score_sq8(&self, q: &[f64], q_norm: f64, slot: usize) -> (f64, f64) {
+        let off = slot * self.dim;
+        let v = &self.sq_data[off..off + self.dim];
+        let mins = &self.sq_min;
+        let scales = &self.sq_scale;
+        match self.space.as_str() {
+            "cosinesimil" => {
+                let mut dot = 0.0f64;
+                for i in 0..self.dim {
+                    let fv = (mins[i] as f64) + (scales[i] as f64) * (v[i] as f64);
+                    dot += q[i] * fv;
+                }
+                let nb = self.norms[slot];
+                let cos = if q_norm > 0.0 && nb > 0.0 {
+                    dot / (q_norm * nb).sqrt()
+                } else {
+                    0.0
+                };
+                (1.0 - cos, f32r((1.0 + cos) / 2.0))
+            }
+            "innerproduct" => {
+                let mut ip = 0.0f64;
+                for i in 0..self.dim {
+                    let fv = (mins[i] as f64) + (scales[i] as f64) * (v[i] as f64);
+                    ip += q[i] * fv;
+                }
+                let sc = if ip >= 0.0 {
+                    f32r(1.0 + ip)
+                } else {
+                    f32r(1.0 / (1.0 - ip))
+                };
+                (-ip, sc)
+            }
+            "l1" => {
+                let mut s = 0.0f64;
+                for i in 0..self.dim {
+                    let fv = (mins[i] as f64) + (scales[i] as f64) * (v[i] as f64);
+                    s += (q[i] - fv).abs();
+                }
+                (s, f32r(1.0 / (1.0 + s)))
+            }
+            "linf" => {
+                let mut s = 0.0f64;
+                for i in 0..self.dim {
+                    let fv = (mins[i] as f64) + (scales[i] as f64) * (v[i] as f64);
+                    let diff = (q[i] - fv).abs();
+                    if diff > s { s = diff; }
+                }
+                (s, f32r(1.0 / (1.0 + s)))
+            }
+            _ => {
+                let mut s = 0.0f64;
+                for i in 0..self.dim {
+                    let fv = (mins[i] as f64) + (scales[i] as f64) * (v[i] as f64);
+                    let diff = q[i] - fv;
+                    s += diff * diff;
+                }
+                (s, f32r(1.0 / (1.0 + s)))
+            }
+        }
+    }
+
+    fn dist_slots_sq8(&self, a: usize, b: usize) -> f64 {
+        let va = &self.sq_data[a * self.dim..(a + 1) * self.dim];
+        let vb = &self.sq_data[b * self.dim..(b + 1) * self.dim];
+        let mins = &self.sq_min;
+        let scales = &self.sq_scale;
+        match self.space.as_str() {
+            "cosinesimil" => {
+                let mut dot = 0.0f64;
+                for i in 0..self.dim {
+                    let fa = (mins[i] as f64) + (scales[i] as f64) * (va[i] as f64);
+                    let fb = (mins[i] as f64) + (scales[i] as f64) * (vb[i] as f64);
+                    dot += fa * fb;
+                }
+                let na = self.norms[a];
+                let nb = self.norms[b];
+                if na > 0.0 && nb > 0.0 {
+                    1.0 - dot / (na * nb).sqrt()
+                } else {
+                    1.0
+                }
+            }
+            "innerproduct" => {
+                let mut ip = 0.0f64;
+                for i in 0..self.dim {
+                    let fa = (mins[i] as f64) + (scales[i] as f64) * (va[i] as f64);
+                    let fb = (mins[i] as f64) + (scales[i] as f64) * (vb[i] as f64);
+                    ip += fa * fb;
+                }
+                -ip
+            }
+            "l1" => {
+                let mut s = 0.0f64;
+                for i in 0..self.dim {
+                    s += (((va[i] as i32) - (vb[i] as i32)) as f64 * (scales[i] as f64)).abs();
+                }
+                s
+            }
+            "linf" => {
+                let mut s = 0.0f64;
+                for i in 0..self.dim {
+                    let diff = (((va[i] as i32) - (vb[i] as i32)) as f64 * (scales[i] as f64)).abs();
+                    if diff > s { s = diff; }
+                }
+                s
+            }
+            _ => {
+                let mut s = 0.0f64;
+                for i in 0..self.dim {
+                    let diff = ((va[i] as i32) - (vb[i] as i32)) as f64 * (scales[i] as f64);
+                    s += diff * diff;
+                }
+                s
+            }
+        }
+    }
+
     pub fn search_top_k(&self, q: &[f64], k: usize, ef_search: usize) -> Vec<KnnHit> {
         let n = self.doc_ids.len();
         if n == 0 || k == 0 || q.len() != self.dim {
@@ -375,7 +614,7 @@ impl KnnVectorIndex {
             return Vec::new();
         }
         let qn = query_norm(&self.space, q);
-        if self.space == "l2" {
+        if self.space == "l2" && self.sq_data.is_empty() {
             let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
             let mut heap: BinaryHeap<WorstHit> = BinaryHeap::with_capacity(k.min(positions.len()) + 1);
             for &pos in positions {
@@ -435,7 +674,7 @@ impl KnnVectorIndex {
         if k == 0 {
             return Vec::new();
         }
-        if self.space == "l2" {
+        if self.space == "l2" && self.sq_data.is_empty() {
             let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
             let dim = self.dim;
             let data = &self.data;
@@ -930,5 +1169,37 @@ mod tests {
             .filter(|h| exact_set.contains(h.doc_id.as_str()))
             .count();
         assert!(matched >= 9, "HNSW recall@10 = {}/10, want >= 9", matched);
+
+        // Verify SQ8 quantization drops float32 data (4x lower RAM) and preserves high recall@10.
+        lvi.hnsw = None;
+        lvi.quantize_sq8();
+        assert!(lvi.has_sq8() && lvi.data.is_empty() && lvi.sq_data.len() == n * dim);
+        let sq_hits = lvi.search_top_k(&q, 10, 100);
+        let sq_matched = sq_hits
+            .iter()
+            .filter(|h| exact_set.contains(h.doc_id.as_str()))
+            .count();
+        assert!(sq_matched >= 7, "SQ8 recall@10 = {}/10, want >= 7", sq_matched);
+
+        // On higher-dimensional vectors (64d), SQ8 achieves >= 9/10 recall@10.
+        let mut hd = Index::skeleton("hd_vec");
+        let hd_dim = 64usize;
+        for i in 0..400usize {
+            let id = format!("h{}", i);
+            let arr: Vec<f64> = (0..hd_dim)
+                .map(|d| (((i * 17 + d * 31) as f64) * 0.13).sin() + (((i as isize * 7 - d as isize * 11) as f64) * 0.29).cos())
+                .collect();
+            hd.order.push(id.clone());
+            hd.docs.insert(id, json!({"v": arr}));
+        }
+        let mut hvi = build_knn_vector_index(&hd, "v", "l2", 16, 100);
+        let hq: Vec<f64> = (0..hd_dim).map(|d| ((d * 19) as f64 * 0.21).sin()).collect();
+        let h_exact = hvi.search_top_k(&hq, 10, 100);
+        let h_exact_set: HashSet<&str> = h_exact.iter().map(|h| h.doc_id.as_str()).collect();
+        hvi.quantize_sq8();
+        assert!(hvi.has_sq8() && hvi.data.is_empty() && hvi.sq_data.len() == 400 * hd_dim);
+        let h_sq = hvi.search_top_k(&hq, 10, 100);
+        let h_matched = h_sq.iter().filter(|h| h_exact_set.contains(h.doc_id.as_str())).count();
+        assert!(h_matched >= 9, "SQ8 64d recall@10 = {}/10, want >= 9", h_matched);
     }
 }

@@ -835,7 +835,7 @@ pub fn try_search_segments(
     track_total_hits_cap: Option<usize>,
     source_enabled: bool,
 ) -> Option<Value> {
-    if idx.segments.is_empty() || !idx.docs.is_empty() || idx.searcher.has_stale_documents() {
+    if idx.segments.is_empty() || idx.docs.len() != idx.pending.len() || idx.searcher.has_stale_documents() {
         return None;
     }
     // Reject unsupported top-level clauses so the general evaluator handles them.

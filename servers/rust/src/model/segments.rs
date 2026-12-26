@@ -2007,7 +2007,7 @@ pub fn memtable_flush_docs(budget_bytes: u64) -> usize {
         }
     }
     if budget_bytes == 0 {
-        return 10_000;
+        return 24_000;
     }
     let mib = budget_bytes / (1 << 20);
     if mib <= 96 {
@@ -2015,11 +2015,13 @@ pub fn memtable_flush_docs(budget_bytes: u64) -> usize {
     } else if mib <= 192 {
         1_000
     } else if mib <= 384 {
-        2_000
+        3_000
     } else if mib <= 768 {
-        4_000
+        6_000
+    } else if mib <= 1536 {
+        10_000
     } else {
-        8_000
+        16_000
     }
 }
 

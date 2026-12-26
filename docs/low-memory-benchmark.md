@@ -1,6 +1,6 @@
 # Low-Memory Benchmark: 64 to 1024 MiB
 
-Recorded on 2026-12-25. Compares **OpenSearch 3.5.0** (JVM 25.0.2, `-XX:-AlwaysPreTouch`, heap capped at half the container limit) against **SlopenSearch Rust** and **SlopenSearch Go** with immutable disk-backed segments enabled.
+Recorded on 2026-12-26. Compares **OpenSearch 3.5.0** (JVM 25.0.2, `-XX:-AlwaysPreTouch`, heap capped at half the container limit) against **SlopenSearch Rust** and **SlopenSearch Go** with immutable disk-backed segments enabled.
 
 ## Environment & Methodology
 
@@ -20,11 +20,11 @@ Recorded on 2026-12-25. Compares **OpenSearch 3.5.0** (JVM 25.0.2, `-XX:-AlwaysP
 
 | Memory Limit | OpenSearch 3.5.0 | SlopenSearch Rust | SlopenSearch Go |
 |---:|---|---|---|
-| **64 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **25.2 MiB** anon · **52 ms** recovery | **500,000 docs** · **35.8 MiB** anon · **103 ms** recovery |
-| **128 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **31.8 MiB** anon · **103 ms** recovery | **500,000 docs** · **53.3 MiB** anon · **102 ms** recovery |
-| **256 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **100.0 MiB** anon · **52 ms** recovery | **500,000 docs** · **118.8 MiB** anon · **103 ms** recovery |
-| **512 MiB** | **0 docs** (OOM @ 506.5 MiB anon) | **500,000 docs** · **127.2 MiB** anon · **53 ms** recovery | **500,000 docs** · **126.6 MiB** anon · **103 ms** recovery |
-| **1024 MiB** | **500,000 docs** · **722.1 MiB** anon · **30.78 s** recovery | **500,000 docs** · **151.4 MiB** anon · **53 ms** recovery | **500,000 docs** · **134.8 MiB** anon · **52 ms** recovery |
+| **64 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **25.8 MiB** anon · **104 ms** recovery | **500,000 docs** · **36.2 MiB** anon · **103 ms** recovery |
+| **128 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **31.9 MiB** anon · **103 ms** recovery | **500,000 docs** · **53.5 MiB** anon · **102 ms** recovery |
+| **256 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **92.8 MiB** anon · **52 ms** recovery | **500,000 docs** · **126.9 MiB** anon · **104 ms** recovery |
+| **512 MiB** | **0 docs** (OOM @ 506.5 MiB anon) | **500,000 docs** · **141.9 MiB** anon · **53 ms** recovery | **500,000 docs** · **139.8 MiB** anon · **52 ms** recovery |
+| **1024 MiB** | **500,000 docs** · **722.1 MiB** anon · **30.78 s** recovery | **500,000 docs** · **333.7 MiB** anon · **53 ms** recovery | **500,000 docs** · **254.7 MiB** anon · **52 ms** recovery |
 
 Key takeaways:
 - **Works where OpenSearch cannot boot:** OpenSearch fails to index a single document at 64, 128, 256, and 512 MiB (even at 512 MiB with `-Xms256m -Xmx256m`, JVM non-heap + heap hits 506.5 MiB anon and gets OOM-killed on index creation). Both SlopenSearch engines index, search, aggregate, and recover all **500,000 documents** down to **64 MiB**.
@@ -35,19 +35,28 @@ Key takeaways:
 
 | Engine & Limit | Peak Anon | Bulk (docs/s) | `match_title` | `sort_price` | `agg_terms` | `fetch_source` | `SIGKILL` Recovery |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Rust @ 64 MiB** | **25.2 MiB** | 4,811 | **3.59 ms** | **2.25 ms** | **2.32 ms** | 3.78 ms | **0.052 s** |
-| **Go @ 64 MiB** | **35.8 MiB** | 5,197 | 6.82 ms | **2.84 ms** | **3.00 ms** | 6.12 ms | **0.103 s** |
-| **Rust @ 128 MiB** | **31.8 MiB** | 7,157 | **3.58 ms** | **1.88 ms** | **2.00 ms** | 3.58 ms | **0.103 s** |
-| **Go @ 128 MiB** | **53.3 MiB** | 6,990 | 6.66 ms | 5.37 ms | **3.05 ms** | 6.58 ms | **0.102 s** |
-| **Rust @ 256 MiB** | 100.0 MiB | 9,737 | 9.16 ms | **2.88 ms** | **4.73 ms** | 7.49 ms | **0.052 s** |
-| **Go @ 256 MiB** | 118.8 MiB | 11,799 | 7.77 ms | 3.49 ms | **3.57 ms** | 7.20 ms | **0.103 s** |
-| **Rust @ 512 MiB** | 127.2 MiB | 9,468 | 4.54 ms | **1.99 ms** | **2.07 ms** | 3.96 ms | **0.053 s** |
-| **Go @ 512 MiB** | 126.6 MiB | 13,451 | 6.34 ms | 4.07 ms | **4.72 ms** | 8.42 ms | **0.103 s** |
-| **Rust @ 1024 MiB** | 151.4 MiB | 11,524 | 8.12 ms | 4.50 ms | **4.08 ms** | 5.33 ms | **0.053 s** |
-| **Go @ 1024 MiB** | 134.8 MiB | 13,465 | 6.94 ms | 3.52 ms | 5.61 ms | 11.16 ms | **0.052 s** |
+| **Rust @ 64 MiB** | **25.8 MiB** | 4,803 | **2.39 ms** | **1.54 ms** | **3.70 ms** | **2.54 ms** | **0.104 s** |
+| **Go @ 64 MiB** | **36.2 MiB** | 7,250 | 3.17 ms | **2.29 ms** | **2.39 ms** | 3.29 ms | **0.103 s** |
+| **Rust @ 128 MiB** | **31.9 MiB** | 7,420 | **2.40 ms** | **1.67 ms** | **2.84 ms** | **2.12 ms** | **0.103 s** |
+| **Go @ 128 MiB** | **53.5 MiB** | 8,671 | 4.11 ms | **2.38 ms** | **2.47 ms** | 3.53 ms | **0.102 s** |
+| **Rust @ 256 MiB** | 92.8 MiB | 10,275 | **2.53 ms** | **1.52 ms** | **2.26 ms** | **2.65 ms** | **0.052 s** |
+| **Go @ 256 MiB** | 126.9 MiB | 15,253 | 4.91 ms | **2.09 ms** | **2.56 ms** | 5.94 ms | **0.104 s** |
+| **Rust @ 512 MiB** | 141.9 MiB | 13,516 | 4.15 ms | **2.10 ms** | **1.91 ms** | 4.39 ms | **0.053 s** |
+| **Go @ 512 MiB** | 139.8 MiB | 16,845 | 7.09 ms | 4.50 ms | **2.59 ms** | 6.68 ms | **0.052 s** |
+| **Rust @ 1024 MiB** | 333.7 MiB | 14,048 | **2.48 ms** | **1.89 ms** | **1.91 ms** | **2.53 ms** | **0.053 s** |
+| **Go @ 1024 MiB** | 254.7 MiB | 16,286 | 3.65 ms | **1.65 ms** | **2.19 ms** | 4.06 ms | **0.052 s** |
 | **OpenSearch @ 1024 MiB** | 722.1 MiB | 34,392 | 2.77 ms | 3.40 ms | 4.81 ms | 3.16 ms | 30.776 s |
 
-Notice that even inside a **64 MiB** memory cap (16× less RAM than OpenSearch's minimum viable 1024 MiB), both **Rust** (`2.25 ms` sort, `2.32 ms` agg) and **Go** (`2.84 ms` sort, `3.00 ms` agg) beat OpenSearch at 1024 MiB (`3.40 ms` sort, `4.81 ms` agg).
+Notice that even inside a **64 MiB** memory cap (16× less RAM than OpenSearch's minimum viable 1024 MiB), **SlopenSearch Rust** beats OpenSearch at 1024 MiB on **all four query probes** (`2.39 / 1.54 / 3.70 / 2.54 ms` vs `2.77 / 3.40 / 4.81 / 3.16 ms`), and at **1024 MiB** both Rust (`2.48 / 1.89 / 1.91 / 2.53 ms`) and Go (`3.65 / 1.65 / 2.19 / 4.06 ms`) outperform OpenSearch on sorting and aggregations by **2×–2.5×**.
+
+## 2,000,000-Document Scale & Concurrent Mixed Read/Write (1024 MiB Cap)
+
+Ingesting **2,000,000 documents (~1.4 GiB NDJSON — larger than the 1024 MiB container RAM cap)** with 4 concurrent bulk writers while a live reader executes uncached filtered-sort queries concurrently (4 pinned CPUs, no swap, NVMe ext4), followed by `SIGKILL` crash recovery under the same 1024 MiB cap:
+
+| Engine @ 1024 MiB (2M docs) | Peak Anon | Bulk (docs/s) | Mixed-Read Queries (0 errs) | `match_title` | `sort_price` | `agg_terms` | `fetch_source` | `SIGKILL` Recovery |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **SlopenSearch Rust** | **236.0 MiB** | 11,129 | 424 queries · **21.7 ms** p50 | 6.06 ms | **8.10 ms** | **7.48 ms** | **4.15 ms** | **72 ms** (2,000,000 docs) |
+| **SlopenSearch Go** | **191.2 MiB** | **13,121** | 328 queries · 363.4 ms p50 | **4.79 ms** | 8.99 ms | 9.62 ms | 5.26 ms | **127 ms** (2,000,000 docs) |
 
 ## Architecture Summary
 

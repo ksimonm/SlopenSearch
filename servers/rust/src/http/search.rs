@@ -269,7 +269,7 @@ pub fn run_search(
     {
         let idx = &store.indices[&names[0]];
         if !idx.segments.is_empty()
-            && idx.docs.is_empty()
+            && idx.docs.len() == idx.pending.len()
             && search_alias_filter(idx, url_name).is_none()
         {
             let tth_cap = match bodym.get("track_total_hits") {
@@ -289,6 +289,49 @@ pub fn run_search(
                 source_enabled,
             ) {
                 return Ok(resp);
+            }
+            if !bodym.contains_key("aggs")
+                && !bodym.contains_key("aggregations")
+                && !bodym.contains_key("sort")
+            {
+                if let Some(knn_hits) = crate::search::knn_query::root_top_k_ids(idx, query)? {
+                    let total = knn_hits.len();
+                    let max_score = knn_hits.first().map(|(_, s)| json!(*s)).unwrap_or(Value::Null);
+                    let want_source = source_enabled
+                        && bodym.get("_source").and_then(Value::as_bool).unwrap_or(true);
+                    let f = from as usize;
+                    let sz = size as usize;
+                    let page = if f < knn_hits.len() {
+                        &knn_hits[f..knn_hits.len().min(f + sz)]
+                    } else {
+                        &[]
+                    };
+                    let mut hits_json = Vec::with_capacity(page.len());
+                    for (id, sc) in page {
+                        let mut obj = Map::new();
+                        obj.insert("_index".into(), json!(idx.name));
+                        obj.insert("_id".into(), Value::String(id.clone()));
+                        obj.insert("_score".into(), json!(*sc));
+                        if want_source {
+                            if let Some((seg, d)) = idx.segments.find_live(id) {
+                                if let Ok(src) = seg.read_source(d) {
+                                    obj.insert("_source".into(), src);
+                                }
+                            }
+                        }
+                        hits_json.push(Value::Object(obj));
+                    }
+                    return Ok(json!({
+                        "took": 1,
+                        "timed_out": false,
+                        "_shards": {"total": idx.num_shards(), "successful": idx.num_shards(), "skipped": 0, "failed": 0},
+                        "hits": {
+                            "total": {"value": total, "relation": "eq"},
+                            "max_score": max_score,
+                            "hits": hits_json
+                        }
+                    }));
+                }
             }
         }
     }

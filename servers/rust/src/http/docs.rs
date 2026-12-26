@@ -3670,6 +3670,7 @@ struct PreparedBulkItem {
     doc_id: String,
     routing: String,
     source: Map<String, Value>,
+    raw_source: Box<[u8]>,
     doc_values: Map<String, Value>,
     ignored: Vec<String>,
 }
@@ -3838,7 +3839,7 @@ pub(crate) fn try_fast_bulk(
 
     // Process in bounded sub-chunks so peak RAM stays tiny even on 64 MiB containers!
     let flush_docs = crate::model::segments::memtable_flush_docs(budget);
-    let chunk_size = if flush_docs > 0 { flush_docs.min(2000).max(250) } else { 2000 };
+    let chunk_size = if flush_docs > 0 { flush_docs.min(4000).max(250) } else { 4000 };
     let refresh = refresh_param == "true";
     let refresh_after_bulk = refresh || refresh_param == "wait_for";
     let mut items_json = String::with_capacity(raw_entries.len() * 140);
@@ -3870,6 +3871,7 @@ pub(crate) fn try_fast_bulk(
                 doc_id: doc_id.clone(),
                 routing: routing.clone(),
                 source,
+                raw_source: doc_line.as_bytes().into(),
                 doc_values,
                 ignored,
             });
@@ -3947,7 +3949,7 @@ pub(crate) fn try_fast_bulk(
                 } else {
                     idx.doc_ignored.remove(&doc_id);
                 }
-                idx.clear_raw_source(&doc_id);
+                idx.raw_sources.insert(doc_id.clone(), std::sync::Arc::from(p.raw_source));
                 idx.index_total += 1;
                 let routing = if !p.routing.is_empty() {
                     p.routing

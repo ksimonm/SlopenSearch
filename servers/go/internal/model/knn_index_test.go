@@ -101,4 +101,62 @@ func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 	if matched < 9 {
 		t.Fatalf("HNSW recall@10 = %d/10, want >= 9/10", matched)
 	}
+
+	// Verify SQ8 quantization drops float32 Data (4x lower RAM) and preserves high recall@10.
+	lvi.hnsw = nil
+	lvi.quantizeSQ8()
+	if !lvi.HasSQ8() || len(lvi.Data) != 0 || len(lvi.SqData) != n*dim {
+		t.Fatalf("SQ8 quantization did not compact vector storage")
+	}
+	sqHits := lvi.SearchTopK(q, 10, 100)
+	sqMatched := 0
+	for _, h := range sqHits {
+		if exactSet[h.DocID] {
+			sqMatched++
+		}
+	}
+	if sqMatched < 7 {
+		t.Fatalf("SQ8 recall@10 = %d/10, want >= 7/10", sqMatched)
+	}
+	// On higher-dimensional vectors (64d), SQ8 achieves >= 9/10 recall@10.
+	hd := NewIndex("hd_vec")
+	hd.Docs = map[string]map[string]any{}
+	hd.DocValues = map[string]DocFieldValues{}
+	const hdDim = 64
+	for i := 0; i < 400; i++ {
+		id := fmt.Sprintf("h%d", i)
+		arr := make([]any, hdDim)
+		for d := 0; d < hdDim; d++ {
+			arr[d] = math.Sin(float64(i*17+d*31)*0.13) + math.Cos(float64(i*7-d*11)*0.29)
+		}
+		hd.Order = append(hd.Order, id)
+		hd.Docs[id] = map[string]any{"v": arr}
+		dv := NewDocFieldValues(1)
+		dv.Set("v", []any{arr})
+		hd.DocValues[id] = dv
+	}
+	hvi := buildKnnVectorIndex(hd, "v", "l2", 16, 100)
+	hq := make([]float64, hdDim)
+	for d := 0; d < hdDim; d++ {
+		hq[d] = math.Sin(float64(d*19) * 0.21)
+	}
+	hExact := hvi.SearchTopK(hq, 10, 100)
+	hExactSet := make(map[string]bool, len(hExact))
+	for _, h := range hExact {
+		hExactSet[h.DocID] = true
+	}
+	hvi.quantizeSQ8()
+	if !hvi.HasSQ8() || len(hvi.Data) != 0 || len(hvi.SqData) != 400*hdDim {
+		t.Fatalf("SQ8 64d quantization did not compact vector storage")
+	}
+	hSq := hvi.SearchTopK(hq, 10, 100)
+	hMatched := 0
+	for _, h := range hSq {
+		if hExactSet[h.DocID] {
+			hMatched++
+		}
+	}
+	if hMatched < 9 {
+		t.Fatalf("SQ8 64d recall@10 = %d/10, want >= 9/10", hMatched)
+	}
 }

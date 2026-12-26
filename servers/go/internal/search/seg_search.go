@@ -1005,7 +1005,7 @@ func collectSegBM25Terms(q *segQuery, out map[string][2]string) {
 // TrySearchSegments runs a fast disk-backed search over immutable segments when
 // all documents of idx live in disk segments.
 func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackTotalCap int, sourceEnabled bool) (map[string]any, bool) {
-	if idx.Segments == nil || idx.Segments.IsEmpty() || len(idx.Docs) > 0 || idx.HasStale() {
+	if idx.Segments == nil || idx.Segments.IsEmpty() || len(idx.Docs) != len(idx.Pending) || idx.HasStale() {
 		return nil, false
 	}
 	for k := range body {

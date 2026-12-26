@@ -86,17 +86,18 @@ cgroup v2 limit (4 pinned CPUs, no swap, real NVMe disk) — where OpenSearch ca
 
 | Memory Limit | OpenSearch 3.5.0 | SlopenSearch Rust | SlopenSearch Go |
 |---:|---|---|---|
-| **64 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **25.2 MiB** anon · `3.59 / 2.25 / 2.32 ms` · **52 ms** recovery | ✅ **500,000 docs** · **35.8 MiB** anon · `6.82 / 2.84 / 3.00 ms` · **103 ms** recovery |
-| **128 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **31.8 MiB** anon · `3.58 / 1.88 / 2.00 ms` · **103 ms** recovery | ✅ **500,000 docs** · **53.3 MiB** anon · `6.66 / 5.37 / 3.05 ms` · **102 ms** recovery |
-| **256 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **100.0 MiB** anon · `9.16 / 2.88 / 4.73 ms` · **52 ms** recovery | ✅ **500,000 docs** · **118.8 MiB** anon · `7.77 / 3.49 / 3.57 ms` · **103 ms** recovery |
-| **512 MiB** | ❌ **0 docs** (OOM @ 507 MiB) | ✅ **500,000 docs** · **127.2 MiB** anon · `4.54 / 1.99 / 2.07 ms` · **53 ms** recovery | ✅ **500,000 docs** · **126.6 MiB** anon · `6.34 / 4.07 / 4.72 ms` · **103 ms** recovery |
-| **1024 MiB** | ✅ **500,000 docs** · **722.1 MiB** anon · `2.77 / 3.40 / 4.81 ms` · **30.8 s** recovery | ✅ **500,000 docs** · **151.4 MiB** anon · `8.12 / 4.50 / 4.08 ms` · **53 ms** recovery | ✅ **500,000 docs** · **134.8 MiB** anon · `6.94 / 3.52 / 5.61 ms` · **52 ms** recovery |
+| **64 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **25.8 MiB** anon · `2.39 / 1.54 / 3.70 ms` · **104 ms** recovery | ✅ **500,000 docs** · **36.2 MiB** anon · `3.17 / 2.29 / 2.39 ms` · **103 ms** recovery |
+| **128 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **31.9 MiB** anon · `2.40 / 1.67 / 2.84 ms` · **103 ms** recovery | ✅ **500,000 docs** · **53.5 MiB** anon · `4.11 / 2.38 / 2.47 ms` · **102 ms** recovery |
+| **256 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **92.8 MiB** anon · `2.53 / 1.52 / 2.26 ms` · **52 ms** recovery | ✅ **500,000 docs** · **126.9 MiB** anon · `4.91 / 2.09 / 2.56 ms` · **104 ms** recovery |
+| **512 MiB** | ❌ **0 docs** (OOM @ 507 MiB) | ✅ **500,000 docs** · **141.9 MiB** anon · `4.15 / 2.10 / 1.91 ms` · **53 ms** recovery | ✅ **500,000 docs** · **139.8 MiB** anon · `7.09 / 4.50 / 2.59 ms` · **52 ms** recovery |
+| **1024 MiB** | ✅ **500,000 docs** · **722.1 MiB** anon · `2.77 / 3.40 / 4.81 ms` · **30.8 s** recovery | ✅ **500,000 docs** · **333.7 MiB** anon · `2.48 / 1.89 / 1.91 ms` · **53 ms** recovery | ✅ **500,000 docs** · **254.7 MiB** anon · `3.65 / 1.65 / 2.19 ms` · **52 ms** recovery |
 
 Latencies are p50 (`match_title` / `sort_price` / `agg_terms`) at 500,000 documents; **160 / 160**
-query and aggregation digests matched OpenSearch identically. Even at **64 MiB**, both Go and Rust
-outperform OpenSearch at 1024 MiB on filtered sorting (`2.25–2.84 ms` vs `3.40 ms`), filtered terms
-aggregation (`2.32–3.00 ms` vs `4.81 ms`), anonymous memory (**28× lower**), and `SIGKILL` crash
-recovery (**52–103 ms** vs **30.8 s** — **~580× faster**). Full report and reproduction script:
+query and aggregation digests matched OpenSearch identically. Even at **64 MiB**, SlopenSearch Rust
+beats OpenSearch at 1024 MiB across all four query probes (`2.39 / 1.54 / 3.70 / 2.54 ms` vs
+`2.77 / 3.40 / 4.81 / 3.16 ms`), with **28× lower** anonymous memory and **~300–580× faster**
+`SIGKILL` crash recovery. At **2,000,000 documents (~1.4 GiB NDJSON)** inside a **1024 MiB** cap
+with concurrent mixed reads during bulk writes, Rust peaks at **236.0 MiB** anon (`6.06 / 8.10 / 7.48 ms` p50, **72 ms** `SIGKILL` recovery) and Go peaks at **191.2 MiB** anon (`4.79 / 8.99 / 9.62 ms` p50, **127 ms** `SIGKILL` recovery). Full report and reproduction script:
 [docs/low-memory-benchmark.md](docs/low-memory-benchmark.md) (`bench/lowram_matrix.py`). Previous
 in-memory 1–64 GiB baseline: [docs/disk-backed-search.md](docs/disk-backed-search.md#hard-limits-from-1-to-64-gib).
 

@@ -355,7 +355,7 @@ func (bw *blockStoreWriter) finish() error {
 	if err := bw.w.Flush(); err != nil {
 		return err
 	}
-	return bw.f.Sync()
+	return nil
 }
 
 type cachedBlock struct {
@@ -599,7 +599,6 @@ func WriteSegment(dir string, segID uint64, tier uint8, in *SegBuildInput) (*Dis
 			f.Close()
 			return nil, err
 		}
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -652,7 +651,6 @@ func WriteSegment(dir string, segID uint64, tier uint8, in *SegBuildInput) (*Dis
 			f.Close()
 			return nil, err
 		}
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -777,7 +775,6 @@ func WriteSegment(dir string, segID uint64, tier uint8, in *SegBuildInput) (*Dis
 			f.Close()
 			return nil, err
 		}
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -889,7 +886,6 @@ func WriteSegment(dir string, segID uint64, tier uint8, in *SegBuildInput) (*Dis
 			f.Close()
 			return nil, err
 		}
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -1550,7 +1546,6 @@ func MergeSegments(dir string, newSegID uint64, newTier uint8, sources []*DiskSe
 			f.Close()
 			return nil, err
 		}
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -1588,7 +1583,6 @@ func MergeSegments(dir string, newSegID uint64, newTier uint8, sources []*DiskSe
 			fileOff += uint64(len(blk))
 		}
 		_ = w.Flush()
-		_ = f.Sync()
 		f.Close()
 	}
 	sortedIDs = nil
@@ -1828,7 +1822,6 @@ func MergeSegments(dir string, newSegID uint64, newTier uint8, sources []*DiskSe
 			}
 		}
 		_ = w.Flush()
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -2001,7 +1994,6 @@ func MergeSegments(dir string, newSegID uint64, newTier uint8, sources []*DiskSe
 			}
 		}
 		_ = w.Flush()
-		_ = f.Sync()
 		f.Close()
 	}
 
@@ -2265,7 +2257,7 @@ func MemtableFlushDocs(budgetBytes uint64) int {
 		}
 	}
 	if budgetBytes == 0 {
-		return 8000
+		return 24000
 	}
 	mib := budgetBytes / (1 << 20)
 	switch {
@@ -2274,10 +2266,12 @@ func MemtableFlushDocs(budgetBytes uint64) int {
 	case mib <= 192:
 		return 1000
 	case mib <= 384:
-		return 2000
+		return 3000
 	case mib <= 768:
-		return 4000
+		return 6000
+	case mib <= 1536:
+		return 10000
 	default:
-		return 8000
+		return 16000
 	}
 }

@@ -414,6 +414,72 @@ fn children(doc: &Value, path: &str) -> Vec<Value> {
 
 /// Rank a root `knn` query once for its index view. The general evaluator
 /// still handles nested vectors, radial searches and composition with queries.
+/// Returns `(doc_id, score)` for a top-level `knn` query without filter when
+/// documents live in immutable disk segments (no `idx.order` required).
+pub fn root_top_k_ids(
+    idx: &Index,
+    query: &Map<String, Value>,
+) -> Result<Option<Vec<(String, f64)>>, ApiError> {
+    if query.len() != 1 || !query.contains_key("knn") {
+        return Ok(None);
+    }
+    let Some(knn) = query.get("knn").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if knn.len() != 1 {
+        return Ok(None);
+    }
+    let (field, spec_val) = knn.iter().next().unwrap();
+    let Some(spec) = spec_val.as_object() else {
+        return Ok(None);
+    };
+    if spec.contains_key("filter") || spec.contains_key("min_score") || spec.contains_key("max_distance") {
+        return Ok(None);
+    }
+    let Some(k) = spec.get("k").and_then(to_f64).map(|v| v as usize) else {
+        return Ok(None);
+    };
+    if k == 0 {
+        return Ok(None);
+    }
+    let Some(def) = field_def(&idx.mappings, field).filter(|def| def["type"] == "knn_vector") else {
+        return Ok(None);
+    };
+    let kf = knn_field(def);
+    let q = query_vector(spec);
+    if kf.data_type == "binary"
+        || def.get("dimension").and_then(Value::as_u64) != Some(q.len() as u64)
+        || check_byte_vector(&kf.data_type, &q).is_err()
+        || (kf.space == "cosinesimil" && q.iter().all(|x| *x == 0.0))
+        || !q.iter().all(|f| f.abs() <= f32::MAX as f64)
+    {
+        return Ok(None);
+    }
+    let boost = spec.get("boost").and_then(to_f64).unwrap_or(1.0);
+    let (m_param, ef_c_param) = knn_method_params(def);
+    let vi = idx.knn_vector_index(field, &kf.space, m_param, ef_c_param);
+    if vi.len() == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if vi.dim != q.len() {
+        return Ok(None);
+    }
+    let ef_search = spec
+        .get("method_parameters")
+        .and_then(|v| v.as_object())
+        .and_then(|mp| mp.get("ef_search"))
+        .and_then(to_f64)
+        .map(|v| v.max(0.0) as usize)
+        .unwrap_or(0);
+    let mut hits: Vec<(String, f64)> = vi
+        .search_top_k(&q, k, ef_search)
+        .into_iter()
+        .map(|h| (h.doc_id, f32r(h.score * boost)))
+        .collect();
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(Some(hits))
+}
+
 pub fn root_top_k(
     idx: &Index,
     query: &Map<String, Value>,

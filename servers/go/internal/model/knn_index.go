@@ -4,8 +4,10 @@ import (
 	"container/heap"
 	"math"
 	"math/bits"
+	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 
 	"slopensearch/internal/jsonv"
@@ -28,9 +30,12 @@ type KnnVectorIndex struct {
 	Field    string
 	Space    string
 	Dim      int
-	Data     []float32 // flat len(DocIDs) * Dim
+	Data     []float32 // flat len(DocIDs) * Dim (nil when SQ8 quantized)
+	SqData   []uint8   // flat len(DocIDs) * Dim (1 byte/dim when SQ8 quantized)
+	SqMin    []float32 // per-dim min for SQ8
+	SqScale  []float32 // per-dim (max-min)/255 for SQ8
 	NormSq   []float64 // precomputed squared L2 norm per slot (used for cosinesimil)
-	DocIDs   []string  // in Index.Order order
+	DocIDs   []string  // in Index.Order + visible segment order
 	IDToSlot map[string]int
 
 	hnsw *hnswGraph
@@ -48,6 +53,7 @@ type knnIndexCache struct {
 	dvGen      uint64
 	refreshGen uint64
 	pendingLen int
+	segLive    int
 	entries    map[knnCacheKey]*KnnVectorIndex
 }
 
@@ -65,12 +71,17 @@ func (idx *Index) KnnVectorIndex(field, space string, m, efConstruction int) *Kn
 	dvGen := idx.DVGen
 	rGen := idx.refreshGen
 	pLen := len(idx.Pending)
+	segLive := 0
+	if idx.Segments != nil {
+		segLive = idx.Segments.VisibleLiveCount()
+	}
 
 	idx.knnIndex.mu.RLock()
 	if idx.knnIndex.entries != nil &&
 		idx.knnIndex.dvGen == dvGen &&
 		idx.knnIndex.refreshGen == rGen &&
-		idx.knnIndex.pendingLen == pLen {
+		idx.knnIndex.pendingLen == pLen &&
+		idx.knnIndex.segLive == segLive {
 		if vi, ok := idx.knnIndex.entries[key]; ok {
 			idx.knnIndex.mu.RUnlock()
 			return vi
@@ -84,11 +95,13 @@ func (idx *Index) KnnVectorIndex(field, space string, m, efConstruction int) *Kn
 	if idx.knnIndex.entries == nil ||
 		idx.knnIndex.dvGen != dvGen ||
 		idx.knnIndex.refreshGen != rGen ||
-		idx.knnIndex.pendingLen != pLen {
+		idx.knnIndex.pendingLen != pLen ||
+		idx.knnIndex.segLive != segLive {
 		idx.knnIndex.entries = make(map[knnCacheKey]*KnnVectorIndex)
 		idx.knnIndex.dvGen = dvGen
 		idx.knnIndex.refreshGen = rGen
 		idx.knnIndex.pendingLen = pLen
+		idx.knnIndex.segLive = segLive
 	}
 	idx.knnIndex.entries[key] = vi
 	idx.knnIndex.mu.Unlock()
@@ -193,11 +206,159 @@ func buildKnnVectorIndex(idx *Index, field, space string, m, efConstruction int)
 			vi.NormSq = append(vi.NormSq, normSq)
 		}
 	}
+	// Also load live vectors from immutable disk-backed segments!
+	if idx.Segments != nil && !idx.Segments.IsEmpty() {
+		parts := strings.Split(field, ".")
+		for _, seg := range idx.Segments.VisibleSegments() {
+			nDocs := seg.Header.NumDocs
+			for d := uint32(0); d < nDocs; d++ {
+				if !seg.Live.IsLive(d) {
+					continue
+				}
+				id, err := seg.ReadID(d)
+				if err != nil || id == "" {
+					continue
+				}
+				if _, dup := vi.IDToSlot[id]; dup {
+					continue
+				}
+				raw, err := seg.ReadSourceBytes(d)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				var doc map[string]any
+				if jsonv.Unmarshal(raw, &doc) != nil || doc == nil {
+					continue
+				}
+				var cur any = doc
+				for _, p := range parts {
+					m, ok := cur.(map[string]any)
+					if !ok {
+						cur = nil
+						break
+					}
+					cur = m[p]
+				}
+				arr, ok := cur.([]any)
+				if !ok || len(arr) == 0 {
+					continue
+				}
+				if vi.Dim == 0 {
+					vi.Dim = len(arr)
+				}
+				if len(arr) != vi.Dim {
+					continue
+				}
+				scratch = scratch[:0]
+				valid := true
+				var normSq float64
+				for _, e := range arr {
+					f, ok := jsonv.ToFloat(e)
+					if !ok {
+						valid = false
+						break
+					}
+					f32 := float32(f)
+					scratch = append(scratch, f32)
+					if space == "cosinesimil" {
+						df := float64(f32)
+						normSq += df * df
+					}
+				}
+				if !valid {
+					continue
+				}
+				slot := len(vi.DocIDs)
+				vi.IDToSlot[id] = slot
+				vi.DocIDs = append(vi.DocIDs, id)
+				vi.Data = append(vi.Data, scratch...)
+				if space == "cosinesimil" {
+					vi.NormSq = append(vi.NormSq, normSq)
+				}
+			}
+		}
+	}
+	if knnShouldQuantizeSQ8(len(vi.DocIDs), vi.Dim, space) {
+		vi.quantizeSQ8()
+	}
 	if len(vi.DocIDs) > hnswBuildThreshold && vi.Dim > 0 {
 		vi.hnsw = buildHNSW(vi, m, efConstruction)
 	}
 	return vi
 }
+
+func knnShouldQuantizeSQ8(n, dim int, space string) bool {
+	if n == 0 || dim == 0 || space == "hamming" {
+		return false
+	}
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("SLOP_KNN_QUANTIZATION")))
+	if env == "sq8" {
+		return true
+	}
+	if env == "none" {
+		return false
+	}
+	return uint64(n)*uint64(dim)*4 > 64<<20
+}
+
+func (vi *KnnVectorIndex) quantizeSQ8() {
+	n := len(vi.DocIDs)
+	dim := vi.Dim
+	if n == 0 || dim == 0 || len(vi.Data) != n*dim {
+		return
+	}
+	mins := make([]float32, dim)
+	maxs := make([]float32, dim)
+	for d := 0; d < dim; d++ {
+		mins[d] = vi.Data[d]
+		maxs[d] = vi.Data[d]
+	}
+	for slot := 1; slot < n; slot++ {
+		base := slot * dim
+		for d := 0; d < dim; d++ {
+			v := vi.Data[base+d]
+			if v < mins[d] {
+				mins[d] = v
+			}
+			if v > maxs[d] {
+				maxs[d] = v
+			}
+		}
+	}
+	scales := make([]float32, dim)
+	invScales := make([]float32, dim)
+	for d := 0; d < dim; d++ {
+		rng := maxs[d] - mins[d]
+		if rng > 0 {
+			scales[d] = rng / 255.0
+			invScales[d] = 255.0 / rng
+		}
+	}
+	sq := make([]uint8, n*dim)
+	for slot := 0; slot < n; slot++ {
+		base := slot * dim
+		for d := 0; d < dim; d++ {
+			if invScales[d] == 0 {
+				sq[base+d] = 0
+				continue
+			}
+			q := int(math.Round(float64((vi.Data[base+d] - mins[d]) * invScales[d])))
+			if q < 0 {
+				q = 0
+			} else if q > 255 {
+				q = 255
+			}
+			sq[base+d] = uint8(q)
+		}
+	}
+	vi.SqMin = mins
+	vi.SqScale = scales
+	vi.SqData = sq
+	vi.Data = nil
+}
+
+// HasSQ8 reports whether vectors are stored in 1-byte/dim SQ8 quantized form.
+func (vi *KnnVectorIndex) HasSQ8() bool { return len(vi.SqData) > 0 }
 
 // Len returns the number of indexed vectors.
 func (vi *KnnVectorIndex) Len() int { return len(vi.DocIDs) }
@@ -215,6 +376,9 @@ func (vi *KnnVectorIndex) VectorAt(slot int) []float32 {
 // query vector and the compact float32 vector at slot. qNormSq is the squared
 // L2 norm of q (only used for cosinesimil).
 func (vi *KnnVectorIndex) DistanceAndScore(q []float64, qNormSq float64, slot int) (float64, float64) {
+	if len(vi.SqData) > 0 {
+		return vi.distanceAndScoreSQ8(q, qNormSq, slot)
+	}
 	v := vi.VectorAt(slot)
 	switch vi.Space {
 	case "cosinesimil":
@@ -283,7 +447,115 @@ func (vi *KnnVectorIndex) DistanceAndScore(q []float64, qNormSq float64, slot in
 	}
 }
 
+func (vi *KnnVectorIndex) distanceAndScoreSQ8(q []float64, qNormSq float64, slot int) (float64, float64) {
+	off := slot * vi.Dim
+	v := vi.SqData[off : off+vi.Dim]
+	mins := vi.SqMin
+	scales := vi.SqScale
+	switch vi.Space {
+	case "cosinesimil":
+		var dot float64
+		for i, b := range v {
+			fv := float64(mins[i]) + float64(scales[i])*float64(b)
+			dot += q[i] * fv
+		}
+		cos := 0.0
+		nbSq := vi.NormSq[slot]
+		if qNormSq > 0 && nbSq > 0 {
+			cos = dot / math.Sqrt(qNormSq*nbSq)
+		}
+		return 1 - cos, float64(float32((1 + cos) / 2))
+	case "innerproduct":
+		var ip float64
+		for i, b := range v {
+			fv := float64(mins[i]) + float64(scales[i])*float64(b)
+			ip += q[i] * fv
+		}
+		if ip >= 0 {
+			return -ip, float64(float32(1 + ip))
+		}
+		return -ip, float64(float32(1 / (1 - ip)))
+	case "l1":
+		var s float64
+		for i, b := range v {
+			fv := float64(mins[i]) + float64(scales[i])*float64(b)
+			s += math.Abs(q[i] - fv)
+		}
+		return s, float64(float32(1 / (1 + s)))
+	case "linf":
+		var s float64
+		for i, b := range v {
+			fv := float64(mins[i]) + float64(scales[i])*float64(b)
+			if diff := math.Abs(q[i] - fv); diff > s {
+				s = diff
+			}
+		}
+		return s, float64(float32(1 / (1 + s)))
+	default:
+		var s float64
+		for i, b := range v {
+			fv := float64(mins[i]) + float64(scales[i])*float64(b)
+			diff := q[i] - fv
+			s += diff * diff
+		}
+		return s, float64(float32(1 / (1 + s)))
+	}
+}
+
+func (vi *KnnVectorIndex) distSlotsSQ8(a, b int) float64 {
+	va := vi.SqData[a*vi.Dim : (a+1)*vi.Dim]
+	vb := vi.SqData[b*vi.Dim : (b+1)*vi.Dim]
+	mins := vi.SqMin
+	scales := vi.SqScale
+	switch vi.Space {
+	case "cosinesimil":
+		var dot float64
+		for i := range va {
+			fa := float64(mins[i]) + float64(scales[i])*float64(va[i])
+			fb := float64(mins[i]) + float64(scales[i])*float64(vb[i])
+			dot += fa * fb
+		}
+		na, nb := vi.NormSq[a], vi.NormSq[b]
+		if na > 0 && nb > 0 {
+			return 1 - dot/math.Sqrt(na*nb)
+		}
+		return 1
+	case "innerproduct":
+		var ip float64
+		for i := range va {
+			fa := float64(mins[i]) + float64(scales[i])*float64(va[i])
+			fb := float64(mins[i]) + float64(scales[i])*float64(vb[i])
+			ip += fa * fb
+		}
+		return -ip
+	case "l1":
+		var s float64
+		for i := range va {
+			s += math.Abs(float64(int(va[i])-int(vb[i])) * float64(scales[i]))
+		}
+		return s
+	case "linf":
+		var s float64
+		for i := range va {
+			if diff := math.Abs(float64(int(va[i])-int(vb[i])) * float64(scales[i])); diff > s {
+				s = diff
+			}
+		}
+		return s
+	default:
+		var s float64
+		for i := range va {
+			diff := float64(int(va[i])-int(vb[i])) * float64(scales[i])
+			s += diff * diff
+		}
+		return s
+	}
+}
+
 func (vi *KnnVectorIndex) distSlots(a, b int) float64 {
+	if len(vi.SqData) > 0 {
+		return vi.distSlotsSQ8(a, b)
+	}
 	va := vi.VectorAt(a)
 	vb := vi.VectorAt(b)
 	switch vi.Space {
@@ -383,7 +655,7 @@ func (vi *KnnVectorIndex) SearchTopKCandidates(q []float64, k int, candidates fu
 	qn := queryNormSq(vi.Space, q)
 	var h worstScoreHeap
 	var qf32 []float32
-	isL2 := vi.Space == "" || vi.Space == "l2"
+	isL2 := (vi.Space == "" || vi.Space == "l2") && len(vi.SqData) == 0
 	dim := vi.Dim
 	data := vi.Data
 	candidates(func(slot int) {
@@ -445,7 +717,7 @@ func (vi *KnnVectorIndex) exactScanTopK(q []float64, qn float64, k int) []KnnHit
 	for i, x := range q {
 		qf32[i] = float32(x)
 	}
-	isL2 := vi.Space == "" || vi.Space == "l2"
+	isL2 := (vi.Space == "" || vi.Space == "l2") && len(vi.SqData) == 0
 	dim := vi.Dim
 	data := vi.Data
 	workers := runtime.GOMAXPROCS(0)

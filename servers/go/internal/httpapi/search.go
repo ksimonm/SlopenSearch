@@ -433,7 +433,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		urlQuery.Get("scroll") == "" && urlQuery.Get("typed_keys") == "" &&
 		urlQuery.Get("q") == "" && urlQuery.Get("sort") == "" {
 		idx := indices[0]
-		if !idx.Segments.IsEmpty() && len(idx.Docs) == 0 && searchAliasFilter(idx, name) == nil {
+		if !idx.Segments.IsEmpty() && len(idx.Docs) == len(idx.Pending) && searchAliasFilter(idx, name) == nil {
 			fromVal, sizeVal := 0, 10
 			if f, ok := jsonv.ToFloat(body["from"]); ok {
 				fromVal = int(f)
