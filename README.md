@@ -5,44 +5,43 @@
   </picture>
 </p>
 
-<p align="center"><b>An experimental, OpenSearch 3.10–compatible search server.</b><br>
-Same REST API, same responses, same errors — faster and leaner, in a single small binary with no JVM.</p>
+<p align="center"><b>A fast, lightweight, OpenSearch 3.10–compatible search engine in a single native binary — no JVM.</b><br>
+Same REST API, same responses, same errors — 10–50× lower memory, 100 ms cold start, drop-in for existing OpenSearch clients and Dashboards.</p>
 
 ---
 
-> [!NOTE]
-> SlopenSearch is under active development and not production-ready yet. See the
-> [single-node deployment guide](docs/single-node.md) for HTTPS, authentication and crash recovery,
-> and [ROADMAP.md](ROADMAP.md) for remaining work.
+> [!TIP]
+> **Readiness:** SlopenSearch is ready for **CI, local development, staging, and single-region / edge / small-to-medium production** workloads (application search, RAG/hybrid vector search, centralized logs, telemetry).
+> For massive multi-TB / petabyte distributed clusters, continue using upstream OpenSearch. See [docs/single-node.md](docs/single-node.md) and [ROADMAP.md](ROADMAP.md).
 
-SlopenSearch speaks the **OpenSearch 3.10 REST API** closely enough that existing clients do not
-notice the difference. It ships two independent implementations — **Go** and **Rust** — verified
-against the same black-box compatibility suite and benchmarked against OpenSearch 3.10.1.
+SlopenSearch speaks the **OpenSearch 3.10 REST API** closely enough that existing clients, SDKs,
+and OpenSearch Dashboards work out of the box. It ships two independent native engines — **Go** and
+**Rust** — verified against the same black-box compatibility suite and benchmarked against
+OpenSearch 3.10.1 (Lucene 10.6.0).
 
-- **Compatibility first.** ~8,300 black-box REST tests verified against OpenSearch 3.10.1 (Lucene
-  10.6.0) pin down status codes, error types, response shapes, Painless/expression semantics,
-  Hybrid Search (BM25 + k-NN with RRF & normalization pipelines), `/_snapshot` (`fs` and S3-compatible
-  AWS SigV4 backup/restore), ISM lifecycle policies (`/_plugins/_ism`), SQL & PPL (`/_plugins/_sql`,
-  `/_plugins/_ppl`), and Prometheus `/_metrics`.
-- **Faster than OpenSearch.** Both binaries run without a JVM, start in ~100 ms, use a fraction of
-  the memory, and outperform OpenSearch 3.10.1 across indexing, search, aggregations, sorting,
-  scripting, and k-NN.
-- **Ready to deploy.** Includes a multi-node [Helm chart](charts/slopensearch/Chart.yaml) with
-  Prometheus `ServiceMonitor`, a 1-command [Fluent Bit → SlopenSearch → Grafana stack](examples/logging-stack/docker-compose.yaml),
-  and a [Hybrid Search RAG demo](examples/rag-hybrid-search/demo.py).
+- **High OpenSearch 3.10 parity.** 8,600+ black-box REST, crash-recovery, multi-node, cross-DC,
+  WAN, and security tests pin down status codes, error types, response shapes, Painless/expression
+  semantics, and Lucene 10.6.0 analysis behavior.
+- **Enterprise features built in (zero plugins required):**
+  - **Hybrid Search & Vectors:** BM25 + HNSW k-NN + `phase_results_processors` (`normalization-processor`, RRF `score-ranker-processor`).
+  - **Security & Auth:** Native TLS/mTLS, PBKDF2 Basic Auth, HS256 **JWT/OIDC** Bearer auth, persistent **RBAC API** (`/_plugins/_security/api/roles|rolesmapping|internalusers`), and CORS.
+  - **Operations & Observability:** **Alerting** (`/_plugins/_alerting/monitors` with webhook actions), **ISM** (`/_plugins/_ism`), **SQL & PPL** (`/_plugins/_sql`, `/_plugins/_ppl`), **Snapshots** (`/_snapshot` `fs` & S3-compatible AWS SigV4), Prometheus `/_metrics`, and **OpenSearch Dashboards** support ([Compose stack](examples/dashboards/docker-compose.yml)).
+  - **Multi-Node & Cross-DC:** Zone awareness, forced awareness, decommission, Cross-Cluster Search (CCS), **Cross-Cluster Replication (CCR)** (`/_plugins/_replication/*`), and built-in cross-DC WAN latency simulation.
+- **Drop-in configuration & packaging:** Prebuilt binaries for **Linux, macOS, and Windows** (Go & Rust), ~26 MB Docker images (`ghcr.io/ksimonm/slopensearch`), zero-config startup (`./slopensearch`), optional `opensearch.yml` (`--config` / `OPENSEARCH_PATH_CONF` / `-Ekey=value`), [Helm chart](charts/slopensearch/Chart.yaml), [Fluent Bit + Grafana logging stack](examples/logging-stack/docker-compose.yaml), and [RAG demo](examples/rag-hybrid-search/demo.py).
 
 ## Status
 
-Verified on 2026-12-26 against OpenSearch 3.10.1 (Lucene 10.6.0):
+Verified against OpenSearch 3.10.1 (Lucene 10.6.0) on both Go and Rust (including throttled 25% CPU CI stress tests):
 
 | Test suite | Go | Rust |
 |---|---:|---:|
-| Single-node REST, 4 parallel workers | 8,300 passed | 8,300 passed |
-| Crash recovery with `SIGKILL` (`test_95`) | 31 passed | 31 passed |
+| Single-node REST, 4 parallel workers | 8,303 passed | 8,303 passed |
+| Crash recovery with `SIGKILL` (`test_95`, incl. ISM/RBAC/Alerting) | 32 passed | 32 passed |
 | Multi-node cluster & shard routing (`test_96`) | 148 passed | 148 passed |
 | Cross-DC & Cross-Cluster Search (`test_97`) | 147 passed | 147 passed |
-| Server config, TLS, auth & storage faults (`test_98`) | 10 passed | 10 passed |
-| OpenSearch Dashboards 3.9.0 UI & API E2E ([spec](docs/dashboards-compatibility.md)) | 100 / 100 passed | 100 / 100 passed |
+| TLS, Basic Auth, memory breaker & storage faults (`test_98`) | 10 passed | 10 passed |
+| WAN cross-DC latency, CCR, JWT/OIDC, CORS & `opensearch.yml` (`test_99`) | 6 passed | 6 passed |
+| OpenSearch Dashboards UI & API E2E ([spec](docs/dashboards-compatibility.md)) | 100 / 100 passed | 100 / 100 passed |
 
 ### Disk-backed aggregations at 1,000,000 docs (256 MiB limit, NVMe)
 
@@ -192,64 +191,46 @@ Full benchmark methodology, reproduction commands and historical runs live in
 [bench/README.md](bench/README.md) and [`bench/history.jsonl`](bench/history.jsonl).
 Architecture notes: [docs/engine-design.md](docs/engine-design.md).
 
-### Rust indexed queries and sorted pagination
-
-On 2026-12-18, a single HTTP client alternated requests between Rust release builds `ce3f84a`
-and `2ce5dfe` on an Intel Core i7-11850H with four pinned CPUs per server. Both builds indexed
-the same 50,000 synthetic documents. Each query requested 10 hits and exact totals with source
-retrieval and request caching disabled. Both builds returned identical `hits` objects across all
-72 query variants.
-
-| Workload | Baseline p50 (ms) | Optimized p50 (ms) | Latency reduction |
-|---|---:|---:|---:|
-| `match` on a frequent term | 1.319 | 1.039 | 21.2% |
-| `multi_match` across title and body | 0.626 | 0.509 | 18.8% |
-| Tag `term` and date `range` filters | 0.852 | 0.546 | 36.0% |
-| Standalone date `range` | 6.093 | 0.763 | 87.5% |
-| Ascending `seq` sort with `from: 5000` and `track_scores: true` | 19.176 | 1.456 | 92.4% |
-| Ascending `seq` sort with `search_after: [7000]` and `track_scores: true` | 45.186 | 1.305 | 97.1% |
-
-The optimized build passed all 17 Rust unit tests. Both builds passed 7,226 single-node REST
-tests and reproduced the same five failures in numeric `term` queries and required bulk routing.
-
 ## Quick start
 
-With Docker:
+### 1. Prebuilt native binary (Linux, macOS, Windows)
+
+Download a binary from [GitHub Releases](https://github.com/ksimonm/SlopenSearch/releases) and run it with zero configuration:
 
 ```bash
-make go-up                 # Go server on http://localhost:9291
-curl localhost:9291
-make go-test               # run the compatibility suite against Go
-make down
+# Starts on http://127.0.0.1:9200 with durable storage in ./data
+./slopensearch
+
+# Custom data dir, host, port, or OpenSearch-style -E flags:
+./slopensearch --host 0.0.0.0 --port 9200 --data-dir /var/lib/slopensearch
+./slopensearch --config /etc/opensearch/opensearch.yml -Enode.name=node-1
 ```
 
-Or run natively without Docker:
+### 2. Docker (published images)
+
+```bash
+# Rust engine (~26 MB, starts in ~100 ms, no JVM)
+docker run --rm -p 9200:9200 ghcr.io/ksimonm/slopensearch:rust
+
+# Go engine
+docker run --rm -p 9200:9200 ghcr.io/ksimonm/slopensearch:go
+
+# With OpenSearch Dashboards UI on http://localhost:5601
+docker compose -f examples/dashboards/docker-compose.yml up
+```
+
+### 3. Local development
 
 ```bash
 make go-dev                # Go server on http://127.0.0.1:9200
 make rust-dev              # Rust server on http://127.0.0.1:9200
-```
-
-Same targets exist for Rust (`make rust-up`, `make rust-test`) and the reference OpenSearch
-(`make ref-up`, `:9290`). Run `make help` for the full list.
-
-## Try It on Your Workload (Help Us Find Gaps)
-
-The fastest way to help this project is to point your existing OpenSearch/Elasticsearch test suite,
-client, or Dashboards at SlopenSearch and see what breaks:
-
-```bash
-# Build & run a ~26 MB container on port 9200 (no JVM, starts in ~100 ms)
-docker build -t slopensearch .
-docker run --rm -p 9200:9200 -e SLOP_IN_MEMORY=true slopensearch
-
-# Or build the Rust server image:
-docker build --target rust -t slopensearch:rust .
+make go-test               # run compatibility suite against Go
+make rust-test             # run compatibility suite against Rust
 ```
 
 If any query, mapping, aggregation, or client call behaves differently from OpenSearch 3.10:
 [open a Compatibility Gap issue](https://github.com/ksimonm/SlopenSearch/issues/new?template=compatibility.yml)
-with the failing `curl` (or query JSON). Every confirmed mismatch gets added to the black-box
+with the failing `curl` (or query JSON). Every confirmed mismatch is added to the black-box
 regression suite and fixed in both Go and Rust.
 
 ## Developing & Testing

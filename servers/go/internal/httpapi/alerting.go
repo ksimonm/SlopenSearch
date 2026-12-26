@@ -16,29 +16,17 @@ import (
 	"slopensearch/internal/jsonv"
 )
 
-type alertMonitorRecord struct {
-	ID      string
-	Version int64
-	Monitor map[string]any
-}
-
-type alertRecord struct {
-	ID                   string
-	MonitorID            string
-	MonitorName          string
-	TriggerID            string
-	TriggerName          string
-	State                string // "ACTIVE", "ACKNOWLEDGED", "COMPLETED"
-	Severity             string
-	StartTime            int64
-	LastNotificationTime int64
-	AcknowledgedTime     *int64
-}
-
 func randomHexID() string {
 	var b [10]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+func recInt64(m map[string]any, key string) int64 {
+	if v, ok := jsonv.ToFloat(m[key]); ok {
+		return int64(v)
+	}
+	return 0
 }
 
 func (s *Server) handleAlerting(w http.ResponseWriter, r *http.Request, segs []string) {
@@ -129,10 +117,15 @@ func (s *Server) alertCreateMonitor(w http.ResponseWriter, r *http.Request) {
 	id := randomHexID()
 
 	s.mu.Lock()
-	if s.alertMonitors == nil {
-		s.alertMonitors = map[string]*alertMonitorRecord{}
+	if s.AlertMonitors == nil {
+		s.AlertMonitors = map[string]map[string]any{}
 	}
-	s.alertMonitors[id] = &alertMonitorRecord{ID: id, Version: 1, Monitor: mon}
+	s.AlertMonitors[id] = map[string]any{
+		"_id":      id,
+		"_version": int64(1),
+		"monitor":  mon,
+	}
+	s.StateVersion++
 	s.mu.Unlock()
 
 	writeJSON(w, 201, map[string]any{
@@ -146,15 +139,17 @@ func (s *Server) alertCreateMonitor(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) alertGetMonitor(w http.ResponseWriter, id string) {
 	s.mu.RLock()
-	rec := s.alertMonitors[id]
+	rec := s.AlertMonitors[id]
 	var out map[string]any
 	if rec != nil {
+		ver := recInt64(rec, "_version")
+		mon, _ := rec["monitor"].(map[string]any)
 		out = map[string]any{
-			"_id":           rec.ID,
-			"_version":      rec.Version,
-			"_seq_no":       rec.Version - 1,
+			"_id":           id,
+			"_version":      ver,
+			"_seq_no":       ver - 1,
 			"_primary_term": int64(1),
-			"monitor":       deepCopyMap(rec.Monitor),
+			"monitor":       deepCopyMap(mon),
 		}
 	}
 	s.mu.RUnlock()
@@ -178,7 +173,7 @@ func (s *Server) alertUpdateMonitor(w http.ResponseWriter, r *http.Request, id s
 	mon := deepCopyMap(body)
 	mon["last_update_time"] = time.Now().UnixMilli()
 	s.mu.Lock()
-	rec := s.alertMonitors[id]
+	rec := s.AlertMonitors[id]
 	if rec == nil {
 		s.mu.Unlock()
 		writeError(w, &apierr.Error{
@@ -188,9 +183,10 @@ func (s *Server) alertUpdateMonitor(w http.ResponseWriter, r *http.Request, id s
 		})
 		return
 	}
-	rec.Version++
-	rec.Monitor = mon
-	ver := rec.Version
+	ver := recInt64(rec, "_version") + 1
+	rec["_version"] = ver
+	rec["monitor"] = mon
+	s.StateVersion++
 	s.mu.Unlock()
 
 	writeJSON(w, 200, map[string]any{
@@ -204,7 +200,7 @@ func (s *Server) alertUpdateMonitor(w http.ResponseWriter, r *http.Request, id s
 
 func (s *Server) alertDeleteMonitor(w http.ResponseWriter, id string) {
 	s.mu.Lock()
-	rec := s.alertMonitors[id]
+	rec := s.AlertMonitors[id]
 	if rec == nil {
 		s.mu.Unlock()
 		writeError(w, &apierr.Error{
@@ -214,8 +210,9 @@ func (s *Server) alertDeleteMonitor(w http.ResponseWriter, id string) {
 		})
 		return
 	}
-	ver := rec.Version + 1
-	delete(s.alertMonitors, id)
+	ver := recInt64(rec, "_version") + 1
+	delete(s.AlertMonitors, id)
+	s.StateVersion++
 	s.mu.Unlock()
 
 	writeJSON(w, 200, map[string]any{
@@ -229,21 +226,23 @@ func (s *Server) alertDeleteMonitor(w http.ResponseWriter, id string) {
 
 func (s *Server) alertSearchMonitors(w http.ResponseWriter) {
 	s.mu.RLock()
-	ids := make([]string, 0, len(s.alertMonitors))
-	for id := range s.alertMonitors {
+	ids := make([]string, 0, len(s.AlertMonitors))
+	for id := range s.AlertMonitors {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	hits := make([]any, 0, len(ids))
 	for _, id := range ids {
-		rec := s.alertMonitors[id]
+		rec := s.AlertMonitors[id]
+		ver := recInt64(rec, "_version")
+		mon, _ := rec["monitor"].(map[string]any)
 		hits = append(hits, map[string]any{
 			"_index":        ".opendistro-alerting-config",
-			"_id":           rec.ID,
-			"_version":      rec.Version,
-			"_seq_no":       rec.Version - 1,
+			"_id":           id,
+			"_version":      ver,
+			"_seq_no":       ver - 1,
 			"_primary_term": int64(1),
-			"_source":       deepCopyMap(rec.Monitor),
+			"_source":       deepCopyMap(mon),
 		})
 	}
 	s.mu.RUnlock()
@@ -265,8 +264,6 @@ func evalAlertCondition(source string, totalHits float64) bool {
 	if s == "false" {
 		return false
 	}
-	// Support common OpenSearch Alerting condition forms:
-	// "ctx.results[0].hits.total.value > 0" (and >=, <, <=, ==, !=).
 	ops := []string{">=", "<=", "==", "!=", ">", "<"}
 	for _, op := range ops {
 		if idx := strings.Index(s, op); idx >= 0 {
@@ -298,10 +295,12 @@ func evalAlertCondition(source string, totalHits float64) bool {
 func (s *Server) alertExecuteMonitor(w http.ResponseWriter, r *http.Request, id string) {
 	dryrun := strings.EqualFold(r.URL.Query().Get("dryrun"), "true")
 	s.mu.RLock()
-	rec := s.alertMonitors[id]
+	rec := s.AlertMonitors[id]
 	var mon map[string]any
 	if rec != nil {
-		mon = deepCopyMap(rec.Monitor)
+		if m, ok := rec["monitor"].(map[string]any); ok {
+			mon = deepCopyMap(m)
+		}
 	}
 	s.mu.RUnlock()
 	if mon == nil {
@@ -316,7 +315,6 @@ func (s *Server) alertExecuteMonitor(w http.ResponseWriter, r *http.Request, id 
 	now := time.Now().UnixMilli()
 	monName, _ := mon["name"].(string)
 
-	// Run monitor search input(s) against local indices.
 	inputResults := []any{}
 	var firstTotal float64
 	if inputs, ok := mon["inputs"].([]any); ok {
@@ -387,23 +385,24 @@ func (s *Server) alertExecuteMonitor(w http.ResponseWriter, r *http.Request, id 
 			if triggered && !dryrun {
 				alertID := randomHexID()
 				s.mu.Lock()
-				if s.alertHistory == nil {
-					s.alertHistory = map[string]*alertRecord{}
+				if s.AlertHistory == nil {
+					s.AlertHistory = map[string]map[string]any{}
 				}
-				s.alertHistory[alertID] = &alertRecord{
-					ID:                   alertID,
-					MonitorID:            id,
-					MonitorName:          monName,
-					TriggerID:            trID,
-					TriggerName:          trName,
-					State:                "ACTIVE",
-					Severity:             severity,
-					StartTime:            now,
-					LastNotificationTime: now,
+				s.AlertHistory[alertID] = map[string]any{
+					"id":                     alertID,
+					"monitor_id":             id,
+					"monitor_name":           monName,
+					"trigger_id":             trID,
+					"trigger_name":           trName,
+					"state":                  "ACTIVE",
+					"severity":               severity,
+					"start_time":             now,
+					"last_notification_time": now,
+					"acknowledged_time":      nil,
 				}
+				s.StateVersion++
 				s.mu.Unlock()
 
-				// Fire optional webhook action(s) best-effort.
 				if actions, ok := tr["actions"].([]any); ok {
 					for ai, rawAct := range actions {
 						act, _ := rawAct.(map[string]any)
@@ -465,32 +464,21 @@ func (s *Server) alertListAlerts(w http.ResponseWriter, r *http.Request) {
 	filterMon := r.URL.Query().Get("monitor_id")
 	filterState := strings.ToUpper(r.URL.Query().Get("state"))
 	s.mu.RLock()
-	ids := make([]string, 0, len(s.alertHistory))
-	for id := range s.alertHistory {
+	ids := make([]string, 0, len(s.AlertHistory))
+	for id := range s.AlertHistory {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	alerts := make([]any, 0, len(ids))
 	for _, id := range ids {
-		a := s.alertHistory[id]
-		if filterMon != "" && a.MonitorID != filterMon {
+		a := s.AlertHistory[id]
+		if filterMon != "" && a["monitor_id"] != filterMon {
 			continue
 		}
-		if filterState != "" && a.State != filterState {
+		if filterState != "" && a["state"] != filterState {
 			continue
 		}
-		alerts = append(alerts, map[string]any{
-			"id":                     a.ID,
-			"monitor_id":             a.MonitorID,
-			"monitor_name":           a.MonitorName,
-			"trigger_id":             a.TriggerID,
-			"trigger_name":           a.TriggerName,
-			"state":                  a.State,
-			"severity":               a.Severity,
-			"start_time":             a.StartTime,
-			"last_notification_time": a.LastNotificationTime,
-			"acknowledged_time":      a.AcknowledgedTime,
-		})
+		alerts = append(alerts, deepCopyMap(a))
 	}
 	s.mu.RUnlock()
 	writeJSON(w, 200, map[string]any{
@@ -513,18 +501,18 @@ func (s *Server) alertAcknowledge(w http.ResponseWriter, r *http.Request, monito
 	s.mu.Lock()
 	for _, rawID := range rawAlerts {
 		aid, _ := rawID.(string)
-		a := s.alertHistory[aid]
-		if a == nil || a.MonitorID != monitorID {
+		a := s.AlertHistory[aid]
+		if a == nil || a["monitor_id"] != monitorID {
 			failed = append(failed, map[string]any{"id": aid, "reason": "alert not found"})
 			continue
 		}
-		a.State = "ACKNOWLEDGED"
-		t := now
-		a.AcknowledgedTime = &t
+		a["state"] = "ACKNOWLEDGED"
+		a["acknowledged_time"] = now
+		s.StateVersion++
 		acked = append(acked, map[string]any{
-			"id":                a.ID,
-			"monitor_id":        a.MonitorID,
-			"state":             a.State,
+			"id":                aid,
+			"monitor_id":        monitorID,
+			"state":             "ACKNOWLEDGED",
 			"acknowledged_time": now,
 		})
 	}

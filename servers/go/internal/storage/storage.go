@@ -537,6 +537,14 @@ func encodeGlobal(s *model.State) []byte {
 		b.str(ds.TimestampField)
 		b.str(ds.Template)
 	}
+	b.bytes(encodeNamedMaps(s.SnapshotRepos))
+	b.bytes(encodeNamedMaps(s.IsmPolicies))
+	b.bytes(encodeNamedMaps(s.IsmManaged))
+	b.bytes(encodeNamedMaps(s.SecRoles))
+	b.bytes(encodeNamedMaps(s.SecRoleMappings))
+	b.bytes(encodeNamedMaps(s.SecUsers))
+	b.bytes(encodeNamedMaps(s.AlertMonitors))
+	b.bytes(encodeNamedMaps(s.AlertHistory))
 	return b.b
 }
 
@@ -560,6 +568,25 @@ func decodeGlobal(s *model.State, data []byte) error {
 		ds.TimestampField = r.str()
 		ds.Template = r.str()
 		s.DataStreams[key] = ds
+	}
+	if r.pos < len(r.b) {
+		s.SnapshotRepos = decodeNamedMaps(r.bytes())
+		s.IsmPolicies = decodeNamedMaps(r.bytes())
+		s.IsmManaged = decodeNamedMaps(r.bytes())
+		s.SecRoles = decodeNamedMaps(r.bytes())
+		s.SecRoleMappings = decodeNamedMaps(r.bytes())
+		s.SecUsers = decodeNamedMaps(r.bytes())
+		s.AlertMonitors = decodeNamedMaps(r.bytes())
+		s.AlertHistory = decodeNamedMaps(r.bytes())
+	} else {
+		s.SnapshotRepos = map[string]map[string]any{}
+		s.IsmPolicies = map[string]map[string]any{}
+		s.IsmManaged = map[string]map[string]any{}
+		s.SecRoles = map[string]map[string]any{}
+		s.SecRoleMappings = map[string]map[string]any{}
+		s.SecUsers = map[string]map[string]any{}
+		s.AlertMonitors = map[string]map[string]any{}
+		s.AlertHistory = map[string]map[string]any{}
 	}
 	return r.err
 }

@@ -440,3 +440,52 @@ def test_ingest_pipeline_still_usable(client, restarted):
     r = client.put(f"/{MAIN}/_doc/piped2", json={"title": "x", "tag": "post"}, params={"pipeline": PIPELINE})
     assert r.status_code == 201, r.text
     assert client.get(f"/{MAIN}/_doc/piped2").json()["_source"]["ingested"] is True
+
+
+def test_enterprise_state_survives_restart(client, restarted):
+    ism_pol = "persist-ism-pol"
+    sec_role = "persist-sec-role"
+    sec_user = "persist-sec-user"
+    mon_id = None
+    try:
+        assert client.put(
+            f"/_plugins/_ism/policies/{ism_pol}",
+            json={"policy": {"description": "persist test", "default_state": "hot", "states": [{"name": "hot", "actions": [], "transitions": []}]}},
+        ).status_code in (200, 201)
+        assert client.put(
+            f"/_plugins/_security/api/roles/{sec_role}",
+            json={"description": "persisted role", "cluster_permissions": ["cluster_composite_ops_ro"]},
+        ).status_code in (200, 201)
+        assert client.put(
+            f"/_plugins/_security/api/internalusers/{sec_user}",
+            json={"password": "PersistPassword123!", "backend_roles": ["ops"]},
+        ).status_code in (200, 201)
+        mon_resp = client.post(
+            "/_plugins/_alerting/monitors",
+            json={
+                "name": "persist-monitor",
+                "inputs": [{"search": {"indices": [MAIN], "query": {"size": 0, "query": {"match_all": {}}}}}],
+                "triggers": [{"id": "t1", "name": "any-doc", "severity": "1", "condition": {"script": {"source": "ctx.results[0].hits.total.value > 0"}}}],
+            },
+        )
+        assert mon_resp.status_code == 201, mon_resp.text
+        mon_id = mon_resp.json()["_id"]
+        assert client.post(f"/_plugins/_alerting/monitors/{mon_id}/_execute").status_code == 200
+
+        pid = _node_pid(client)
+        _restart(client, MAIN)
+        assert _node_pid(client) != pid
+
+        assert client.get(f"/_plugins/_ism/policies/{ism_pol}").status_code == 200
+        assert client.get(f"/_plugins/_security/api/roles/{sec_role}").json()[sec_role]["description"] == "persisted role"
+        u_body = client.get(f"/_plugins/_security/api/internalusers/{sec_user}").json()[sec_user]
+        assert u_body["backend_roles"] == ["ops"] and "password" not in u_body
+        assert client.get(f"/_plugins/_alerting/monitors/{mon_id}").json()["monitor"]["name"] == "persist-monitor"
+        alerts = client.get("/_plugins/_alerting/monitors/alerts", params={"monitor_id": mon_id}).json()["alerts"]
+        assert len(alerts) == 1 and alerts[0]["state"] == "ACTIVE"
+    finally:
+        client.delete(f"/_plugins/_ism/policies/{ism_pol}")
+        client.delete(f"/_plugins/_security/api/roles/{sec_role}")
+        client.delete(f"/_plugins/_security/api/internalusers/{sec_user}")
+        if mon_id:
+            client.delete(f"/_plugins/_alerting/monitors/{mon_id}")

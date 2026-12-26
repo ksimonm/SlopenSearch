@@ -52,11 +52,6 @@ type Server struct {
 	decomStatus         string
 	decomReqID          string
 	ccrTasks            map[string]*ccrTask
-	secRoles            map[string]map[string]any
-	secRoleMappings     map[string]map[string]any
-	secUsers            map[string]map[string]any
-	alertMonitors       map[string]*alertMonitorRecord
-	alertHistory        map[string]*alertRecord
 	startTime           time.Time
 	httpRequestsTotal   atomic.Int64
 	searchRequestsTotal atomic.Int64

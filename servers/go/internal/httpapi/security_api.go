@@ -97,41 +97,43 @@ func (s *Server) handleSecurityAPI(w http.ResponseWriter, r *http.Request, segs 
 func (s *Server) securityMapLocked(kind string) map[string]map[string]any {
 	switch kind {
 	case "roles":
-		if s.secRoles == nil {
-			s.secRoles = map[string]map[string]any{
-				"all_access": {
-					"reserved":            true,
-					"hidden":              false,
-					"cluster_permissions": []string{"*"},
-					"index_permissions": []any{
-						map[string]any{"index_patterns": []string{"*"}, "allowed_actions": []string{"*"}},
-					},
-					"tenant_permissions": []any{
-						map[string]any{"tenant_patterns": []string{"*"}, "allowed_actions": []string{"kibana_all_write"}},
-					},
-					"static": true,
+		if s.SecRoles == nil {
+			s.SecRoles = map[string]map[string]any{}
+		}
+		if _, ok := s.SecRoles["all_access"]; !ok {
+			s.SecRoles["all_access"] = map[string]any{
+				"reserved":            true,
+				"hidden":              false,
+				"cluster_permissions": []any{"*"},
+				"index_permissions": []any{
+					map[string]any{"index_patterns": []any{"*"}, "allowed_actions": []any{"*"}},
 				},
+				"tenant_permissions": []any{
+					map[string]any{"tenant_patterns": []any{"*"}, "allowed_actions": []any{"kibana_all_write"}},
+				},
+				"static": true,
 			}
 		}
-		return s.secRoles
+		return s.SecRoles
 	case "rolesmapping":
-		if s.secRoleMappings == nil {
-			s.secRoleMappings = map[string]map[string]any{
-				"all_access": {
-					"reserved":      false,
-					"hidden":        false,
-					"backend_roles": []string{"admin"},
-					"hosts":         []string{},
-					"users":         []string{"admin"},
-				},
+		if s.SecRoleMappings == nil {
+			s.SecRoleMappings = map[string]map[string]any{}
+		}
+		if _, ok := s.SecRoleMappings["all_access"]; !ok {
+			s.SecRoleMappings["all_access"] = map[string]any{
+				"reserved":      false,
+				"hidden":        false,
+				"backend_roles": []any{"admin"},
+				"hosts":         []any{},
+				"users":         []any{"admin"},
 			}
 		}
-		return s.secRoleMappings
+		return s.SecRoleMappings
 	default:
-		if s.secUsers == nil {
-			s.secUsers = map[string]map[string]any{}
+		if s.SecUsers == nil {
+			s.SecUsers = map[string]map[string]any{}
 		}
-		return s.secUsers
+		return s.SecUsers
 	}
 }
 
@@ -202,6 +204,7 @@ func (s *Server) securityCRUD(w http.ResponseWriter, r *http.Request, segs []str
 		m := s.securityMapLocked(kind)
 		_, existed := m[id]
 		m[id] = rec
+		s.StateVersion++
 		s.mu.Unlock()
 		status := "CREATED"
 		code := 201
@@ -219,6 +222,7 @@ func (s *Server) securityCRUD(w http.ResponseWriter, r *http.Request, segs []str
 		_, existed := m[id]
 		if existed {
 			delete(m, id)
+			s.StateVersion++
 		}
 		s.mu.Unlock()
 		if !existed {

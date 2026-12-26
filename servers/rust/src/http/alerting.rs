@@ -6,20 +6,21 @@ use std::sync::Arc;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::errors::{err_response, json_response, ApiError};
 use crate::http::{dispatch, method_not_allowed, Req};
 use crate::model::{now_millis, Store};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlertMonitorRecord {
     pub id: String,
     pub version: i64,
     pub monitor: Map<String, Value>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlertRecord {
     pub id: String,
     pub monitor_id: String,
@@ -540,4 +541,23 @@ fn acknowledge_alerts(store: &mut Store, req: &Req, monitor_id: &str) -> Respons
             "failed": failed,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_condition_operators() {
+        assert!(eval_condition("ctx.results[0].hits.total.value > 0", 1.0));
+        assert!(!eval_condition("ctx.results[0].hits.total.value > 0", 0.0));
+        assert!(eval_condition("ctx.results[0].hits.total.value >= 3", 3.0));
+        assert!(!eval_condition("ctx.results[0].hits.total.value >= 3", 2.0));
+        assert!(eval_condition("ctx.results[0].hits.total.value < 5;", 4.0));
+        assert!(eval_condition("ctx.results[0].hits.total.value <= 5", 5.0));
+        assert!(eval_condition("ctx.results[0].hits.total.value == 2", 2.0));
+        assert!(!eval_condition("ctx.results[0].hits.total.value != 2", 2.0));
+        assert!(eval_condition("true", 0.0));
+        assert!(!eval_condition("false", 10.0));
+    }
 }

@@ -1,0 +1,31 @@
+services:
+  slopensearch:
+    image: ghcr.io/ksimonm/slopensearch:rust
+    # Or build locally:
+    # build:
+    #   context: ../..
+    #   target: rust
+    ports:
+      - "9200:9200"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "9200"
+      SLOP_DATA_DIR: "/data"
+      SLOP_CLUSTER_NAME: "slopensearch-dashboards"
+      SLOP_NODE_NAME: "slop-1"
+      SLOP_CORS_ALLOW_ORIGIN: "http://localhost:5601"
+    volumes:
+      - slop_data:/data
+
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:latest
+    ports:
+      - "5601:5601"
+    environment:
+      OPENSEARCH_HOSTS: '["http://slopensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    depends_on:
+      - slopensearch
+
+volumes:
+  slop_data:

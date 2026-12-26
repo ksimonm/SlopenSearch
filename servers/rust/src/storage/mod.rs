@@ -679,6 +679,14 @@ fn take_global_dirty(store: &mut Store) -> bool {
         store.pipelines.take_dirty(),
         store.search_pipelines.take_dirty(),
         store.scripts.take_dirty(),
+        store.snapshot_repos.take_dirty(),
+        store.ism_policies.take_dirty(),
+        store.ism_managed.take_dirty(),
+        store.sec_roles.take_dirty(),
+        store.sec_role_mappings.take_dirty(),
+        store.sec_users.take_dirty(),
+        store.alert_monitors.take_dirty(),
+        store.alert_history.take_dirty(),
     ]
     .contains(&true)
 }
@@ -716,6 +724,14 @@ fn global_rest(store: &Store) -> String {
         "pipelines": sorted_obj(&store.pipelines, obj),
         "search_pipelines": sorted_obj(&store.search_pipelines, obj),
         "scripts": sorted_obj(&store.scripts, obj),
+        "snapshot_repos": sorted_obj(&store.snapshot_repos, |v| v.clone()),
+        "ism_policies": sorted_obj(&store.ism_policies, |v| v.clone()),
+        "ism_managed": sorted_obj(&store.ism_managed, obj),
+        "sec_roles": sorted_obj(&store.sec_roles, |v| v.clone()),
+        "sec_role_mappings": sorted_obj(&store.sec_role_mappings, |v| v.clone()),
+        "sec_users": sorted_obj(&store.sec_users, |v| v.clone()),
+        "alert_monitors": sorted_obj(&store.alert_monitors, |v| serde_json::to_value(v).unwrap_or(Value::Null)),
+        "alert_history": sorted_obj(&store.alert_history, |v| serde_json::to_value(v).unwrap_or(Value::Null)),
     });
     let mut s = v.to_string();
     s.remove(0);
@@ -872,6 +888,50 @@ fn apply_global(store: &mut Store, g: &Value) {
     *store.pipelines = obj_hash(g, "pipelines");
     *store.search_pipelines = obj_hash(g, "search_pipelines");
     *store.scripts = obj_hash(g, "scripts");
+    *store.snapshot_repos = g
+        .get("snapshot_repos")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    *store.ism_policies = g
+        .get("ism_policies")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    *store.ism_managed = obj_hash(g, "ism_managed");
+    *store.sec_roles = g
+        .get("sec_roles")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    *store.sec_role_mappings = g
+        .get("sec_role_mappings")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    *store.sec_users = g
+        .get("sec_users")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    *store.alert_monitors = g
+        .get("alert_monitors")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| serde_json::from_value(v.clone()).ok().map(|r| (k.clone(), r)))
+                .collect()
+        })
+        .unwrap_or_default();
+    *store.alert_history = g
+        .get("alert_history")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| serde_json::from_value(v.clone()).ok().map(|r| (k.clone(), r)))
+                .collect()
+        })
+        .unwrap_or_default();
     store.data_streams.clear();
     for d in g.get("data_streams").and_then(|v| v.as_array()).into_iter().flatten() {
         let info = DataStreamInfo {

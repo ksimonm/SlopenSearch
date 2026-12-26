@@ -20,6 +20,11 @@ type State struct {
 	SnapshotRepos       map[string]map[string]any
 	IsmPolicies         map[string]map[string]any
 	IsmManaged          map[string]map[string]any
+	SecRoles            map[string]map[string]any
+	SecRoleMappings     map[string]map[string]any
+	SecUsers            map[string]map[string]any
+	AlertMonitors       map[string]map[string]any
+	AlertHistory        map[string]map[string]any
 }
 
 // NewState returns an empty cluster state.
@@ -39,6 +44,11 @@ func NewState() State {
 		SnapshotRepos:       map[string]map[string]any{},
 		IsmPolicies:         map[string]map[string]any{},
 		IsmManaged:          map[string]map[string]any{},
+		SecRoles:            map[string]map[string]any{},
+		SecRoleMappings:     map[string]map[string]any{},
+		SecUsers:            map[string]map[string]any{},
+		AlertMonitors:       map[string]map[string]any{},
+		AlertHistory:        map[string]map[string]any{},
 	}
 }
 

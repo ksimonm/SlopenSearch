@@ -167,6 +167,7 @@ func (s *Server) putSnapshotRepo(w http.ResponseWriter, r *http.Request, repo st
 			"type":     "fs",
 			"settings": storedSettings,
 		}
+		s.StateVersion++
 		s.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 	case "s3":
@@ -184,6 +185,7 @@ func (s *Server) putSnapshotRepo(w http.ResponseWriter, r *http.Request, repo st
 			"type":     "s3",
 			"settings": storedSettings,
 		}
+		s.StateVersion++
 		s.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"acknowledged": true})
 	default:
@@ -290,6 +292,7 @@ func (s *Server) deleteSnapshotRepo(w http.ResponseWriter, repo string) {
 		return
 	}
 	delete(s.SnapshotRepos, repo)
+	s.StateVersion++
 	writeJSON(w, 200, map[string]any{"acknowledged": true})
 }
 
