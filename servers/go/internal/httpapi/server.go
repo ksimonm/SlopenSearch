@@ -417,6 +417,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizeQuery(r)
+	s.httpRequestsTotal.Add(1)
+	if strings.Contains(r.URL.Path, "_search") || strings.Contains(r.URL.Path, "_msearch") {
+		s.searchRequestsTotal.Add(1)
+	} else if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		if strings.Contains(r.URL.Path, "_doc") || strings.Contains(r.URL.Path, "_bulk") || strings.Contains(r.URL.Path, "_create") || strings.Contains(r.URL.Path, "_update") {
+			s.indexRequestsTotal.Add(1)
+		}
+	}
 	if e := s.breaker.check(r); e != nil {
 		if strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
 			cw.h.Set("Connection", "close")
@@ -778,6 +786,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	}
 	if segs[0] == "_cat" {
 		s.handleCat(w, r, segs[1:])
+		return
+	}
+	if segs[0] == "_snapshot" {
+		s.handleSnapshot(w, r, segs[1:])
+		return
+	}
+	if segs[0] == "_metrics" && len(segs) == 1 {
+		s.handleMetrics(w, r)
 		return
 	}
 	if segs[0] == "_all" || segs[0] == "*" {

@@ -22,6 +22,7 @@ pub(crate) mod knn_api;
 pub(crate) mod maintenance;
 pub(crate) mod memory_breaker;
 pub(crate) mod meta;
+pub(crate) mod metrics;
 pub(crate) mod net_io;
 pub(crate) mod node_stats;
 pub(crate) mod nodes;
@@ -37,6 +38,7 @@ pub(crate) mod search;
 pub(crate) mod search_templates;
 pub(crate) mod security;
 pub(crate) mod shared;
+pub(crate) mod snapshot;
 pub(crate) mod tasks_async;
 pub(crate) mod templates;
 pub(crate) mod tls;
@@ -230,6 +232,7 @@ async fn handle(
     ConnectInfo(peer): ConnectInfo<net_io::Peer>,
     mut request: axum::extract::Request,
 ) -> axum::response::Response {
+    metrics::record_request(request.method().as_str(), request.uri().path());
     if let Some(security) = &state.security {
         if let Some(response) = security.authorize(&mut request, peer).await {
             return response;
@@ -879,6 +882,8 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
             };
         }
         "_cat" => return cat::handle_cat(store, req, &segs[1..]),
+        "_snapshot" => return snapshot::handle_snapshot(store, req, &segs[1..]),
+        "_metrics" if segs.len() == 1 => return metrics::handle_metrics(store, req),
         "_validate" if segs.len() == 2 && segs[1] == "query" => {
             return search::handle_validate_query(store, req, "");
         }

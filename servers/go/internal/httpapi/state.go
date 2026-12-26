@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/cluster"
@@ -47,8 +49,12 @@ type Server struct {
 	weightedWeights map[string]float64
 	decomAttr       string
 	decomValue      string
-	decomStatus     string
-	decomReqID      string
+	decomStatus         string
+	decomReqID          string
+	startTime           time.Time
+	httpRequestsTotal   atomic.Int64
+	searchRequestsTotal atomic.Int64
+	indexRequestsTotal  atomic.Int64
 }
 
 // NewServer returns a node with an empty cluster state.
@@ -59,11 +65,12 @@ func NewServer() *Server {
 		Roles:       []string{"cluster_manager", "data", "ingest", "remote_cluster_client"},
 	})
 	s := &Server{
-		State:   model.NewState(),
-		scrolls: map[string]*scrollContext{},
-		pits:    map[string]*pitContext{},
-		breaker: newMemoryBreaker(),
-		cluster: cm,
+		State:     model.NewState(),
+		scrolls:   map[string]*scrollContext{},
+		pits:      map[string]*pitContext{},
+		breaker:   newMemoryBreaker(),
+		cluster:   cm,
+		startTime: time.Now(),
 	}
 	s.ingest = ingest.NewEngine(&s.State, &s.ingestMu, ingestScripts{})
 	search.Cluster = clusterLookup{s}
