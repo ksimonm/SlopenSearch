@@ -1164,6 +1164,7 @@ impl<'a> QueryCtx<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn eval_pinned(&self, body: &Value) -> Result<(bool, f64), ApiError> {
         let bm = match body.as_object() {
             Some(m) => m,
@@ -2085,6 +2086,7 @@ impl<'a> QueryCtx<'a> {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     fn eval_term_single(
         &self,
         field: &str,
@@ -2111,6 +2113,7 @@ impl<'a> QueryCtx<'a> {
         Ok((ok, 1.0))
     }
 
+    #[allow(dead_code)]
     fn eval_intervals_simple(&self, pred: &dyn Fn(&str, &[String]) -> bool) -> bool {
         let map = match self.values_map() {
             Some(m) => m.clone(),
@@ -2981,6 +2984,7 @@ impl<'a> QueryCtx<'a> {
 }
 
 impl<'a> QueryCtx<'a> {
+    #[allow(dead_code)]
     fn span_match(&self, field: &str, term: &str) -> Result<bool, ApiError> {
         Ok(self.eval_term(field, &Value::String(term.to_string()), 1.0)?.0)
     }
@@ -3524,6 +3528,7 @@ struct SqsParser<'a, 'b> {
     flags: SqsFlags,
     fields: Vec<String>,
     explicit: Vec<String>,
+    #[allow(dead_code)]
     explicit_fields: bool,
     lenient: bool,
     quote_suffix: String,

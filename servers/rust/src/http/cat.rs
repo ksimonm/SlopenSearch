@@ -9,7 +9,7 @@ use crate::errors::{err_response, no_handler, text_response, ApiError};
 use crate::resp::encode_string;
 use crate::http::shared::{parse_resolve_params, resolve_indices, resolve_spec2, ResolveOpts2};
 use crate::jsonv::to_f64;
-use crate::model::{CLUSTER_NAME, LUCENE_VERSION, NODE_ID, NODE_NAME, NODE_VERSION, Store, now_millis};
+use crate::model::{LUCENE_VERSION, NODE_NAME, NODE_VERSION, Store, now_millis};
 use crate::http::Req;
 
 const CAT_ROOT_LISTING: &str = "=^.^=\n/_cat/allocation\n/_cat/segment_replication\n/_cat/segment_replication/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/cluster_manager\n/_cat/nodes\n/_cat/tasks\n/_cat/indices\n/_cat/indices/{index}\n/_cat/segments\n/_cat/segments/{index}\n/_cat/count\n/_cat/count/{index}\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/health\n/_cat/pending_tasks\n/_cat/aliases\n/_cat/aliases/{alias}\n/_cat/thread_pool\n/_cat/thread_pool/{thread_pools}\n/_cat/plugins\n/_cat/fielddata\n/_cat/fielddata/{fields}\n/_cat/nodeattrs\n/_cat/repositories\n/_cat/snapshots/{repository}\n/_cat/templates\n/_cat/pit_segments\n/_cat/pit_segments/{pit_id}\n";
@@ -220,7 +220,7 @@ fn sort_cat_rows(
             }
             let a = a.unwrap();
             let b = b.unwrap();
-            let mut less = false;
+            let less;
             let mut eq;
             if numeric_cols.get(k.as_str()).copied().unwrap_or(false) {
                 let af = to_f64(a);

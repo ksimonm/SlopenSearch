@@ -9,7 +9,6 @@ mod terms_column;
 
 use crate::search::eval::QueryCtx;
 use crate::mapping::fields::canonical_ip;
-use crate::resp::format_number;
 use crate::calendar::{days_from_civil, offset_id, Zone, ZoneError};
 use crate::dates::{apply_java_date_format, civil_from_days, format_epoch_ms};
 use crate::search::fetch::field_type;
@@ -1951,12 +1950,14 @@ fn is_under_nested_path(field: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct NestElem {
     pub root: usize,
     pub objs: Vec<(usize, Value)>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct NestFrame {
     pub path: String,

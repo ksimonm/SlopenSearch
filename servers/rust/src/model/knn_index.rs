@@ -14,6 +14,7 @@ const HNSW_BUILD_THRESHOLD: usize = 50_000;
 pub struct KnnHit {
     pub doc_id: String,
     pub slot: usize,
+    #[allow(dead_code)]
     pub dist: f64,
     pub score: f64,
 }
@@ -282,6 +283,7 @@ impl KnnVectorIndex {
         self.hnsw.is_some()
     }
 
+    #[cfg(test)]
     pub fn has_sq8(&self) -> bool {
         !self.sq_data.is_empty()
     }

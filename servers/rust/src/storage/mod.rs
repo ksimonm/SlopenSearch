@@ -418,6 +418,7 @@ pub fn sync_to(token: (u64, u64, File)) -> io::Result<()> {
 }
 
 /// Journals a potentially mutating request while the caller holds the store lock.
+#[allow(dead_code)]
 pub fn after_request(store: &mut Store) -> io::Result<()> {
     if let Some(tok) = record_request(store)? {
         sync_to(tok)?;

@@ -221,6 +221,7 @@ pub(crate) fn compute_index_health_alloc(store: &Store, idx: &Index) -> IndexHea
     h
 }
 
+#[allow(dead_code)]
 pub(crate) fn compute_index_health(idx: &Index) -> IndexHealth {
     let data_nodes = (crate::cluster::snapshot().data_node_count() as i64).max(1);
     let mut h = IndexHealth {
@@ -1906,6 +1907,7 @@ pub fn handle_remote_info(store: &mut Store, req: &Req) -> Response {
     crate::http::ccs_api::handle_remote_info_ccs(store, req)
 }
 
+#[allow(dead_code)]
 pub fn snapshot_state(_store: &mut Store) -> Value {
     Value::Object(Map::new())
 }

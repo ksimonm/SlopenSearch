@@ -2503,7 +2503,6 @@ fn parse_iso_ms(s: &str) -> Option<(i64, Option<i64>)> {
     let mut offset: Option<i64> = None;
     if let Some(tp) = time_part {
         let mut t = tp;
-        let mut sign = 1i64;
         if t.ends_with('Z') || t.ends_with('z') {
             offset = Some(0);
             t = &t[..t.len() - 1];
@@ -2527,7 +2526,7 @@ fn parse_iso_ms(s: &str) -> Option<(i64, Option<i64>)> {
                 } else {
                     return None;
                 };
-                sign = if neg { -1 } else { 1 };
+                let sign = if neg { -1 } else { 1 };
                 offset = Some(sign * (hh * 60 + mm));
                 t = &t[..idx];
             }
@@ -3980,18 +3979,15 @@ fn parse_user_agent(ua: &str) -> Map<String, Value> {
     if ua.contains("iPhone") && ua.contains("Mobile") {
         out.insert("name".to_string(), json!("Mobile Safari"));
         let os_ver = Regex::new(r"OS (\d+)_(\d+)").unwrap();
-        let (mut ov, mut ofull) = ("", String::new());
         if let Some(c) = os_ver.captures(ua) {
             let major = c.get(1).map(|m| m.as_str()).unwrap_or("");
             let minor = c.get(2).map(|m| m.as_str()).unwrap_or("");
-            ov = major;
-            ofull = format!("{}.{}", major, minor);
+            let ofull = format!("{}.{}", major, minor);
             out.insert(
                 "os".to_string(),
                 json!({"name": "iOS", "version": ofull.clone(), "full": format!("iOS {}", ofull)}),
             );
         }
-        let _ = ov;
         out.insert("device".to_string(), json!({"name": "iPhone"}));
         let ver = Regex::new(r"Version/([\d.]+)").unwrap();
         if let Some(c) = ver.captures(ua) {

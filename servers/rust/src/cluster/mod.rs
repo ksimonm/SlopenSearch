@@ -525,11 +525,16 @@ impl ClusterManager {
             .get("x-slop-transport-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        ring::constant_time::verify_slices_are_equal(
-            got.as_bytes(),
-            self.cfg.transport_token.as_bytes(),
-        )
-        .is_ok()
+        let a = got.as_bytes();
+        let b = self.cfg.transport_token.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
     }
 
     pub async fn start(self: &Arc<Self>, store: crate::http::Shared) -> Result<(), String> {

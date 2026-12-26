@@ -1,8 +1,7 @@
-use crate::errors::{json_response, no_handler};
+use crate::errors::no_handler;
 use crate::model::Store;
 use crate::http::Req;
 use axum::response::Response;
-use serde_json::{json, Value};
 
 /// Routes `_cluster`, `_nodes`, `_tasks`, `_remote`, `_template`,
 /// `_index_template`, `_component_template`, `_data_stream`, `_resolve`,

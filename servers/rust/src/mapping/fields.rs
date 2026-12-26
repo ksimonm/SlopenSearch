@@ -314,6 +314,7 @@ impl IndexCtx<'_> {
         }
     }
 
+    #[allow(dead_code)]
     fn parse_int_float(
         &self,
         name: &str,
@@ -3375,6 +3376,7 @@ impl IndexCtx<'_> {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn already_ignored(&self) -> &[String] {
         &self.ignored
     }

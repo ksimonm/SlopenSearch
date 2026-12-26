@@ -166,6 +166,7 @@ impl Index {
         }
     }
 
+    #[allow(dead_code)]
     pub fn refresh_disabled(&self) -> bool {
         match find_setting(&self.settings, "refresh_interval") {
             Some(v) => settings_value_string(v) == "-1",

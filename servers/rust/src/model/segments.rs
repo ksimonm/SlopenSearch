@@ -1839,6 +1839,7 @@ impl SegmentSet {
         self.visible_segments().iter().map(|s| s.live_count() as usize).sum()
     }
 
+    #[allow(dead_code)]
     pub fn total_docs(&self) -> usize {
         self.segments.iter().map(|s| s.num_docs() as usize).sum()
     }
@@ -1900,6 +1901,7 @@ impl SegmentSet {
     }
 
     /// Searches segments newest-to-oldest for any (live or dead) document with `_id == id`.
+    #[allow(dead_code)]
     pub fn find_any(&self, id: &str) -> Option<(&Arc<Segment>, u32)> {
         for seg in self.segments.iter().rev() {
             if let Some(d) = seg.find_any_id(id) {

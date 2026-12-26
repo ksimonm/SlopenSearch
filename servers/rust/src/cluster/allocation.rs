@@ -15,6 +15,7 @@ pub struct ShardCopy {
     pub state: String, // "STARTED", "UNASSIGNED", "RELOCATING"
     pub node_id: String,
     pub node_name: String,
+    #[allow(dead_code)]
     pub relocating_node_id: String,
     pub unassigned_reason: String,
     pub unassigned_details: String,

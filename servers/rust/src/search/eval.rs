@@ -118,6 +118,7 @@ impl<'a> QueryCtx<'a> {
     }
 
     /// `values` over the doc values `dv` instead of this document's.
+    #[allow(dead_code)]
     pub fn values_in(&self, dv: &Map<String, Value>, field: &str) -> (Vec<Value>, bool) {
         let resolved = resolve_alias_field(self.idx, field);
         if resolved == "_id" {
@@ -2815,7 +2816,7 @@ impl<'a> QueryCtx<'a> {
                 .collect();
             allowed = Some(chosen);
         }
-        let mut matched = 0usize;
+        let matched = 0usize;
         for v in &vals {
             let s = value_scalar_string(v).unwrap_or_default();
             let candidates: Vec<String> = if ftype == "text" || ftype == "match_only_text" {
@@ -2842,7 +2843,6 @@ impl<'a> QueryCtx<'a> {
                     if max_expansions > 0 && matched >= max_expansions {
                         continue;
                     }
-                    matched += 1;
                     return Ok((true, boost));
                 }
             }
@@ -2854,6 +2854,7 @@ impl<'a> QueryCtx<'a> {
     // full text
     // -----------------------------------------------------------------------
 
+    #[allow(dead_code)]
     pub fn field_tokens(&self, field: &str) -> (Vec<String>, bool) {
         let (vals, present) = self.values(field);
         if !present {
@@ -2868,6 +2869,7 @@ impl<'a> QueryCtx<'a> {
         (out, true)
     }
 
+    #[allow(dead_code)]
     pub fn field_strings(&self, field: &str) -> (Vec<String>, bool) {
         let (vals, present) = self.values(field);
         if !present {
@@ -2882,6 +2884,7 @@ impl<'a> QueryCtx<'a> {
         (out, true)
     }
 
+    #[allow(dead_code)]
     pub fn analyzer_name(&self, field: &str, opts: Option<&Map<String, Value>>) -> String {
         if let Some(m) = opts {
             if let Some(a) = m.get("analyzer").and_then(|a| a.as_str()) {

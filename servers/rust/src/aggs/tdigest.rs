@@ -97,6 +97,7 @@ impl TDigest {
         }
     }
 
+    #[allow(dead_code)]
     pub fn count(&self) -> f64 {
         self.total_weight + self.unmerged_weight
     }

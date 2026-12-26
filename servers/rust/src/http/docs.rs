@@ -3179,7 +3179,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             let mut changed = false;
             let mut deleted = false;
             let mut out_source: Option<Map<String, Value>> = None;
-            let mut new_doc = existing.clone().unwrap_or_default();
+            let mut new_doc;
             if let Some(mut cur) = existing.clone() {
                 let mut op = String::new();
                 if let Some(doc) = wrapper.get("doc").and_then(|d| d.as_object()) {
@@ -3237,7 +3237,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 result = "created".to_string();
             }
             let mut seq = idx.seq_nos.get(&doc_id).copied().unwrap_or(0);
-            let mut version = old_ver;
+            let version;
             if deleted {
                 crate::model::visibility::before_write(idx, &doc_id);
                 idx.docs.remove(&doc_id);
