@@ -17,7 +17,7 @@ import (
 	"slopensearch/internal/storage"
 )
 
-const versionCreated = "137307827"
+const versionCreated = "137317927"
 
 // Server is the node: its cluster state, the locks guarding it and the
 // request-scoped contexts (scroll, point in time).
@@ -33,6 +33,7 @@ type Server struct {
 	pits          map[string]*pitContext
 	pitMu         sync.Mutex
 	pitCounter    int64
+	segMergeMu    sync.Mutex
 	persist        *storage.Store // nil in memory-only mode (SLOP_IN_MEMORY=true)
 	ingest         *ingest.Engine
 	breaker        *memoryBreaker

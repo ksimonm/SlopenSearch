@@ -54,7 +54,7 @@ var pluginNames = []string{
 	"opensearch-system-templates", "opensearch-ubi", "query-insights",
 }
 
-const pluginVersion = "3.9.0.0"
+const pluginVersion = "3.10.1.0"
 
 func pluginsList() []any {
 	out := make([]any, 0, len(pluginNames))

@@ -1,6 +1,6 @@
 # SlopenSearch dev stack. Usually driven through the Makefile (`make help`).
 #
-#   opensearch  reference OpenSearch 3.9.0 (full distribution, security off)  :9290
+#   opensearch  reference OpenSearch 3.10.1 (full distribution, security off)  :9290
 #   go          SlopenSearch, Go implementation                                  :9291
 #   rust        SlopenSearch, Rust implementation                                :9292
 #   tests       the compatibility suite (pytest), run on demand
@@ -10,7 +10,7 @@ name: slopensearch
 
 services:
   opensearch:
-    image: opensearchproject/opensearch:3.9.0
+    image: opensearchproject/opensearch:3.10.1
     environment:
       cluster.name: opensearch
       discovery.type: single-node

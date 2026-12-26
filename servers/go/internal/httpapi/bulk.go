@@ -354,21 +354,72 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			for _, a := range chunk {
 				chunkBytes += int64(len(a.sourceRaw))
 			}
-			flushed := false
-			s.mu.Lock()
+			needsFlush := false
+			s.mu.RLock()
 			for _, idx := range s.Indices {
-				if len(idx.Docs) > 0 {
-					idx.MemtableBytes += chunkBytes
-				}
-				if len(idx.Docs) >= flushDocs || idx.MemtableBytes >= 32<<20 {
-					if ok, _ := search.FlushMemtable(idx, segRoot); ok {
-						flushed = true
-					}
+				if len(idx.Docs) >= flushDocs || (len(idx.Docs) > 0 && idx.MemtableBytes+chunkBytes >= 32<<20) {
+					needsFlush = true
+					break
 				}
 			}
-			s.mu.Unlock()
-			if flushed && s.persist != nil {
-				_ = s.persist.CompactAfterSegmentFlush()
+			s.mu.RUnlock()
+
+			if needsFlush {
+				var detached []*search.DetachedMemtable
+				flushedSync := false
+				s.mu.Lock()
+				for _, idx := range s.Indices {
+					if len(idx.Docs) > 0 {
+						idx.MemtableBytes += chunkBytes
+					}
+					if len(idx.Docs) >= flushDocs || idx.MemtableBytes >= 32<<20 {
+						if dm := search.DetachPendingMemtable(idx, segRoot); dm != nil {
+							detached = append(detached, dm)
+						} else if ok, _ := search.FlushMemtable(idx, segRoot); ok {
+							flushedSync = true
+						}
+					}
+				}
+				s.mu.Unlock()
+
+				flushedAny := flushedSync
+				for _, dm := range detached {
+					seg, err := dm.Write()
+					if err != nil {
+						continue
+					}
+					flushedAny = true
+					s.segMergeMu.Lock()
+					s.mu.Lock()
+					var plan *model.MergePlan
+					if idx, ok := s.Indices[dm.IdxName]; ok && idx.Segments != nil {
+						for _, id := range dm.IDs {
+							idx.Segments.KillID(id)
+						}
+						_ = idx.Segments.AddSegmentOnly(seg, false)
+						plan = idx.Segments.PlanMerge()
+					}
+					s.mu.Unlock()
+
+					for plan != nil {
+						merged, merr := model.MergeSegments(plan.Dir, plan.NewID, plan.NewTier, plan.Sources)
+						if merr != nil {
+							break
+						}
+						s.mu.Lock()
+						if idx, ok := s.Indices[dm.IdxName]; ok && idx.Segments != nil {
+							_ = idx.Segments.CommitMerge(plan, merged)
+							plan = idx.Segments.PlanMerge()
+						} else {
+							plan = nil
+						}
+						s.mu.Unlock()
+					}
+					s.segMergeMu.Unlock()
+				}
+				if flushedAny && s.persist != nil {
+					_ = s.persist.CompactAfterSegmentFlush()
+				}
 			}
 		}
 	}

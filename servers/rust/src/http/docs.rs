@@ -3991,21 +3991,23 @@ pub(crate) fn try_fast_bulk(
             }
             idx.memtable_bytes += chunk_bytes;
             let flush_bytes = 32usize << 20;
-            let flushed_seg = if flush_docs > 0 && (idx.docs.len() >= flush_docs || idx.memtable_bytes >= flush_bytes) {
+            let mut detached_flush: Option<crate::search::seg_search::DetachedMemtable> = None;
+            let mut flushed_seg = false;
+            if flush_docs > 0 && (idx.docs.len() >= flush_docs || idx.memtable_bytes >= flush_bytes) {
                 if let Some(seg_root) = crate::storage::segments_root() {
-                    crate::search::seg_search::flush_memtable(idx, &seg_root).unwrap_or(false)
-                } else {
-                    false
+                    if let Some(dm) = crate::search::seg_search::detach_pending_memtable(idx, &seg_root) {
+                        detached_flush = Some(dm);
+                    } else {
+                        flushed_seg = crate::search::seg_search::flush_memtable(idx, &seg_root).unwrap_or(false);
+                    }
                 }
-            } else {
-                false
-            };
+            }
             if flushed_seg {
                 if persist {
                     let _ = crate::storage::compact_after_segment_flush(&mut guard);
                 }
                 crate::http::memory_breaker::trim_allocator();
-            } else if persist {
+            } else if detached_flush.is_none() && persist {
                 match crate::storage::record_request(&mut guard) {
                     Ok(tok) => sync_tok = tok,
                     Err(_) => {
@@ -4018,6 +4020,47 @@ pub(crate) fn try_fast_bulk(
                 }
             }
             crate::model::visibility::scheduled_refresh(&mut guard);
+            drop(guard);
+
+            // Lock-free segment build, disk write, and tiered merge outside store.write()!
+            if let Some(dm) = detached_flush {
+                static SEG_MERGE_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let idx_name = dm.idx_name.clone();
+                if let Ok((flushed_ids, seg)) = dm.write() {
+                    let _mguard = SEG_MERGE_MU.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut merge_plan = {
+                        let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(idx) = guard.indices.get_mut(&idx_name) {
+                            for id in &flushed_ids {
+                                idx.segments.kill_id(id);
+                            }
+                            let _ = idx.segments.add_segment_only(seg, false);
+                            idx.segments.plan_merge()
+                        } else {
+                            None
+                        }
+                    };
+                    while let Some((dir, new_id, new_tier, sources)) = merge_plan {
+                        match crate::model::segments::merge_segments(&dir, new_id, new_tier, &sources) {
+                            Ok(merged) => {
+                                let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                                merge_plan = if let Some(idx) = guard.indices.get_mut(&idx_name) {
+                                    let _ = idx.segments.commit_merge(sources, merged);
+                                    idx.segments.plan_merge()
+                                } else {
+                                    None
+                                };
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if persist {
+                        let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                        let _ = crate::storage::compact_after_segment_flush(&mut guard);
+                    }
+                    crate::http::memory_breaker::trim_allocator();
+                }
+            }
         }
         if let Some(tok) = sync_tok {
             if crate::storage::sync_to(tok).is_err() {
@@ -4051,7 +4094,7 @@ pub(crate) fn try_fast_bulk(
         .unwrap();
     resp.headers_mut().insert(
         "x-opensearch-version",
-        axum::http::HeaderValue::from_static("OpenSearch/3.9.0 (opensearch)"),
+        axum::http::HeaderValue::from_static("OpenSearch/3.10.1 (opensearch)"),
     );
     Some(resp)
 }

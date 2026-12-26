@@ -1533,6 +1533,6 @@ pub async fn coordinate_write(
         }
     }
     out.headers_mut()
-        .insert("x-opensearch-version", "OpenSearch/3.9.0 (opensearch)".parse().unwrap());
+        .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
     Some(out)
 }

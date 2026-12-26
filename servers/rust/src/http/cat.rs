@@ -716,7 +716,7 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
     if endpoint == "master" {
         resp_extra.push((
             "warning",
-            "299 OpenSearch-3.9.0-00000000 \"[GET /_cat/master] is deprecated! Use [GET /_cat/cluster_manager] instead.\"".to_string(),
+            "299 OpenSearch-3.10.1-00000000 \"[GET /_cat/master] is deprecated! Use [GET /_cat/cluster_manager] instead.\"".to_string(),
         ));
     }
     if endpoint == "health" && req.param_or("ts", "").to_lowercase() == "false" {
@@ -1304,7 +1304,7 @@ fn cat_plugins() -> (Vec<CatCol>, Vec<CatRow>) {
             let mut values = Map::new();
             values.insert("name".into(), json!(NODE_NAME));
             values.insert("component".into(), json!(name));
-            values.insert("version".into(), json!("3.9.0.0"));
+            values.insert("version".into(), json!("3.10.1.0"));
             CatRow { values }
         })
         .collect();

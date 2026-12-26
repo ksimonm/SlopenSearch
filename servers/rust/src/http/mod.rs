@@ -351,7 +351,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
                     "status": 400}),
             );
             resp.headers_mut()
-                .insert("x-opensearch-version", "OpenSearch/3.9.0 (opensearch)".parse().unwrap());
+                .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
             return resp;
         }
         let ok = matches!(
@@ -370,7 +370,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
                 &format!("Content-Type header [{}] is not supported", full),
             );
             resp.headers_mut()
-                .insert("x-opensearch-version", "OpenSearch/3.9.0 (opensearch)".parse().unwrap());
+                .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
             return resp;
         }
     }
@@ -380,7 +380,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         Err(e) => {
             let mut resp = errors::err_response(e);
             resp.headers_mut()
-                .insert("x-opensearch-version", "OpenSearch/3.9.0 (opensearch)".parse().unwrap());
+                .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
             return resp;
         }
     }
@@ -400,7 +400,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
             if let Err(e) = errors::strict_bool(v) {
                 let mut resp = errors::err_response(e);
                 resp.headers_mut()
-                    .insert("x-opensearch-version", "OpenSearch/3.9.0 (opensearch)".parse().unwrap());
+                    .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
                 return resp;
             }
         }
@@ -570,7 +570,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
     }
     resp.headers_mut().insert(
         "x-opensearch-version",
-        "OpenSearch/3.9.0 (opensearch)".parse().unwrap(),
+        "OpenSearch/3.10.1 (opensearch)".parse().unwrap(),
     );
     if let Some(op) = opaque_id {
         resp.headers_mut().insert("x-opaque-id", op);

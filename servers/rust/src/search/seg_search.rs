@@ -31,6 +31,312 @@ fn is_int_type(ft: &str) -> bool {
     matches!(ft, "long" | "integer" | "short" | "byte" | "unsigned_long" | "date")
 }
 
+/// Immutable snapshot of an unrefreshed memtable detached under `store.write()`
+/// so segment building & disk I/O run completely outside the store write lock.
+pub struct DetachedMemtable {
+    pub idx_name: String,
+    pub seg_dir: std::path::PathBuf,
+    pub seg_id: u64,
+    pub ids: Vec<String>,
+    pub sources: Vec<Vec<u8>>,
+    pub doc_values: crate::model::inverted::TrackedMap<Map<String, Value>>,
+    pub seq_nos: crate::model::tracked::SeqNos,
+    pub versions: crate::model::shared::Shared<HashMap<String, i64>>,
+    pub routing: crate::model::shared::Shared<HashMap<String, String>>,
+    pub settings: crate::model::tracked::Tracked<Map<String, Value>>,
+    pub num_fields: Vec<String>,
+    pub kw_fields: Vec<String>,
+    pub geo_fields: Vec<String>,
+    pub text_analyzers: Vec<(String, String, Arc<crate::search::analyzed::FieldAnalyzer>)>,
+}
+
+/// Atomically detaches `idx`'s memtable when all memtable documents are unrefreshed
+/// (`pending`), reserving `seg_id` and resetting `idx`'s maps in O(1) under `store.write()`.
+pub fn detach_pending_memtable(idx: &mut Index, seg_root: &Path) -> Option<DetachedMemtable> {
+    if idx.docs.is_empty()
+        || idx.docs.len() != idx.pending.len()
+        || idx.searcher.has_stale_documents()
+    {
+        return None;
+    }
+    let idx_dir = seg_root.join(&idx.uuid);
+    if idx.segments.dir.is_none() {
+        idx.segments.dir = Some(idx_dir.clone());
+        if idx.segments.next_seg_id == 0 {
+            idx.segments.next_seg_id = 1;
+        }
+    }
+    let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::with_capacity(idx.docs.len());
+    let mut ids: Vec<String> = Vec::with_capacity(idx.docs.len());
+    for id in idx.order.iter() {
+        if idx.docs.contains_key(id) && seen.insert(id.as_str()) {
+            ids.push(id.clone());
+        }
+    }
+    for id in idx.docs.keys() {
+        if seen.insert(id.as_str()) {
+            ids.push(id.clone());
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    drop(seen);
+
+    let mut sources = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(raw) = idx.raw_sources.get(id) {
+            sources.push(raw.to_vec());
+        } else if let Some(doc) = idx.docs.get(id) {
+            sources.push(serde_json::to_vec(doc).unwrap_or_else(|_| b"{}".to_vec()));
+        } else {
+            sources.push(b"{}".to_vec());
+        }
+    }
+
+    idx.ensure_field_types();
+    let mut text_fields: Vec<String> = Vec::new();
+    let mut kw_fields: Vec<String> = Vec::new();
+    let mut num_fields: Vec<String> = Vec::new();
+    let mut geo_fields: Vec<String> = Vec::new();
+    for (field, ft) in idx.field_types.iter() {
+        match ft.as_str() {
+            "text" => text_fields.push(field.clone()),
+            "keyword" => kw_fields.push(field.clone()),
+            "geo_point" => geo_fields.push(field.clone()),
+            t if is_numeric_type(t) => num_fields.push(field.clone()),
+            _ => {}
+        }
+    }
+    text_fields.sort();
+    kw_fields.sort();
+    num_fields.sort();
+    geo_fields.sort();
+
+    let ctx = QueryCtx::new(idx, "", &NULL);
+    let text_analyzers: Vec<(String, String, Arc<crate::search::analyzed::FieldAnalyzer>)> = text_fields
+        .iter()
+        .map(|f| (f.clone(), resolve_alias_field(idx, f), ctx.field_analyzer(f, None, Side::Index)))
+        .collect();
+
+    let seg_id = idx.segments.next_seg_id.max(1);
+    idx.segments.next_seg_id = seg_id + 1;
+    let seg_dir = idx.segments.dir.clone().unwrap();
+
+    let doc_values = std::mem::take(&mut idx.doc_values);
+    let seq_nos = std::mem::take(&mut idx.seq_nos);
+    let versions = std::mem::take(&mut idx.versions);
+    let routing = std::mem::take(&mut idx.routing);
+    let settings = idx.settings.clone();
+
+    idx.docs = Default::default();
+    idx.order = Vec::new().into();
+    idx.raw_sources = HashMap::new().into();
+    idx.doc_ignored = HashMap::new().into();
+    idx.pending = Default::default();
+    idx.inverted = Default::default();
+    idx.memtable_bytes = 0;
+
+    Some(DetachedMemtable {
+        idx_name: idx.name.clone(),
+        seg_dir,
+        seg_id,
+        ids,
+        sources,
+        doc_values,
+        seq_nos,
+        versions,
+        routing,
+        settings,
+        num_fields,
+        kw_fields,
+        geo_fields,
+        text_analyzers,
+    })
+}
+
+impl DetachedMemtable {
+    /// Builds columns & inverted postings and writes the immutable segment to disk.
+    /// Runs completely outside the store write lock!
+    pub fn write(self) -> io::Result<(Vec<String>, Arc<Segment>)> {
+        let n = self.ids.len();
+        let mut seq_nos = Vec::with_capacity(n);
+        let mut versions = Vec::new();
+        let mut routing = Vec::new();
+        let mut num_cols_vec: Vec<Vec<f64>> = self.num_fields.iter().map(|_| vec![f64::NAN; n]).collect();
+        let mut kw_cols_vec: Vec<Vec<Vec<String>>> = self.kw_fields.iter().map(|_| vec![Vec::new(); n]).collect();
+        let mut geo_cols_vec: Vec<Vec<(f64, f64)>> = self.geo_fields.iter().map(|_| vec![(f64::NAN, f64::NAN); n]).collect();
+        let mut inv_kw: Vec<FieldTokensInput> = self
+            .kw_fields
+            .iter()
+            .map(|_| FieldTokensInput {
+                is_text: false,
+                postings: hashbrown::HashMap::new(),
+                lens: Vec::new(),
+                docs_with: 0,
+                sum_len: 0,
+            })
+            .collect();
+
+        for (doc_i, id) in self.ids.iter().enumerate() {
+            let doc_u32 = doc_i as u32;
+            if let Some(dv) = self.doc_values.get(id) {
+                for (fi, f) in self.num_fields.iter().enumerate() {
+                    if let Some(raw) = dv.get(f) {
+                        let vals = match raw {
+                            Value::Array(a) => a.as_slice(),
+                            other => std::slice::from_ref(other),
+                        };
+                        if vals.len() == 1 {
+                            if let Some(v) = to_f64(&vals[0]) {
+                                num_cols_vec[fi][doc_i] = v;
+                            }
+                        }
+                    }
+                }
+                for (fi, f) in self.kw_fields.iter().enumerate() {
+                    if let Some(raw) = dv.get(f) {
+                        let vals = match raw {
+                            Value::Array(a) => a.as_slice(),
+                            other => std::slice::from_ref(other),
+                        };
+                        let mut doc_terms = Vec::with_capacity(vals.len());
+                        let fin = &mut inv_kw[fi];
+                        for v in vals {
+                            if let Some(s) = value_scalar_string(v) {
+                                doc_terms.push(s.clone());
+                                match fin.postings.get_mut(&s) {
+                                    Some(list) => {
+                                        if list.last().map_or(true, |&(d, _)| d != doc_u32) {
+                                            list.push((doc_u32, 1));
+                                        }
+                                    }
+                                    None => {
+                                        fin.postings.insert(s, vec![(doc_u32, 1)]);
+                                    }
+                                }
+                            }
+                        }
+                        if !doc_terms.is_empty() {
+                            fin.docs_with += 1;
+                        }
+                        kw_cols_vec[fi][doc_i] = doc_terms;
+                    }
+                }
+                for (fi, f) in self.geo_fields.iter().enumerate() {
+                    if let Some(raw) = dv.get(f) {
+                        let vals = match raw {
+                            Value::Array(a) => a.as_slice(),
+                            other => std::slice::from_ref(other),
+                        };
+                        if vals.len() == 1 {
+                            if let Some((lat, lon)) = crate::mapping::geo::geo_point_of(&vals[0]) {
+                                geo_cols_vec[fi][doc_i] = (lat, lon);
+                            }
+                        }
+                    }
+                }
+            }
+            seq_nos.push(self.seq_nos.get(id).copied().unwrap_or(0));
+            let ver = self.versions.get(id).copied().unwrap_or(1);
+            if ver != 1 {
+                versions.push((doc_u32, ver));
+            }
+            if let Some(r) = self.routing.get(id) {
+                if !r.is_empty() {
+                    routing.push((doc_u32, r.clone()));
+                }
+            }
+        }
+
+        let mut inv_fields: HashMap<String, FieldTokensInput> =
+            HashMap::with_capacity(self.text_analyzers.len() + self.kw_fields.len());
+        for (f, fin) in self.kw_fields.iter().zip(inv_kw.into_iter()) {
+            inv_fields.insert(format!("k\u{1}{}", f), fin);
+        }
+        {
+            use rayon::prelude::*;
+            let mut skel = Index::skeleton(&self.idx_name);
+            skel.settings = self.settings.clone();
+            let text_results: Vec<(String, FieldTokensInput)> = self
+                .text_analyzers
+                .par_iter()
+                .map(|(f, path, analyzer)| {
+                    let lctx = QueryCtx::new(&skel, "", &NULL);
+                    let mut fin = FieldTokensInput {
+                        is_text: true,
+                        postings: hashbrown::HashMap::new(),
+                        lens: vec![0u32; n],
+                        docs_with: 0,
+                        sum_len: 0,
+                    };
+                    for (doc_i, id) in self.ids.iter().enumerate() {
+                        let doc_u32 = doc_i as u32;
+                        let Some(dv) = self.doc_values.get(id) else { continue };
+                        let Some(raw) = dv.get(path) else { continue };
+                        let vals = match raw {
+                            Value::Array(a) => a.as_slice(),
+                            other => std::slice::from_ref(other),
+                        };
+                        let mut tokens = Vec::new();
+                        for v in vals {
+                            let s = match v {
+                                Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                                other => std::borrow::Cow::Owned(value_scalar_string(other).unwrap_or_default()),
+                            };
+                            tokens.extend(lctx.terms_ref(analyzer, &s));
+                        }
+                        let len = tokens.len() as u32;
+                        if len > 0 {
+                            fin.lens[doc_i] = len;
+                            fin.docs_with += 1;
+                            fin.sum_len += len as u64;
+                            for t in tokens {
+                                match fin.postings.get_mut(&t) {
+                                    Some(list) => match list.last_mut() {
+                                        Some(last) if last.0 == doc_u32 => last.1 += 1,
+                                        _ => list.push((doc_u32, 1)),
+                                    },
+                                    None => {
+                                        fin.postings.insert(t, vec![(doc_u32, 1)]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (format!("t\u{1}{}", f), fin)
+                })
+                .collect();
+            for (k, v) in text_results {
+                inv_fields.insert(k, v);
+            }
+        }
+
+        let num_cols: HashMap<String, Vec<f64>> = self.num_fields.into_iter().zip(num_cols_vec.into_iter()).collect();
+        let kw_cols: HashMap<String, Vec<Vec<String>>> = self.kw_fields.into_iter().zip(kw_cols_vec.into_iter()).collect();
+        let geo_cols: HashMap<String, Vec<(f64, f64)>> = self.geo_fields.into_iter().zip(geo_cols_vec.into_iter()).collect();
+
+        let ids_copy = self.ids.clone();
+        let seg = write_segment(
+            &self.seg_dir,
+            self.seg_id,
+            0,
+            SegmentBuildInput {
+                ids: self.ids,
+                sources: self.sources,
+                seq_nos,
+                versions,
+                routing,
+                num_cols,
+                kw_cols,
+                geo_cols,
+                inv_fields,
+            },
+        )?;
+        Ok((ids_copy, seg))
+    }
+}
+
 /// Flushes the current in-memory documents of `idx` into an immutable disk segment,
 /// freeing the memtable maps so anonymous RSS stays bounded.
 pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {

@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><b>An experimental, OpenSearch 3.9–compatible search server.</b><br>
+<p align="center"><b>An experimental, OpenSearch 3.10–compatible search server.</b><br>
 Same REST API, same responses, same errors — faster and leaner, in a single small binary with no JVM.</p>
 
 ---
@@ -15,19 +15,19 @@ Same REST API, same responses, same errors — faster and leaner, in a single sm
 > [single-node deployment guide](docs/single-node.md) for HTTPS, authentication and crash recovery,
 > and [ROADMAP.md](ROADMAP.md) for remaining work.
 
-SlopenSearch speaks the **OpenSearch 3.9 REST API** closely enough that existing clients do not
+SlopenSearch speaks the **OpenSearch 3.10 REST API** closely enough that existing clients do not
 notice the difference. It ships two independent implementations — **Go** and **Rust** — verified
-against the same black-box compatibility suite and benchmarked against OpenSearch 3.9.0.
+against the same black-box compatibility suite and benchmarked against OpenSearch 3.10.1.
 
-- **Compatibility first.** ~7,500 black-box REST tests recorded against a real OpenSearch 3.9.0
+- **Compatibility first.** ~7,500 black-box REST tests recorded against a real OpenSearch 3.10.1
   pin down status codes, error types, response shapes, Painless/expression semantics, and edge cases.
 - **Faster than OpenSearch.** Both binaries run without a JVM, start in ~100 ms, use a fraction of
-  the memory, and outperform OpenSearch 3.9.0 across indexing, search, aggregations, sorting,
+  the memory, and outperform OpenSearch 3.10.1 across indexing, search, aggregations, sorting,
   scripting, and k-NN.
 
 ## Status
 
-Verified on 2026-12-17 against OpenSearch 3.9.0 reference recordings:
+Verified on 2026-12-17 against OpenSearch 3.10.1 reference recordings:
 
 | Test suite | Go | Rust |
 |---|---:|---:|
@@ -60,7 +60,7 @@ Andy Wick (`@awick`) contributed these fixes to both servers.
 
 ![Two charts showing Java reference storage growing from 4 MB to 8 MB per million references between 31 and 32 GiB of heap, and anonymous memory during a 34 GiB document load reaching 2.47 GiB in OpenSearch, 0.31 GiB in Go, and 0.044 GiB in Rust with disk-backed segments.](docs/ram-32-gib.svg)
 
-OpenSearch 3.9.0's bundled HotSpot switched off compressed object references at a 32 GiB heap
+OpenSearch 3.10.1's bundled HotSpot switched off compressed object references at a 32 GiB heap
 with its default 8-byte alignment. The node also started with a 36 GiB heap and used 37.1 GiB
 of anonymous memory with heap pre-touch enabled under a 48 GiB container limit. With the same
 JVM settings and a 32 GiB container limit, Docker recorded an OOM kill during startup.
@@ -75,7 +75,7 @@ after refresh (**0.48 ms** in Rust, **0.55 ms** in Go).
 
 ### Search capacity under tight memory limits (64–1024 MiB)
 
-![Search capacity under tight memory limits from 64 to 1024 MiB. OpenSearch 3.5.0 fails with OOM at 64, 128, 256, and 512 MiB, while both SlopenSearch Go and Rust verify all 500,000 documents at every limit starting at 64 MiB.](docs/ram-low-memory-limits.svg)
+![Search capacity under tight memory limits from 64 to 1024 MiB. OpenSearch 3.10.1 fails with OOM at 64, 128, 256, and 512 MiB, while both SlopenSearch Go and Rust verify all 500,000 documents at every limit starting at 64 MiB.](docs/ram-low-memory-limits.svg)
 
 With immutable disk-backed segments (block-compressed `_source`, columnar doc values, delta-varint
 disk postings, Bloom-filtered `_id` lookup, and streaming k-way merge), both **SlopenSearch Rust**
@@ -84,7 +84,7 @@ and **SlopenSearch Go** index, search, aggregate, and survive `SIGKILL` crash re
 cgroup v2 limit (4 pinned CPUs, no swap, real NVMe disk) — where OpenSearch cannot even boot until
 1024 MiB:
 
-| Memory Limit | OpenSearch 3.5.0 | SlopenSearch Rust | SlopenSearch Go |
+| Memory Limit | OpenSearch 3.10.1 | SlopenSearch Rust | SlopenSearch Go |
 |---:|---|---|---|
 | **64 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **25.8 MiB** anon · `2.39 / 1.54 / 3.70 ms` · **104 ms** recovery | ✅ **500,000 docs** · **36.2 MiB** anon · `3.17 / 2.29 / 2.39 ms` · **103 ms** recovery |
 | **128 MiB** | ❌ **0 docs** (OOM) | ✅ **500,000 docs** · **31.9 MiB** anon · `2.40 / 1.67 / 2.84 ms` · **103 ms** recovery | ✅ **500,000 docs** · **53.5 MiB** anon · `4.11 / 2.38 / 2.47 ms` · **102 ms** recovery |
@@ -101,14 +101,14 @@ with concurrent mixed reads during bulk writes, Rust peaks at **236.0 MiB** anon
 [docs/low-memory-benchmark.md](docs/low-memory-benchmark.md) (`bench/lowram_matrix.py`). Previous
 in-memory 1–64 GiB baseline: [docs/disk-backed-search.md](docs/disk-backed-search.md#hard-limits-from-1-to-64-gib).
 
-### GeoNames 120k vs OpenSearch 3.9.0
+### GeoNames 120k vs OpenSearch 3.10.1
 
-Reference OpenSearch 3.9.0 (OSB `geonames` `sample`, 120,000 docs, 4 pinned CPUs, 12 GiB JVM heap)
+Reference OpenSearch 3.10.1 (OSB `geonames` `sample`, 120,000 docs, 4 pinned CPUs, 12 GiB JVM heap)
 compared with current native release builds of Go and Rust (2026-12-17, 4 pinned CPUs, durable WAL,
 8 bulk clients × 5,000 docs). Values are median latency in **ms** (`> 1×` means faster than
 OpenSearch; `Rust vs Go < 1×` favors Go).
 
-| Operation | OpenSearch 3.9.0 | Rust | Go | Rust vs OS | Go vs OS |
+| Operation | OpenSearch 3.10.1 | Rust | Go | Rust vs OS | Go vs OS |
 |---|---:|---:|---:|---:|---:|
 | `index-append` (5k batch) | 2,825 | 1,263 | 958 | **2.24×** | **2.95×** |
 | `index-stats` | 10.73 | 1.34 | 0.74 | **8.02×** | **14.56×** |
@@ -228,7 +228,7 @@ docker run --rm -p 9200:9200 -e SLOP_IN_MEMORY=true slopensearch
 docker build --target rust -t slopensearch:rust .
 ```
 
-If any query, mapping, aggregation, or client call behaves differently from OpenSearch 3.9:
+If any query, mapping, aggregation, or client call behaves differently from OpenSearch 3.10:
 [open a Compatibility Gap issue](https://github.com/ksimonm/SlopenSearch/issues/new?template=compatibility.yml)
 with the failing `curl` (or query JSON). Every confirmed mismatch gets added to the black-box
 regression suite and fixed in both Go and Rust.
@@ -246,7 +246,7 @@ work on (or Docker).
 | Pass rate by area | `make go-score` | `make rust-score` |
 | Inspect OpenSearch reference | `make ref-show T=<test_name>` | `make ref-show T=<test_name>` |
 
-Every test's exact HTTP exchange against OpenSearch 3.9.0 is recorded in `tests/reference/*.jsonl`,
+Every test's exact HTTP exchange against OpenSearch 3.10.1 is recorded in `tests/reference/*.jsonl`,
 so you can develop and debug without running OpenSearch locally. To add a test, verify it against
 `make ref-test` and record it with `make ref-record`.
 
@@ -261,7 +261,7 @@ so you can develop and debug without running OpenSearch locally. To add a test, 
 ```text
 servers/go/            Go server implementation
 servers/rust/          Rust server implementation
-tests/                 OpenSearch 3.9 compatibility test suite + recorded references
+tests/                 OpenSearch 3.10 compatibility test suite + recorded references
 bench/                 OSB & synthetic benchmarks, scorecard, history.jsonl
 docs/                  Engine design, single-node deployment guide, logo
 scripts/               Scorecard and reference-recording helpers

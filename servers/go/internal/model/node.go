@@ -6,5 +6,5 @@ const (
 	ClusterUUID = "slopensearch-cluster-uuid"
 	NodeID      = "c2xvcGVuc2VhcmNobm9kZQ"
 	NodeName    = "slopensearch-node"
-	NodeVersion = "3.9.0"
+	NodeVersion = "3.10.1"
 )

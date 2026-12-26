@@ -762,7 +762,7 @@ pub fn handle_cluster_state(
     if want("master_node") {
         resp_headers.push((
             "warning",
-            "299 OpenSearch-3.9.0-00000000 \"[cluster_manager_node] is deprecated\"".to_string(),
+            "299 OpenSearch-3.10.1-00000000 \"[cluster_manager_node] is deprecated\"".to_string(),
         ));
     }
 

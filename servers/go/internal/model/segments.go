@@ -2159,6 +2159,121 @@ func (ss *SegmentSet) SaveManifest() error {
 	return os.Rename(tmp, dst)
 }
 
+func (ss *SegmentSet) AddSegmentOnly(seg *DiskSegment, visible bool) error {
+	if visible && ss.VisibleLen == len(ss.Segments) {
+		ss.Segments = append(ss.Segments, seg)
+		ss.VisibleLen = len(ss.Segments)
+	} else {
+		ss.Segments = append(ss.Segments, seg)
+	}
+	return ss.SaveManifest()
+}
+
+// MergePlan holds an immutable snapshot of segments selected for lock-free merging.
+type MergePlan struct {
+	Dir        string
+	NewID      uint64
+	NewTier    uint8
+	FoundVis   bool
+	Sources    []*DiskSegment
+	SourceIDs  map[uint64]bool
+}
+
+// PlanMerge selects a tier with >= segMergeFanout segments and reserves NewID.
+// Must be called under the index/server write lock.
+func (ss *SegmentSet) PlanMerge() *MergePlan {
+	if ss.Dir == "" {
+		return nil
+	}
+	vis := ss.VisibleLen
+	if vis > len(ss.Segments) {
+		vis = len(ss.Segments)
+	}
+	var foundTier uint8
+	var foundIdxs []int
+	var foundVis bool
+	for _, part := range []struct {
+		start, end int
+		isVis      bool
+	}{{0, vis, true}, {vis, len(ss.Segments), false}} {
+		counts := map[uint8][]int{}
+		for i := part.start; i < part.end; i++ {
+			t := ss.Segments[i].Header.Tier
+			counts[t] = append(counts[t], i)
+		}
+		bestTier := uint8(255)
+		for t, idxs := range counts {
+			if len(idxs) >= segMergeFanout && t < bestTier {
+				bestTier = t
+				foundTier = t
+				foundIdxs = idxs[:segMergeFanout]
+				foundVis = part.isVis
+			}
+		}
+		if foundIdxs != nil {
+			break
+		}
+	}
+	if foundIdxs == nil {
+		return nil
+	}
+	sources := make([]*DiskSegment, len(foundIdxs))
+	srcIDs := make(map[uint64]bool, len(foundIdxs))
+	for i, idx := range foundIdxs {
+		sources[i] = ss.Segments[idx]
+		srcIDs[ss.Segments[idx].Header.ID] = true
+	}
+	newID := ss.NextSegID
+	ss.NextSegID++
+	return &MergePlan{
+		Dir:       ss.Dir,
+		NewID:     newID,
+		NewTier:   foundTier + 1,
+		FoundVis:  foundVis,
+		Sources:   sources,
+		SourceIDs: srcIDs,
+	}
+}
+
+// CommitMerge atomically swaps the merged segment in place of plan.Sources.
+// Must be called under the index/server write lock.
+func (ss *SegmentSet) CommitMerge(plan *MergePlan, merged *DiskSegment) error {
+	replaced := false
+	removedVis := 0
+	newList := make([]*DiskSegment, 0, len(ss.Segments)-len(plan.Sources)+1)
+	for i, s := range ss.Segments {
+		if plan.SourceIDs[s.Header.ID] {
+			if !replaced {
+				newList = append(newList, merged)
+				replaced = true
+			}
+			if i < ss.VisibleLen {
+				removedVis++
+			}
+			continue
+		}
+		newList = append(newList, s)
+	}
+	if !replaced {
+		newList = append(newList, merged)
+	}
+	ss.Segments = newList
+	if removedVis > 0 {
+		ss.VisibleLen = ss.VisibleLen - removedVis + 1
+	}
+	if err := ss.SaveManifest(); err != nil {
+		return err
+	}
+	for _, old := range plan.Sources {
+		old.Close()
+		_ = os.RemoveAll(old.Dir)
+	}
+	if lim := debug.SetMemoryLimit(-1); lim > 0 && lim <= 200<<20 {
+		debug.FreeOSMemory()
+	}
+	return nil
+}
+
 func (ss *SegmentSet) AddAndMaybeMerge(seg *DiskSegment, visible bool) error {
 	if visible && ss.VisibleLen == len(ss.Segments) {
 		ss.Segments = append(ss.Segments, seg)
@@ -2244,7 +2359,9 @@ func (ss *SegmentSet) maybeMergeTiers() error {
 			old.Close()
 			_ = os.RemoveAll(old.Dir)
 		}
-		debug.FreeOSMemory()
+		if lim := debug.SetMemoryLimit(-1); lim > 0 && lim <= 200<<20 {
+			debug.FreeOSMemory()
+		}
 	}
 	return nil
 }

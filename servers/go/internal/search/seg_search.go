@@ -33,6 +33,309 @@ func segIsIntType(ft string) bool {
 	return false
 }
 
+// DetachedMemtable holds an immutable snapshot of an unrefreshed memtable
+// detached from idx under the write lock so segment building & disk I/O run
+// completely outside all server locks.
+type DetachedMemtable struct {
+	IdxName       string
+	SegDir        string
+	SegID         uint64
+	IDs           []string
+	Sources       [][]byte
+	DocValues     map[string]model.DocFieldValues
+	SeqNos        map[string]int64
+	Versions      map[string]int64
+	Routing       map[string]string
+	FieldTypes    map[string]string
+	TextFields    []string
+	KwFields      []string
+	NumFields     []string
+	TextAnalyzers []string
+	TextResolved  []string
+	AnalysisIdx   *analysis.Index
+}
+
+// DetachPendingMemtable atomically detaches idx's memtable when all memtable
+// documents are unrefreshed (pending), reserving the next segment ID and
+// resetting idx's maps in O(1) under the write lock. Returns nil if synchronous
+// FlushMemtable should be used instead.
+func DetachPendingMemtable(idx *model.Index, segRoot string) *DetachedMemtable {
+	if len(idx.Docs) == 0 || len(idx.Docs) != len(idx.Pending) || idx.HasStale() {
+		return nil
+	}
+	if idx.Segments == nil {
+		idx.Segments = &model.SegmentSet{
+			Dir:       filepath.Join(segRoot, idx.UUID),
+			NextSegID: 1,
+		}
+	} else if idx.Segments.Dir == "" {
+		idx.Segments.Dir = filepath.Join(segRoot, idx.UUID)
+		if idx.Segments.NextSegID == 0 {
+			idx.Segments.NextSegID = 1
+		}
+	}
+	seen := make(map[string]struct{}, len(idx.Docs))
+	ids := make([]string, 0, len(idx.Docs))
+	for _, id := range idx.Order {
+		if _, live := idx.Docs[id]; live {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	for id := range idx.Docs {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	sources := make([][]byte, len(ids))
+	for i, id := range ids {
+		if raw := idx.RawDocs[id]; len(raw) > 0 {
+			sources[i] = raw
+		} else if compact := idx.CompactDocs[id]; len(compact) > 0 {
+			sources[i] = compact
+		} else if doc := idx.Docs[id]; doc != nil {
+			b, _ := json.Marshal(doc)
+			sources[i] = b
+		} else {
+			sources[i] = []byte("{}")
+		}
+	}
+
+	var textFields, kwFields, numFields []string
+	for field, ft := range idx.FieldTypes {
+		switch {
+		case ft == "text":
+			textFields = append(textFields, field)
+		case ft == "keyword":
+			kwFields = append(kwFields, field)
+		case segIsNumericType(ft):
+			numFields = append(numFields, field)
+		}
+	}
+	sort.Strings(textFields)
+	sort.Strings(kwFields)
+	sort.Strings(numFields)
+
+	qc := &QueryCtx{Idx: idx}
+	textAnalyzers := make([]string, len(textFields))
+	textResolved := make([]string, len(textFields))
+	for fi, f := range textFields {
+		textAnalyzers[fi] = qc.indexAnalyzerName(f)
+		textResolved[fi] = mapping.ResolveAliasField(idx, f)
+	}
+
+	segID := idx.Segments.NextSegID
+	if segID < 1 {
+		segID = 1
+	}
+	idx.Segments.NextSegID = segID + 1
+
+	dm := &DetachedMemtable{
+		IdxName:       idx.Name,
+		SegDir:        idx.Segments.Dir,
+		SegID:         segID,
+		IDs:           ids,
+		Sources:       sources,
+		DocValues:     idx.DocValues,
+		SeqNos:        idx.SeqNos,
+		Versions:      idx.Versions,
+		Routing:       idx.Routing,
+		TextFields:    textFields,
+		KwFields:      kwFields,
+		NumFields:     numFields,
+		TextAnalyzers: textAnalyzers,
+		TextResolved:  textResolved,
+		AnalysisIdx:   mapping.AnalysisIndex(idx),
+	}
+
+	// Reset memtable maps immediately so writers can continue while disk I/O runs.
+	idx.Docs = map[string]map[string]any{}
+	idx.CompactDocs = nil
+	idx.RawDocs = map[string][]byte{}
+	idx.DocValues = map[string]model.DocFieldValues{}
+	idx.Order = nil
+	idx.Pending = map[string]map[string]any{}
+	idx.Versions = map[string]int64{}
+	idx.SeqNos = map[string]int64{}
+	idx.PrimaryTerms = map[string]int64{}
+	idx.Routing = map[string]string{}
+	idx.DocIgnored = nil
+	idx.ResetPostings()
+	idx.DVGen++
+	idx.MemtableBytes = 0
+	return dm
+}
+
+// Write builds columnar & inverted structures and writes the immutable segment
+// to disk. Safe to call completely outside all server/index locks.
+func (dm *DetachedMemtable) Write() (*model.DiskSegment, error) {
+	n := len(dm.IDs)
+	seqNos := make([]int64, n)
+	var versions []struct{ Doc uint32; Ver int64 }
+	var routing []struct{ Doc uint32; R string }
+
+	nan := math.NaN()
+	numColsSlice := make([][]float64, len(dm.NumFields))
+	numCols := make(map[string][]float64, len(dm.NumFields))
+	for fi, f := range dm.NumFields {
+		col := make([]float64, n)
+		for i := range col {
+			col[i] = nan
+		}
+		numColsSlice[fi] = col
+		numCols[f] = col
+	}
+	kwColsSlice := make([][][]string, len(dm.KwFields))
+	kwCols := make(map[string][][]string, len(dm.KwFields))
+	invKw := make([]*model.SegInvInput, len(dm.KwFields))
+	invFields := make(map[string]*model.SegInvInput, len(dm.TextFields)+len(dm.KwFields))
+	for fi, f := range dm.KwFields {
+		col := make([][]string, n)
+		kwColsSlice[fi] = col
+		kwCols[f] = col
+		fin := &model.SegInvInput{
+			IsText:   false,
+			Postings: make(map[string][]model.TextTermPosting),
+		}
+		invKw[fi] = fin
+		invFields["k\x01"+f] = fin
+	}
+	invText := make([]*model.SegInvInput, len(dm.TextFields))
+	for fi, f := range dm.TextFields {
+		fin := &model.SegInvInput{
+			IsText:   true,
+			Postings: make(map[string][]model.TextTermPosting),
+			Lens:     make([]uint32, n),
+		}
+		invText[fi] = fin
+		invFields["t\x01"+f] = fin
+	}
+
+	var buf1 [1]any
+	for i, id := range dm.IDs {
+		docU32 := uint32(i)
+		dv := dm.DocValues[id]
+		if !dv.IsNil() {
+			for fi, f := range dm.NumFields {
+				if v, present, isSingle := dv.Single(f); present && isSingle {
+					if fv, ok := jsonv.ToFloat(v); ok {
+						numColsSlice[fi][i] = fv
+					}
+				}
+			}
+			for fi, f := range dm.KwFields {
+				if vals, ok := dv.GetInto(f, &buf1); ok && len(vals) > 0 {
+					fin := invKw[fi]
+					docTerms := make([]string, 0, len(vals))
+					for _, v := range vals {
+						if s, ok := jsonv.ScalarString(v); ok {
+							docTerms = append(docTerms, s)
+							list := fin.Postings[s]
+							if len(list) == 0 || list[len(list)-1].Ord != int32(docU32) {
+								fin.Postings[s] = append(list, model.TextTermPosting{Ord: int32(docU32), TF: 1})
+							}
+						}
+					}
+					if len(docTerms) > 0 {
+						fin.DocsWith++
+					}
+					kwColsSlice[fi][i] = docTerms
+				}
+			}
+		}
+		seqNos[i] = dm.SeqNos[id]
+		if v, ok := dm.Versions[id]; ok && v != 1 {
+			versions = append(versions, struct{ Doc uint32; Ver int64 }{docU32, v})
+		}
+		if r := dm.Routing[id]; r != "" {
+			routing = append(routing, struct{ Doc uint32; R string }{docU32, r})
+		}
+	}
+
+	if len(dm.TextFields) > 0 {
+		buildTextField := func(fi int) {
+			resolved := dm.TextResolved[fi]
+			aname := dm.TextAnalyzers[fi]
+			fin := invText[fi]
+			var lbuf [1]any
+			var tokens []string
+			for i, id := range dm.IDs {
+				dv := dm.DocValues[id]
+				if dv.IsNil() {
+					continue
+				}
+				vals, ok := dv.GetInto(resolved, &lbuf)
+				if !ok || len(vals) == 0 {
+					continue
+				}
+				tokens = tokens[:0]
+				for _, v := range vals {
+					if s, ok := v.(string); ok {
+						for _, tk := range analysis.Tokens(dm.AnalysisIdx, aname, s) {
+							tokens = append(tokens, tk.Term)
+						}
+					} else if s, ok := jsonv.ScalarString(v); ok {
+						for _, tk := range analysis.Tokens(dm.AnalysisIdx, aname, s) {
+							tokens = append(tokens, tk.Term)
+						}
+					}
+				}
+				if len(tokens) > 0 {
+					docU32 := uint32(i)
+					fin.Lens[i] = uint32(len(tokens))
+					fin.DocsWith++
+					fin.SumLen += uint64(len(tokens))
+					for _, t := range tokens {
+						list := fin.Postings[t]
+						if len(list) > 0 && list[len(list)-1].Ord == int32(docU32) {
+							list[len(list)-1].TF++
+						} else {
+							fin.Postings[t] = append(list, model.TextTermPosting{Ord: int32(docU32), TF: 1})
+						}
+					}
+				}
+			}
+		}
+		if len(dm.TextFields) >= 2 && n >= 128 {
+			var wg sync.WaitGroup
+			for fi := range dm.TextFields {
+				wg.Add(1)
+				go func(idxField int) {
+					defer wg.Done()
+					buildTextField(idxField)
+				}(fi)
+			}
+			wg.Wait()
+		} else {
+			for fi := range dm.TextFields {
+				buildTextField(fi)
+			}
+		}
+	}
+
+	seg, err := model.WriteSegment(dm.SegDir, dm.SegID, 0, &model.SegBuildInput{
+		IDs:       dm.IDs,
+		Sources:   dm.Sources,
+		SeqNos:    seqNos,
+		Versions:  versions,
+		Routing:   routing,
+		NumCols:   numCols,
+		KwCols:    kwCols,
+		InvFields: invFields,
+	})
+	if lim := debug.SetMemoryLimit(-1); lim > 0 && lim <= 200<<20 {
+		debug.FreeOSMemory()
+	}
+	return seg, err
+}
+
 // FlushMemtable flushes all live memtable documents in idx to an immutable disk
 // segment and clears the in-memory maps so Go heap stays bounded.
 func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {

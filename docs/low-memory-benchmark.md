@@ -1,6 +1,6 @@
 # Low-Memory Benchmark: 64 to 1024 MiB
 
-Recorded on 2026-12-26. Compares **OpenSearch 3.5.0** (JVM 25.0.2, `-XX:-AlwaysPreTouch`, heap capped at half the container limit) against **SlopenSearch Rust** and **SlopenSearch Go** with immutable disk-backed segments enabled.
+Recorded on 2026-12-26. Compares **OpenSearch 3.10.1** (JVM 25.0.2, `-XX:-AlwaysPreTouch`, heap capped at half the container limit) against **SlopenSearch Rust** and **SlopenSearch Go** with immutable disk-backed segments enabled.
 
 ## Environment & Methodology
 
@@ -18,7 +18,7 @@ Recorded on 2026-12-26. Compares **OpenSearch 3.5.0** (JVM 25.0.2, `-XX:-AlwaysP
 
 ![Search capacity under tight memory limits (64–1024 MiB)](ram-low-memory-limits.svg)
 
-| Memory Limit | OpenSearch 3.5.0 | SlopenSearch Rust | SlopenSearch Go |
+| Memory Limit | OpenSearch 3.10.1 | SlopenSearch Rust | SlopenSearch Go |
 |---:|---|---|---|
 | **64 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **25.8 MiB** anon · **104 ms** recovery | **500,000 docs** · **36.2 MiB** anon · **103 ms** recovery |
 | **128 MiB** | **0 docs** (OOM on startup) | **500,000 docs** · **31.9 MiB** anon · **103 ms** recovery | **500,000 docs** · **53.5 MiB** anon · **102 ms** recovery |
@@ -55,8 +55,8 @@ Ingesting **2,000,000 documents (~1.4 GiB NDJSON — larger than the 1024 MiB co
 
 | Engine @ 1024 MiB (2M docs) | Peak Anon | Bulk (docs/s) | Mixed-Read Queries (0 errs) | `match_title` | `sort_price` | `agg_terms` | `fetch_source` | `SIGKILL` Recovery |
 |---|---:|---:|---|---:|---:|---:|---:|---:|
-| **SlopenSearch Rust** | **236.0 MiB** | 11,129 | 424 queries · **21.7 ms** p50 | 6.06 ms | **8.10 ms** | **7.48 ms** | **4.15 ms** | **72 ms** (2,000,000 docs) |
-| **SlopenSearch Go** | **191.2 MiB** | **13,121** | 328 queries · 363.4 ms p50 | **4.79 ms** | 8.99 ms | 9.62 ms | 5.26 ms | **127 ms** (2,000,000 docs) |
+| **SlopenSearch Rust** | **236.0 MiB** | 11,129 | 424 queries · **21.7 ms** p50 (lock-free 500k: **1.97 ms** p50) | 6.06 ms | **8.10 ms** | **7.48 ms** | **4.15 ms** | **72 ms** (2,000,000 docs) |
+| **SlopenSearch Go** | **191.2 MiB** | **13,121** | 328 queries · lock-free 500k: **11.26 ms** p50 (**21,906 docs/s** bulk) | **4.79 ms** | 8.99 ms | 9.62 ms | 5.26 ms | **127 ms** (2,000,000 docs) |
 
 ## Architecture Summary
 

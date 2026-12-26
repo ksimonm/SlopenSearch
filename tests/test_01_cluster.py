@@ -72,7 +72,7 @@ def _header(text):
     return text.splitlines()[0].split()
 
 
-# plugins bundled with the full OpenSearch 3.9.0 distribution
+# plugins bundled with the full OpenSearch 3.10.1 distribution
 FULL_DISTRIBUTION_PLUGINS = [
     "opensearch-alerting", "opensearch-anomaly-detection", "opensearch-asynchronous-search",
     "opensearch-cross-cluster-replication", "opensearch-custom-codecs", "opensearch-flow-framework",
@@ -178,7 +178,7 @@ def test_root_version_block(client):
         "minimum_index_compatibility_version",
     }
     assert v["distribution"] == "opensearch"
-    assert v["number"] == "3.9.0"
+    assert v["number"] == "3.10.1"
     assert v["build_snapshot"] is False
     assert v["lucene_version"] == "10.5.1"
     assert v["minimum_wire_compatibility_version"] == "2.19.0"
@@ -210,7 +210,7 @@ def test_root_pretty_false_is_compact(client):
 
 def test_root_version_header(client):
     r = client.get("/")
-    assert r.headers["x-opensearch-version"] == "OpenSearch/3.9.0 (opensearch)"
+    assert r.headers["x-opensearch-version"] == "OpenSearch/3.10.1 (opensearch)"
     assert r.headers["content-type"] == "application/json; charset=UTF-8"
 
 
@@ -230,7 +230,7 @@ def test_head_missing_index_is_404_without_body(client):
 def test_root_filter_path(client):
     r = client.get("/", params={"filter_path": "version.number,tagline", "pretty": "false"})
     assert r.json() == {
-        "version": {"number": "3.9.0"},
+        "version": {"number": "3.10.1"},
         "tagline": "The OpenSearch Project: https://opensearch.org/",
     }
 
@@ -871,7 +871,7 @@ def test_cluster_stats_nodes_section(client):
     assert nodes["count"]["data"] == 1
     assert nodes["count"]["cluster_manager"] == 1
     assert nodes["count"]["ingest"] == 1
-    assert nodes["versions"] == ["3.9.0"]
+    assert nodes["versions"] == ["3.10.1"]
     assert {"count", "versions", "os", "process", "jvm", "fs", "plugins"} <= set(nodes)
 
 
@@ -1126,7 +1126,7 @@ def test_response_format_negotiation(client, params, headers, ctype):
 
 def test_yaml_response_body(client):
     r = client.get("/", params={"format": "yaml", "filter_path": "version.number"})
-    assert r.text == '---\nversion:\n  number: "3.9.0"\n'
+    assert r.text == '---\nversion:\n  number: "3.10.1"\n'
 
 
 # ------------------------------------------------------- pretty / filter_path etc
@@ -1351,7 +1351,7 @@ def test_nodes_info_shape(client, node):
     assert list(body["nodes"]) == [node["id"]]
     info = body["nodes"][node["id"]]
     assert info["name"] == node["name"]
-    assert info["version"] == "3.9.0"
+    assert info["version"] == "3.10.1"
     assert info["roles"] == ["cluster_manager", "data", "ingest", "remote_cluster_client"]
     assert {"settings", "os", "process", "jvm", "thread_pool", "transport", "http",
             "plugins", "modules", "ingest", "aggregations", "search_pipelines"} <= set(info)
@@ -1431,7 +1431,7 @@ def test_nodes_jvm_info(client):
 def test_nodes_filter_path(client, node):
     r = client.get("/_nodes", params={"filter_path": "_nodes,nodes.*.version"})
     assert r.json() == {"_nodes": {"total": 1, "successful": 1, "failed": 0},
-                        "nodes": {node["id"]: {"version": "3.9.0"}}}
+                        "nodes": {node["id"]: {"version": "3.10.1"}}}
 
 
 def test_nodes_stats_shape(client):
@@ -2155,7 +2155,7 @@ def test_cat_nodes_json_columns(client, node):
     (row,) = client.get("/_cat/nodes", params={
         "format": "json", "h": "name,node.role,cluster_manager,master,version"}).json()
     assert row == {"name": node["name"], "node.role": "dimr", "cluster_manager": "*",
-                   "master": "*", "version": "3.9.0"}
+                   "master": "*", "version": "3.10.1"}
 
 
 def test_cat_nodes_id_truncated_unless_full_id(client, node):
@@ -2207,7 +2207,7 @@ def test_cat_plugins_lists_bundled_plugins(client, node):
     assert len(r.text.splitlines()) == len(FULL_DISTRIBUTION_PLUGINS) + 1
     rows = client.get("/_cat/plugins", params={"format": "json"}).json()
     assert [row["component"] for row in rows] == FULL_DISTRIBUTION_PLUGINS
-    assert {(row["name"], row["version"]) for row in rows} == {(node["name"], "3.9.0.0")}
+    assert {(row["name"], row["version"]) for row in rows} == {(node["name"], "3.10.1.0")}
 
 
 def test_cat_pending_tasks(client):

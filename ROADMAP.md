@@ -2,7 +2,7 @@
 
 Planned work that is bigger than a single fix. Both servers get each item; the test
 suite stays the specification, so every item starts with tests verified against a real
-OpenSearch 3.9.0.
+OpenSearch 3.10.1.
 
 ## Security: authentication and TLS
 

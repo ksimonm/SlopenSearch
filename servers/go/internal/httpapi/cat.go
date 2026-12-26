@@ -205,7 +205,7 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 		return
 	}
 	if endpoint == "master" {
-		w.Header().Set("Warning", `299 OpenSearch-3.9.0-00000000 "[GET /_cat/master] is deprecated! Use [GET /_cat/cluster_manager] instead."`)
+		w.Header().Set("Warning", `299 OpenSearch-3.10.1-00000000 "[GET /_cat/master] is deprecated! Use [GET /_cat/cluster_manager] instead."`)
 	}
 	if endpoint == "health" && strings.ToLower(r.URL.Query().Get("ts")) == "false" {
 		cols = cols[2:]

@@ -521,7 +521,7 @@ func (s *Server) handleClusterState(w http.ResponseWriter, r *http.Request, metr
 		}
 	}
 	if requested["master_node"] {
-		w.Header().Set("Warning", `299 OpenSearch-3.9.0-00000000 "[cluster_manager_node] is deprecated"`)
+		w.Header().Set("Warning", `299 OpenSearch-3.10.1-00000000 "[cluster_manager_node] is deprecated"`)
 	}
 	snap := s.clusterSnapshot()
 	body := map[string]any{
@@ -655,7 +655,7 @@ func indexSettingsForMetadata(idx *model.Index) map[string]any {
 		"provided_name":      idx.Name,
 		"creation_date":      settingsString(idx.CreationDate),
 		"uuid":               idx.UUID,
-		"version":            map[string]any{"created": "137307827"},
+		"version":            map[string]any{"created": "137317927"},
 	}
 	if idx.Settings != nil {
 		for k, v := range idx.Settings {

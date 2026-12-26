@@ -150,7 +150,7 @@ pub fn plugins_list() -> Vec<Value> {
         .map(|name| {
             json!({
                 "name": name,
-                "version": "3.9.0.0",
+                "version": "3.10.1.0",
                 "opensearch_version": NODE_VERSION,
                 "java_version": "25",
                 "description": format!("{} plugin", name),

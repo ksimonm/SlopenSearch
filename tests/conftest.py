@@ -74,7 +74,7 @@ def pytest_runtest_makereport(item, call):
     if report.failed and not RECORD_DIR:
         exchange = _reference_exchange(item.nodeid)
         if exchange:
-            report.sections.append(("what the reference OpenSearch 3.9.0 answered", exchange))
+            report.sections.append(("what the reference OpenSearch 3.10.1 answered", exchange))
 
 
 @pytest.fixture(scope="session")

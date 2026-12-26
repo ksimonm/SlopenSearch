@@ -189,7 +189,7 @@ pub(super) fn check(method: &str, path: &str, estimate: u64) -> Option<Response>
     let mut response = err_response(error);
     response.headers_mut().insert(
         "x-opensearch-version",
-        axum::http::HeaderValue::from_static("OpenSearch/3.9.0 (opensearch)"),
+        axum::http::HeaderValue::from_static("OpenSearch/3.10.1 (opensearch)"),
     );
     Some(response)
 }

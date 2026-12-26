@@ -924,7 +924,7 @@ def test_human_on_index_settings(client, idx):
     assert set(plain) == {"creation_date", "version"} and set(plain["version"]) == {"created"}
     assert list(human) == ["creation_date_string", "creation_date", "version"]
     assert list(human["version"]) == ["created_string", "created"]
-    assert human["version"]["created_string"] == "3.9.0"
+    assert human["version"]["created_string"] == "3.10.1"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", human["creation_date_string"])
 
 

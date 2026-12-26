@@ -400,7 +400,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if status == 0 {
 			status = 200
 		}
-		cw.h.Set("X-OpenSearch-Version", "OpenSearch/3.9.0 (opensearch)")
+		cw.h.Set("X-OpenSearch-Version", "OpenSearch/3.10.1 (opensearch)")
 		writeFinal(w, r, status, bytes.TrimRight(cw.buf.Bytes(), "\n"))
 	}
 	if ids := r.Header.Values("X-Opaque-Id"); len(ids) > 0 {
@@ -475,7 +475,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(cw.h.Get("Content-Type"), "application/json") {
 		body = respfmt.Process(cw.h, cw.ordered, r, status, body, model.NodeVersion)
 	}
-	cw.h.Set("X-OpenSearch-Version", "OpenSearch/3.9.0 (opensearch)")
+	cw.h.Set("X-OpenSearch-Version", "OpenSearch/3.10.1 (opensearch)")
 	writeFinal(w, r, status, body)
 }
 

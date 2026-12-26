@@ -1936,6 +1936,81 @@ impl SegmentSet {
         self.maybe_merge_tiers()
     }
 
+    pub fn add_segment_only(&mut self, seg: Arc<Segment>, visible: bool) -> io::Result<()> {
+        if visible && self.visible_len == self.segments.len() {
+            self.segments.push(seg);
+            self.visible_len = self.segments.len();
+        } else {
+            self.segments.push(seg);
+        }
+        self.save_manifest()
+    }
+
+    /// Selects a tier with >= 8 segments for lock-free merging and reserves `new_id`.
+    pub fn plan_merge(&mut self) -> Option<(PathBuf, u64, u8, Vec<Arc<Segment>>)> {
+        let dir = self.dir.clone()?;
+        const MERGE_FANOUT: usize = 8;
+        let mut found: Option<(u8, Vec<usize>)> = None;
+        for range in [
+            0..self.visible_len.min(self.segments.len()),
+            self.visible_len.min(self.segments.len())..self.segments.len(),
+        ] {
+            let mut tier_counts: HashMap<u8, Vec<usize>> = HashMap::new();
+            for i in range {
+                tier_counts.entry(self.segments[i].header.tier).or_default().push(i);
+            }
+            if let Some((&tier, idxs)) = tier_counts
+                .iter()
+                .filter(|(_, v)| v.len() >= MERGE_FANOUT)
+                .min_by_key(|(&t, _)| t)
+            {
+                found = Some((tier, idxs[..MERGE_FANOUT].to_vec()));
+                break;
+            }
+        }
+        let (tier, idxs) = found?;
+        let sources: Vec<Arc<Segment>> = idxs.iter().map(|&i| self.segments[i].clone()).collect();
+        let new_id = self.next_seg_id;
+        self.next_seg_id += 1;
+        Some((dir, new_id, tier.saturating_add(1), sources))
+    }
+
+    /// Atomically swaps `merged` in place of `sources` after lock-free `merge_segments`.
+    pub fn commit_merge(&mut self, sources: Vec<Arc<Segment>>, merged: Arc<Segment>) -> io::Result<()> {
+        let remove_ids: std::collections::HashSet<u64> =
+            sources.iter().map(|s| s.header.id).collect();
+        let old_dirs: Vec<PathBuf> = sources.iter().map(|s| s.dir.clone()).collect();
+        let mut replaced = false;
+        let mut removed_vis = 0usize;
+        let mut new_list = Vec::with_capacity(self.segments.len().saturating_sub(sources.len()) + 1);
+        for (i, s) in self.segments.drain(..).enumerate() {
+            if remove_ids.contains(&s.header.id) {
+                if !replaced {
+                    new_list.push(merged.clone());
+                    replaced = true;
+                }
+                if i < self.visible_len {
+                    removed_vis += 1;
+                }
+                continue;
+            }
+            new_list.push(s);
+        }
+        if !replaced {
+            new_list.push(merged);
+        }
+        self.segments = new_list;
+        if removed_vis > 0 {
+            self.visible_len = self.visible_len - removed_vis + 1;
+        }
+        self.save_manifest()?;
+        drop(sources);
+        for d in old_dirs {
+            let _ = fs::remove_dir_all(d);
+        }
+        Ok(())
+    }
+
     fn maybe_merge_tiers(&mut self) -> io::Result<()> {
         let Some(dir) = self.dir.clone() else { return Ok(()) };
         const MERGE_FANOUT: usize = 8;
