@@ -68,6 +68,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Lowercase repository name for GHCR
+        id: repo
+        run: echo "name=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - name: Build and push Docker image (${{ matrix.target }})
         uses: docker/build-push-action@v6
         with:
@@ -75,8 +78,8 @@ jobs:
           target: ${{ matrix.target }}
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:${{ matrix.target }}
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.target }}
+            ghcr.io/${{ steps.repo.outputs.name }}:${{ matrix.target }}
+            ghcr.io/${{ steps.repo.outputs.name }}:${{ github.ref_name }}-${{ matrix.target }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
