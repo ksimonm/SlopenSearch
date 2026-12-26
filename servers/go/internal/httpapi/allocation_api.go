@@ -223,6 +223,39 @@ func (s *Server) onNodeJoined(joinedNodeID string) {
 func (s *Server) indexAllocation(idx *model.Index) cluster.IndexAllocation {
 	snap := s.clusterSnapshot()
 	cfg := s.indexAllocationSettings(idx)
+	if snap.MultiNode && s.lastAlloc != nil {
+		if prev, ok := s.lastAlloc[idx.Name]; ok {
+			var cloned map[int]*cluster.AllocationOverride
+			for sh, copies := range prev.Shards {
+				if cur := cfg.Overrides[sh]; cur != nil && cur.LeftNodeID != "" {
+					continue
+				}
+				for _, c := range copies {
+					if c.State == "STARTED" && c.NodeID != "" {
+						if _, alive := snap.NodeByID(c.NodeID); !alive {
+							if cloned == nil {
+								cloned = make(map[int]*cluster.AllocationOverride, len(cfg.Overrides)+1)
+								for k, v := range cfg.Overrides {
+									cp := *v
+									cloned[k] = &cp
+								}
+							}
+							ov := cloned[sh]
+							if ov == nil {
+								ov = &cluster.AllocationOverride{}
+								cloned[sh] = ov
+							}
+							ov.LeftNodeID = c.NodeID
+							break
+						}
+					}
+				}
+			}
+			if cloned != nil {
+				cfg.Overrides = cloned
+			}
+		}
+	}
 	replicas := s.effectiveReplicas(idx, snap)
 	return cluster.AllocateIndex(snap, idx.Name, idx.NumShards(), replicas, cfg)
 }

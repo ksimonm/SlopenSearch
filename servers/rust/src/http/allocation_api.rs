@@ -270,7 +270,29 @@ pub(crate) fn on_node_joined(store: &mut Store, joined_node_id: &str) {
 
 pub(crate) fn index_allocation(store: &Store, idx: &Index) -> IndexAllocation {
     let snap = crate::cluster::snapshot();
-    let cfg = index_allocation_settings(store, idx);
+    let mut cfg = index_allocation_settings(store, idx);
+    if snap.multi_node {
+        if let Some(prev) = store.last_alloc.get(&idx.name) {
+            for (sh, copies) in prev.shards.iter().enumerate() {
+                if cfg
+                    .overrides
+                    .get(&sh)
+                    .is_some_and(|ov| !ov.left_node_id.is_empty())
+                {
+                    continue;
+                }
+                for c in copies {
+                    if c.state == "STARTED"
+                        && !c.node_id.is_empty()
+                        && snap.node_by_id(&c.node_id).is_none()
+                    {
+                        cfg.overrides.entry(sh).or_default().left_node_id = c.node_id.clone();
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let replicas = effective_replicas(idx, &snap);
     allocate_index(&snap, &idx.name, idx.num_shards().max(1) as usize, replicas, &cfg)
 }
