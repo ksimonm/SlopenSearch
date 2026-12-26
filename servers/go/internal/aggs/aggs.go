@@ -35,7 +35,69 @@ func resolveField(field, pathPrefix string) string {
 }
 
 func aggFieldValue(doc map[string]any, field, pathPrefix string) (any, bool) {
-	return search.AggDocValue(doc, resolveField(field, pathPrefix))
+	resolved := resolveField(field, pathPrefix)
+	idx, _ := doc["__slop_index"].(*model.Index)
+	_, isNested := doc["__slop_nested_ctx"]
+	if !isNested && idx != nil {
+		if !search.RootHoldsField(idx, field) {
+			return nil, false
+		}
+		// If this is a mapped multi-field (e.g. text field's .keyword) on a
+		// root document with indexed doc values, read only the indexed value
+		// so a dropped value (e.g. via ignore_above) does not fall back to the
+		// parent text field's fielddata tokens.
+		if dot := strings.LastIndex(resolved, "."); dot > 0 {
+			if id, _ := doc["__slop_id"].(string); id != "" && !idx.DocValues[id].IsNil() {
+				if pdef, ok := mapping.FieldDef(idx, resolved[:dot]); ok {
+					if mf, ok := pdef["fields"].(map[string]any); ok {
+						if _, hasSub := mf[resolved[dot+1:]]; hasSub {
+							v, ok := doc[resolved]
+							return v, ok
+						}
+					}
+				}
+			}
+		}
+	}
+	if isNested && idx != nil && pathPrefix != "" {
+		if !search.NestedIncludedInScope(idx, field, pathPrefix) {
+			return nil, false
+		}
+		if vals := collectNestedPathValues(doc, strings.Split(resolved, ".")); len(vals) > 0 {
+			if len(vals) == 1 {
+				return vals[0], true
+			}
+			return vals, true
+		}
+	}
+	return search.AggDocValue(doc, resolved)
+}
+
+func collectNestedPathValues(cur any, parts []string) []any {
+	if len(parts) == 0 {
+		if cur == nil {
+			return nil
+		}
+		if arr, ok := cur.([]any); ok {
+			return arr
+		}
+		return []any{cur}
+	}
+	switch t := cur.(type) {
+	case map[string]any:
+		v, ok := t[parts[0]]
+		if !ok {
+			return nil
+		}
+		return collectNestedPathValues(v, parts[1:])
+	case []any:
+		var out []any
+		for _, el := range t {
+			out = append(out, collectNestedPathValues(el, parts)...)
+		}
+		return out
+	}
+	return nil
 }
 
 // injectAliasValues copies field-alias values into the aggregation document
@@ -62,7 +124,7 @@ func injectAliasValues(mappings map[string]any, prefix string, doc map[string]an
 			if _, present := mapping.FieldValue(doc, path); present {
 				continue
 			}
-			if v, ok := mapping.FieldValue(doc, target); ok {
+			if v, ok := search.AggDocValue(doc, target); ok {
 				doc[path] = jsonv.DeepCopy(v)
 			}
 			continue
@@ -188,8 +250,8 @@ func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 					fields = map[string]aggField{}
 					fieldsByIndex[h.Idx] = fields
 				}
-				injectAliasValues(h.Idx.Mappings, "", d)
 				injectAggDocValues(h, d, fields)
+				injectAliasValues(h.Idx.Mappings, "", d)
 			}
 		}
 		if _, has := d["__slop_index"]; !has && h.Idx != nil {

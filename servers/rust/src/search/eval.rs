@@ -82,7 +82,18 @@ impl<'a> QueryCtx<'a> {
             None => return true,
         };
         match &self.scope_path {
-            Some(sp) => np == *sp,
+            Some(sp) => {
+                if np == *sp {
+                    return true;
+                }
+                if np.starts_with(&format!("{}.", sp)) {
+                    return mapping_field_def(self.idx, &np)
+                        .and_then(|d| d.get("include_in_parent"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                }
+                false
+            }
             None => mapping_field_def(self.idx, &np)
                 .map(|d| {
                     d.get("include_in_parent").and_then(|v| v.as_bool()) == Some(true)

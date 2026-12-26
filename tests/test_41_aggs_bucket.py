@@ -3416,3 +3416,81 @@ def test_multivalued_rare_terms_sub_aggregations_see_each_value(client, multi):
     res = _agg(client, multi, {"rare_terms": {"field": "n", "max_doc_count": 2},
                                "aggs": {"c": {"value_count": {"field": "n"}}}})
     assert [(b["key"], b["doc_count"], b["c"]["value"]) for b in res["buckets"]] == [(1, 1, 3), (2, 1, 1), (5, 2, 6)]
+
+
+def test_nested_root_visibility_and_include_in_root_parent(client, index_factory):
+    idx = index_factory(
+        mappings={
+            "properties": {
+                "items": {"type": "nested", "properties": {"name": {"type": "keyword"}}},
+                "obj": {"properties": {"items": {"type": "nested", "properties": {"name": {"type": "keyword"}}}}},
+                "in_root": {"type": "nested", "include_in_root": True, "properties": {"name": {"type": "keyword"}}},
+                "outer": {
+                    "type": "nested",
+                    "properties": {
+                        "inner": {
+                            "type": "nested",
+                            "include_in_parent": True,
+                            "properties": {"name": {"type": "keyword"}},
+                        }
+                    },
+                },
+            }
+        },
+        settings=SETTINGS,
+    )
+    r = client.put(
+        f"/{idx}/_doc/1",
+        json={
+            "items": {"name": "single_obj"},
+            "obj": {"items": [{"name": "under_obj"}]},
+            "in_root": [{"name": "r1"}],
+            "outer": [{"inner": [{"name": "p1"}]}],
+        },
+        params={"refresh": "true"},
+    )
+    assert r.status_code == 201, r.text
+
+    assert _agg(client, idx, {"terms": {"field": "items.name"}})["buckets"] == []
+    assert _agg(client, idx, {"terms": {"field": "obj.items.name"}})["buckets"] == []
+    assert _kc(_agg(client, idx, {"terms": {"field": "in_root.name"}})["buckets"]) == [("r1", 1)]
+
+    res = _agg(
+        client,
+        idx,
+        {"nested": {"path": "outer"}, "aggs": {"t": {"terms": {"field": "outer.inner.name"}}}},
+    )
+    assert _kc(res["t"]["buckets"]) == [("p1", 1)]
+
+    r = _search(
+        client,
+        idx,
+        {"query": {"nested": {"path": "outer", "query": {"term": {"outer.inner.name": "p1"}}}}},
+    )
+    assert r.status_code == 200, r.text
+    assert [h["_id"] for h in r.json()["hits"]["hits"]] == ["1"]
+
+
+def test_alias_into_object_array_and_ignore_above_keyword_multifield(client, index_factory):
+    idx = index_factory(
+        mappings={
+            "properties": {
+                "arr": {"properties": {"code": {"type": "keyword"}}},
+                "arr_code_alias": {"type": "alias", "path": "arr.code"},
+                "msg": {
+                    "type": "text",
+                    "fielddata": True,
+                    "fields": {"keyword": {"type": "keyword", "ignore_above": 5}},
+                },
+            }
+        },
+        settings=SETTINGS,
+    )
+    assert client.put(f"/{idx}/_doc/1", json={"arr": [{"code": "c1"}, {"code": "c2"}], "msg": "hello world"}).status_code == 201
+    assert client.put(f"/{idx}/_doc/2", json={"msg": "hi"}, params={"refresh": "true"}).status_code == 201
+
+    assert _kc(_agg(client, idx, {"terms": {"field": "arr_code_alias"}})["buckets"]) == [("c1", 1), ("c2", 1)]
+    assert _kc(_agg(client, idx, {"terms": {"field": "msg.keyword", "missing": "_M_"}})["buckets"]) == [
+        ("_M_", 1),
+        ("hi", 1),
+    ]

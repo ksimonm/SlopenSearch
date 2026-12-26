@@ -121,11 +121,9 @@ func missingFieldIn(idx *model.Index, field string, parts []string) missingField
 		f.analyzer, _ = def["analyzer"].(string)
 	}
 	// outside its nested context, a field below a nested object has none
-	for i := 1; i < len(parts) && !f.noValues; i++ {
-		def, ok := mapping.FieldDef(idx, strings.Join(parts[:i], "."))
-		if t, _ := def["type"].(string); ok && t == "nested" {
-			f.noValues = true
-		}
+	// unless include_in_root/include_in_parent exposes it at root
+	if !f.noValues && len(parts) > 1 && !search.RootHoldsField(idx, field) {
+		f.noValues = true
 	}
 	return f
 }

@@ -170,7 +170,9 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 	var present bool
 	var buf [1]any
 	if p.termChild != "" {
-		// a multi-field reads its own doc values when it has them
+		// a multi-field reads its own doc values when it has them; if the
+		// document was indexed and the multi-field has no doc values (e.g.
+		// dropped by ignore_above), do not fall back to the parent text field.
 		if vals, indexed := dv.GetInto(p.termRoot+"."+p.termChild, &buf); indexed {
 			switch len(vals) {
 			case 0:
@@ -179,6 +181,9 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 				return vals[0], true
 			}
 			return vals, true
+		}
+		if !dv.IsNil() {
+			return nil, false
 		}
 	}
 	if !p.termRootText {

@@ -152,10 +152,21 @@ fn doc_field_values_at(idx: &Index, doc: &Value, known_id: Option<&str>, field: 
         let p0 = n.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let elem = n.get("elem").cloned().unwrap_or(Value::Null);
         let rf = resolve_field(field, prefix);
-        if let Some(rest) = rf.strip_prefix(&format!("{}.", p0)) {
-            return values_of(agg_field_value(&elem, rest, ""));
+        let full = if rf.starts_with(&format!("{}.", p0)) || rf == p0 {
+            rf.to_string()
+        } else if !p0.is_empty() {
+            format!("{}.{}", p0, rf)
+        } else {
+            rf.to_string()
+        };
+        if let Some(rest) = full.strip_prefix(&format!("{}.", p0)) {
+            if !nested_included_in_scope(idx, &full, p0) {
+                return vec![];
+            }
+            let parts: Vec<&str> = rest.split('.').collect();
+            return collect_nested_elem_values(&elem, &parts);
         }
-        if rf == p0 {
+        if full == p0 {
             return values_of(Some(&elem));
         }
         return vec![];
@@ -1843,12 +1854,81 @@ fn collect_nested_paths(prefix: &str, def: &Value, out: &mut Vec<String>) {
         None => return,
     };
     if m.get("type").and_then(|v| v.as_str()) == Some("nested") {
-        out.push(prefix.to_string());
-        if let Some(props) = m.get("properties").and_then(|v| v.as_object()) {
-            for (name, d2) in props {
-                collect_nested_paths(&format!("{}.{}", prefix, name), d2, out);
-            }
+        let in_root = m.get("include_in_root").and_then(|v| v.as_bool()) == Some(true)
+            || (!prefix.contains('.')
+                && m.get("include_in_parent").and_then(|v| v.as_bool()) == Some(true));
+        if !in_root {
+            out.push(prefix.to_string());
         }
+    }
+    if let Some(props) = m.get("properties").and_then(|v| v.as_object()) {
+        for (name, d2) in props {
+            collect_nested_paths(&format!("{}.{}", prefix, name), d2, out);
+        }
+    }
+}
+
+fn nested_included_in_scope(idx: &Index, field: &str, scope_path: &str) -> bool {
+    let parts: Vec<&str> = field.split('.').collect();
+    if parts.len() <= 1 {
+        return true;
+    }
+    let mut cur = match idx.mappings.get("properties").and_then(|v| v.as_object()) {
+        Some(p) => p,
+        None => return true,
+    };
+    let mut prefix = String::new();
+    let mut below_scope = scope_path.is_empty();
+    for i in 0..parts.len() - 1 {
+        let def = match cur.get(parts[i]).and_then(|v| v.as_object()) {
+            Some(d) => d,
+            None => return true,
+        };
+        if prefix.is_empty() {
+            prefix.push_str(parts[i]);
+        } else {
+            prefix.push('.');
+            prefix.push_str(parts[i]);
+        }
+        if below_scope && def.get("type").and_then(|v| v.as_str()) == Some("nested") {
+            let in_parent = def.get("include_in_parent").and_then(|v| v.as_bool()) == Some(true);
+            let in_root = def.get("include_in_root").and_then(|v| v.as_bool()) == Some(true);
+            if scope_path.is_empty() {
+                if !in_root && !(i == 0 && in_parent) {
+                    return false;
+                }
+            } else if !in_parent {
+                return false;
+            }
+        } else if prefix == scope_path {
+            below_scope = true;
+        }
+        match def.get("properties").and_then(|v| v.as_object()) {
+            Some(sub) => cur = sub,
+            None => return true,
+        }
+    }
+    true
+}
+
+fn collect_nested_elem_values(cur: &Value, parts: &[&str]) -> Vec<Value> {
+    if parts.is_empty() {
+        return match cur {
+            Value::Null => vec![],
+            Value::Array(a) => a.iter().filter(|v| !v.is_null()).cloned().collect(),
+            other => vec![other.clone()],
+        };
+    }
+    match cur {
+        Value::Object(m) => match m.get(parts[0]) {
+            Some(v) => collect_nested_elem_values(v, &parts[1..]),
+            None => vec![],
+        },
+        Value::Array(a) => a
+            .iter()
+            .flat_map(|el| collect_nested_elem_values(el, parts))
+            .collect(),
+        _ => vec![],
     }
 }
 

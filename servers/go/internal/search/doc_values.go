@@ -25,9 +25,61 @@ func AggDocValue(doc map[string]any, path string) (any, bool) {
 }
 
 // RootHoldsField is whether a root document holds field's values: not when
-// it is inside a nested object, whose own documents hold them.
+// it is inside a nested object, unless include_in_root/include_in_parent exposes it.
 func RootHoldsField(idx *model.Index, field string) bool {
-	return !fieldUnderNested(idx, field)
+	if !fieldUnderNested(idx, field) {
+		return true
+	}
+	return nestedIncludedInRoot(idx, field)
+}
+
+// NestedIncludedInScope reports whether field is visible inside a nested
+// aggregation/query at scopePath (empty string means root).
+func NestedIncludedInScope(idx *model.Index, field, scopePath string) bool {
+	if idx == nil || !strings.Contains(field, ".") {
+		return true
+	}
+	props, _ := idx.Mappings["properties"].(map[string]any)
+	cur := props
+	parts := strings.Split(field, ".")
+	prefix := ""
+	belowScope := scopePath == ""
+	for i := 0; i < len(parts)-1; i++ {
+		def, ok := cur[parts[i]].(map[string]any)
+		if !ok {
+			return true
+		}
+		if prefix == "" {
+			prefix = parts[i]
+		} else {
+			prefix += "." + parts[i]
+		}
+		if belowScope {
+			if t, _ := def["type"].(string); t == "nested" {
+				inParent, _ := def["include_in_parent"].(bool)
+				inRoot, _ := def["include_in_root"].(bool)
+				if scopePath == "" {
+					if !inRoot && !(i == 0 && inParent) {
+						return false
+					}
+				} else if !inParent {
+					return false
+				}
+			}
+		} else if prefix == scopePath {
+			belowScope = true
+		}
+		sub, _ := def["properties"].(map[string]any)
+		if sub == nil {
+			return true
+		}
+		cur = sub
+	}
+	return true
+}
+
+func nestedIncludedInRoot(idx *model.Index, field string) bool {
+	return NestedIncludedInScope(idx, field, "")
 }
 
 // sortedSetTypes are the field types whose doc values OpenSearch keeps as a
