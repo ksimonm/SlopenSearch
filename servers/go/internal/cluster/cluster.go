@@ -321,6 +321,8 @@ type Manager struct {
 	baseOpSeq        int64
 	appliedSeqs      map[int64]bool
 	opLog            []replicatedOp
+	opLogBytes       int64
+	opLogMaxBytes    int64
 	syncingOpLog     bool
 	applyMu          sync.Mutex
 	onNodeLeft       func(string)
@@ -383,7 +385,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 	rpcTimeoutMs := envInt64("SLOP_TRANSPORT_TIMEOUT_MS", max(2500, 4*(delayMs+jitterMs)+1200))
 	elecBaseMs := envInt64("SLOP_ELECTION_TIMEOUT_MS", max(250, 4*(delayMs+jitterMs)+250))
-	leaderPingMs := max(1500, 6*(delayMs+jitterMs)+1000)
+	leaderPingMs := envInt64("SLOP_LEADER_PING_TIMEOUT_MS", max(1500, max(elecBaseMs*2, 6*(delayMs+jitterMs)+1000)))
 
 	m := &Manager{
 		cfg:               cfg,
@@ -404,6 +406,7 @@ func New(cfg Config) (*Manager, error) {
 		opSeq:             meta.OpSeq,
 		baseOpSeq:         meta.OpSeq,
 		appliedSeqs:       map[int64]bool{},
+		opLogMaxBytes:     envInt64("SLOP_OPLOG_MAX_BYTES", 64*1024*1024),
 		peers:             map[string]NodeInfo{local.ID: local},
 		peerSeen:          map[string]time.Time{local.ID: time.Now()},
 		lastLeaderPing:    time.Now(),
@@ -1232,10 +1235,18 @@ func (m *Manager) sendHeartbeats() {
 		}
 	}
 
+	var ackMu sync.Mutex
 	ackedEligible := 1 // self
+	steppedDown := false
+	var wg sync.WaitGroup
 	for _, p := range targets {
-		var resp heartbeatResp
-		if m.doRPC(http.MethodPost, p.TransportAddr, "/_transport/heartbeat", req, &resp) {
+		wg.Add(1)
+		go func(peer NodeInfo) {
+			defer wg.Done()
+			var resp heartbeatResp
+			if !m.doRPC(http.MethodPost, peer.TransportAddr, "/_transport/heartbeat", req, &resp) {
+				return
+			}
 			if resp.Term > req.Term {
 				m.mu.Lock()
 				if resp.Term > m.term {
@@ -1246,6 +1257,9 @@ func (m *Manager) sendHeartbeats() {
 					_ = m.saveMetaLocked()
 				}
 				m.mu.Unlock()
+				ackMu.Lock()
+				steppedDown = true
+				ackMu.Unlock()
 				return
 			}
 			if resp.OK {
@@ -1256,11 +1270,17 @@ func (m *Manager) sendHeartbeats() {
 					m.peerSeen[resp.Node.ID] = time.Now()
 				}
 				m.mu.Unlock()
-				if !decom && p.HasRole("cluster_manager") {
+				if !decom && peer.HasRole("cluster_manager") {
+					ackMu.Lock()
 					ackedEligible++
+					ackMu.Unlock()
 				}
 			}
-		}
+		}(p)
+	}
+	wg.Wait()
+	if steppedDown {
+		return
 	}
 	m.mu.Lock()
 	if m.managerID == m.local.ID {
@@ -1391,11 +1411,27 @@ func (m *Manager) applyReplicatedOp(f forwardedReq) forwardedResp {
 		if f.Seq > m.opSeq {
 			m.opSeq = f.Seq
 		}
-		m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
+		m.appendOpLogLocked(replicatedOp{Seq: f.Seq, Req: f})
 		_ = m.saveMetaLocked()
 		m.mu.Unlock()
 	}
 	return resp
+}
+
+func (m *Manager) appendOpLogLocked(op replicatedOp) {
+	sz := int64(len(op.Req.Body) + len(op.Req.RequestURI) + 128)
+	m.opLog = append(m.opLog, op)
+	m.opLogBytes += sz
+	limit := m.opLogMaxBytes
+	if limit <= 0 {
+		limit = 64 * 1024 * 1024
+	}
+	for len(m.opLog) > 1 && m.opLogBytes > limit {
+		dropped := m.opLog[0]
+		m.opLogBytes -= int64(len(dropped.Req.Body) + len(dropped.Req.RequestURI) + 128)
+		m.opLog[0] = replicatedOp{}
+		m.opLog = m.opLog[1:]
+	}
 }
 
 func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
@@ -1450,7 +1486,7 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 		m.opSeq++
 		f.Seq = m.opSeq
 		m.appliedSeqs[f.Seq] = true
-		m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
+		m.appendOpLogLocked(replicatedOp{Seq: f.Seq, Req: f})
 		_ = m.saveMetaLocked()
 		m.mu.Unlock()
 	}

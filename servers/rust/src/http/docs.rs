@@ -2577,9 +2577,12 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             successful_shards += cnt;
             None
         };
+        let all_shards_active = active_shard_set
+            .as_ref()
+            .map_or(true, |set| set.len() as i64 == idx.num_shards());
         if match_all
             && search_alias_filter(idx, name).is_none()
-            && active_shard_set.is_none()
+            && all_shards_active
             && pref_shards.is_none()
             && routing_tokens.is_none()
         {

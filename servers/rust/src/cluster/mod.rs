@@ -312,7 +312,9 @@ struct Inner {
     op_seq: i64,
     base_op_seq: i64,
     applied_seqs: HashSet<i64>,
-    op_log: Vec<ReplicatedOp>,
+    op_log: std::collections::VecDeque<ReplicatedOp>,
+    op_log_bytes: usize,
+    op_log_max_bytes: usize,
     syncing_op_log: bool,
     decom_attr: String,
     decom_value: String,
@@ -430,7 +432,12 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
         "SLOP_ELECTION_TIMEOUT_MS",
         (4 * (delay_ms + jitter_ms) + 250).max(250),
     );
-    let leader_ping_ms = (6 * (delay_ms + jitter_ms) + 1000).max(1500);
+    let leader_ping_ms = env_u64(
+        "SLOP_LEADER_PING_TIMEOUT_MS",
+        (6 * (delay_ms + jitter_ms) + 1000)
+            .max(election_base_ms * 2)
+            .max(1500),
+    );
 
     let mgr = Arc::new(ClusterManager {
         cfg,
@@ -464,7 +471,9 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
             op_seq: meta.op_seq,
             base_op_seq: meta.op_seq,
             applied_seqs: HashSet::new(),
-            op_log: Vec::new(),
+            op_log: std::collections::VecDeque::new(),
+            op_log_bytes: 0,
+            op_log_max_bytes: env_u64("SLOP_OPLOG_MAX_BYTES", 64 * 1024 * 1024) as usize,
             syncing_op_log: false,
             decom_attr: String::new(),
             decom_value: String::new(),
@@ -594,6 +603,7 @@ impl ClusterManager {
             .route("/_transport/apply", post(handle_apply))
             .route("/_transport/forward", post(handle_forward))
             .route("/_transport/oplog", get(handle_oplog))
+            .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
             .with_state(self.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -1048,38 +1058,55 @@ impl ClusterManager {
             self.notify_node_left(id);
         }
 
-        let mut acked_eligible = 1usize;
-        for p in targets {
-            if let Some(resp) =
-                self.do_rpc::<HeartbeatResp>("POST", &p.transport_addr, "/_transport/heartbeat", Some(&req_bytes))
-            {
-                if resp.term > req_term {
-                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if resp.term > g.term {
-                        g.term = resp.term;
-                        g.voted_for.clear();
-                        g.manager_id.clear();
-                        g.has_quorum = false;
-                        self.save_meta_locked(&g);
+        let acked_eligible = std::sync::atomic::AtomicUsize::new(1);
+        let stepped_down = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for p in &targets {
+                let req_bytes = &req_bytes;
+                let acked = &acked_eligible;
+                let stepped = &stepped_down;
+                s.spawn(move || {
+                    let Some(resp) = self.do_rpc::<HeartbeatResp>(
+                        "POST",
+                        &p.transport_addr,
+                        "/_transport/heartbeat",
+                        Some(req_bytes),
+                    ) else {
+                        return;
+                    };
+                    if resp.term > req_term {
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if resp.term > g.term {
+                            g.term = resp.term;
+                            g.voted_for.clear();
+                            g.manager_id.clear();
+                            g.has_quorum = false;
+                            self.save_meta_locked(&g);
+                        }
+                        stepped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
                     }
-                    return;
-                }
-                if resp.ok {
-                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let decom = g.detached
-                        || (!g.decom_attr.is_empty()
-                            && resp.node.attrs.get(&g.decom_attr).map(|s| s.as_str())
-                                == Some(g.decom_value.as_str()));
-                    if !decom {
-                        g.peers.insert(resp.node.id.clone(), resp.node.clone());
-                        g.peer_seen.insert(resp.node.id, Instant::now());
-                        if p.has_role("cluster_manager") {
-                            acked_eligible += 1;
+                    if resp.ok {
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let decom = g.detached
+                            || (!g.decom_attr.is_empty()
+                                && resp.node.attrs.get(&g.decom_attr).map(|s| s.as_str())
+                                    == Some(g.decom_value.as_str()));
+                        if !decom {
+                            g.peers.insert(resp.node.id.clone(), resp.node.clone());
+                            g.peer_seen.insert(resp.node.id, Instant::now());
+                            if p.has_role("cluster_manager") {
+                                acked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
-                }
+                });
             }
+        });
+        if stepped_down.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
         }
+        let acked_eligible = acked_eligible.load(std::sync::atomic::Ordering::Relaxed);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.manager_id == g.local.id {
             if acked_eligible < needed {
@@ -1495,10 +1522,13 @@ impl ClusterManager {
                 g.op_seq += 1;
                 f.seq = g.op_seq;
                 g.applied_seqs.insert(f.seq);
-                g.op_log.push(ReplicatedOp {
-                    seq: f.seq,
-                    req: f.clone(),
-                });
+                push_op_log_locked(
+                    &mut g,
+                    ReplicatedOp {
+                        seq: f.seq,
+                        req: f.clone(),
+                    },
+                );
                 self.save_meta_locked(&g);
             }
             resp
@@ -1568,10 +1598,23 @@ impl ClusterManager {
             if seq > g.op_seq {
                 g.op_seq = seq;
             }
-            g.op_log.push(ReplicatedOp { seq, req });
+            push_op_log_locked(&mut g, ReplicatedOp { seq, req });
             self.save_meta_locked(&g);
         }
         resp
+    }
+}
+
+fn push_op_log_locked(g: &mut Inner, op: ReplicatedOp) {
+    let sz = op.req.body.len() + op.req.request_uri.len() + 128;
+    g.op_log.push_back(op);
+    g.op_log_bytes += sz;
+    let limit = g.op_log_max_bytes.max(1024 * 1024);
+    while g.op_log.len() > 1 && g.op_log_bytes > limit {
+        if let Some(old) = g.op_log.pop_front() {
+            let osz = old.req.body.len() + old.req.request_uri.len() + 128;
+            g.op_log_bytes = g.op_log_bytes.saturating_sub(osz);
+        }
     }
 }
 
@@ -1651,4 +1694,66 @@ pub async fn coordinate_write(
     out.headers_mut()
         .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_op_log_evicts_oldest_over_byte_cap() {
+        let local = NodeInfo {
+            id: "n1".into(),
+            name: "n1".into(),
+            roles: vec!["cluster_manager".into(), "data".into()],
+            attrs: BTreeMap::new(),
+            http_addr: "127.0.0.1:9200".into(),
+            transport_addr: "127.0.0.1:9300".into(),
+            cluster_name: "c".into(),
+        };
+        let mut g = Inner {
+            local,
+            cluster_uuid: "u".into(),
+            term: 1,
+            voted_for: String::new(),
+            manager_id: String::new(),
+            has_quorum: true,
+            peers: HashMap::new(),
+            peer_seen: HashMap::new(),
+            last_leader_ping: Instant::now(),
+            election_timeout: Duration::from_millis(500),
+            committed_config: vec![],
+            accepted_config: vec![],
+            voting_exclusions: vec![],
+            op_seq: 0,
+            base_op_seq: 0,
+            applied_seqs: HashSet::new(),
+            op_log: std::collections::VecDeque::new(),
+            op_log_bytes: 0,
+            op_log_max_bytes: 2 * 1024 * 1024,
+            syncing_op_log: false,
+            decom_attr: String::new(),
+            decom_value: String::new(),
+            detached: false,
+        };
+        for i in 1..=10i64 {
+            push_op_log_locked(
+                &mut g,
+                ReplicatedOp {
+                    seq: i,
+                    req: ForwardedReq {
+                        seq: i,
+                        forwarded: false,
+                        method: "POST".into(),
+                        request_uri: "/idx/_bulk".into(),
+                        content_type: "application/x-ndjson".into(),
+                        body: vec![0u8; 512 * 1024],
+                    },
+                },
+            );
+        }
+        assert!(g.op_log_bytes <= 2 * 1024 * 1024);
+        assert_eq!(g.op_log.back().unwrap().seq, 10);
+        assert!(g.op_log.front().unwrap().seq > 1);
+    }
 }

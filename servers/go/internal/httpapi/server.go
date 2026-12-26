@@ -1488,7 +1488,8 @@ func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string
 				successfulShards += idx.NumShards()
 			}
 		}
-		if matchAll && searchAliasFilter(idx, name) == nil && sf == nil && activeShardSet == nil {
+		allShardsActive := activeShardSet == nil || len(activeShardSet) == idx.NumShards()
+		if matchAll && searchAliasFilter(idx, name) == nil && sf == nil && allShardsActive {
 			total += idx.VisibleDocCount()
 			continue
 		}

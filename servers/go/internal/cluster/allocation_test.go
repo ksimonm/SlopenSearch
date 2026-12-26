@@ -160,3 +160,25 @@ func TestAllocationFiltersAndTotalShardsPerNode(t *testing.T) {
 		t.Fatalf("expected 2 started and 1 unassigned (limit=2), got %d started, %d unassigned", started, unassigned)
 	}
 }
+
+func TestOpLogByteBound(t *testing.T) {
+	m := &Manager{opLogMaxBytes: 1024}
+	for i := int64(1); i <= 20; i++ {
+		m.appendOpLogLocked(replicatedOp{
+			Seq: i,
+			Req: forwardedReq{
+				RequestURI: "/idx/_bulk",
+				Body:       make([]byte, 300),
+			},
+		})
+	}
+	if m.opLogBytes > 1024 {
+		t.Fatalf("opLogBytes=%d exceeded cap 1024", m.opLogBytes)
+	}
+	if len(m.opLog) == 0 || m.opLog[len(m.opLog)-1].Seq != 20 {
+		t.Fatalf("expected newest op seq=20 retained, got %d ops", len(m.opLog))
+	}
+	if m.opLog[0].Seq <= 1 {
+		t.Fatalf("expected oldest ops to be evicted, first seq=%d", m.opLog[0].Seq)
+	}
+}
