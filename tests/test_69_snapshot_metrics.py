@@ -16,7 +16,7 @@ def test_snapshot_repo_crud_and_verify(client, tmp_path):
     loc = str(tmp_path / "snap-repo")
 
     # Reject unsupported repo type
-    r = client.put(f"/_snapshot/{repo}", json={"type": "s3", "settings": {"bucket": "b"}})
+    r = client.put(f"/_snapshot/{repo}", json={"type": "gcs", "settings": {"bucket": "b"}})
     assert r.status_code == 400, r.text
 
     # Reject missing location

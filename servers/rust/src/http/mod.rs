@@ -18,6 +18,7 @@ pub(crate) mod docs;
 pub(crate) mod human;
 pub(crate) mod hybrid;
 pub(crate) mod ingest_api;
+pub(crate) mod ism;
 pub(crate) mod knn_api;
 pub(crate) mod maintenance;
 pub(crate) mod memory_breaker;
@@ -31,6 +32,7 @@ pub(crate) mod reindex;
 pub(crate) mod resize;
 pub(crate) mod resolve_index;
 pub(crate) mod rollover;
+pub(crate) mod s3_client;
 pub(crate) mod script_meta;
 pub(crate) mod scripts;
 pub(crate) mod scroll_pages;
@@ -734,6 +736,9 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         "_plugins" if segs.len() >= 2 && segs[1] == "_knn" => return knn_api::handle(store, req, &segs[2..]),
         "_plugins" if segs.len() >= 2 && (segs[1] == "_sql" || segs[1] == "_ppl") => {
             return sql_ppl::handle(store, req, &segs[1..]);
+        }
+        "_plugins" if segs.len() >= 2 && segs[1] == "_ism" => {
+            return ism::handle(store, req, &segs[1..]);
         }
         "_mget" => return docs::handle_mget(store, req, ""),
         "_mtermvectors" => return docs::handle_mtermvectors(store, req, ""),

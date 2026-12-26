@@ -160,48 +160,64 @@ fn put_snapshot_repo(store: &mut Store, req: &Req, repo: &str) -> Response {
         Err(e) => return err_response(e),
     };
     let typ = body.get("type").and_then(Value::as_str).unwrap_or("");
-    if typ != "fs" {
-        return err_response(ApiError::new(
-            "repository_exception",
-            &format!("[{}] unknown repository type [{}] (supported: [fs])", repo, typ),
-            400,
-        ));
-    }
     let settings = body
         .get("settings")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let loc = settings
-        .get("location")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if loc.is_empty() {
-        return err_response(ApiError::new(
+    match typ {
+        "fs" => {
+            let loc = settings
+                .get("location")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if loc.is_empty() {
+                return err_response(ApiError::new(
+                    "repository_exception",
+                    &format!("[{}] location setting is required for [fs] repository", repo),
+                    400,
+                ));
+            }
+            if let Err(e) = fs::create_dir_all(&loc) {
+                return err_response(ApiError::new(
+                    "repository_verification_exception",
+                    &format!(
+                        "[{}] failed to create repository location [{}]: {}",
+                        repo, loc, e
+                    ),
+                    500,
+                ));
+            }
+            let mut stored_settings = settings;
+            stored_settings.insert("location".to_string(), Value::String(loc));
+            store.snapshot_repos.insert(
+                repo.to_string(),
+                json!({"type": "fs", "settings": Value::Object(stored_settings)}),
+            );
+            json_response(200, json!({"acknowledged": true}))
+        }
+        "s3" => {
+            if let Err(e) = crate::http::s3_client::parse_s3_config(&settings) {
+                return err_response(ApiError::new(
+                    "repository_exception",
+                    &format!("[{}] {}", repo, e),
+                    400,
+                ));
+            }
+            store.snapshot_repos.insert(
+                repo.to_string(),
+                json!({"type": "s3", "settings": Value::Object(settings)}),
+            );
+            json_response(200, json!({"acknowledged": true}))
+        }
+        _ => err_response(ApiError::new(
             "repository_exception",
-            &format!("[{}] location setting is required for [fs] repository", repo),
+            &format!("[{}] unknown repository type [{}] (supported: [fs, s3])", repo, typ),
             400,
-        ));
+        )),
     }
-    if let Err(e) = fs::create_dir_all(&loc) {
-        return err_response(ApiError::new(
-            "repository_verification_exception",
-            &format!(
-                "[{}] failed to create repository location [{}]: {}",
-                repo, loc, e
-            ),
-            500,
-        ));
-    }
-    let mut stored_settings = settings;
-    stored_settings.insert("location".to_string(), Value::String(loc));
-    store.snapshot_repos.insert(
-        repo.to_string(),
-        json!({"type": "fs", "settings": Value::Object(stored_settings)}),
-    );
-    json_response(200, json!({"acknowledged": true}))
 }
 
 fn get_snapshot_repos(store: &Store, spec: &str) -> Response {
@@ -242,6 +258,51 @@ fn get_snapshot_repos(store: &Store, spec: &str) -> Response {
     json_response(200, Value::Object(out))
 }
 
+fn repo_s3_config(
+    store: &Store,
+    repo: &str,
+) -> Result<Option<crate::http::s3_client::S3RepoConfig>, ApiError> {
+    let Some(cfg) = store.snapshot_repos.get(repo) else {
+        return Err(ApiError::new(
+            "repository_missing_exception",
+            &format!("[{}] missing", repo),
+            404,
+        ));
+    };
+    if cfg.get("type").and_then(Value::as_str) != Some("s3") {
+        return Ok(None);
+    }
+    let settings = cfg
+        .get("settings")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    crate::http::s3_client::parse_s3_config(&settings)
+        .map(Some)
+        .map_err(|e| ApiError::new("repository_exception", &e, 400))
+}
+
+fn encode_snapshot_bytes(sf: &SnapshotFile, compress: bool) -> Result<Vec<u8>, String> {
+    let raw = serde_json::to_vec(sf).map_err(|e| e.to_string())?;
+    if !compress {
+        return Ok(raw);
+    }
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())
+}
+
+fn decode_snapshot_bytes(raw: &[u8], gz: bool) -> Result<SnapshotFile, String> {
+    if gz {
+        let mut dec = GzDecoder::new(raw);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&out).map_err(|e| e.to_string())
+    } else {
+        serde_json::from_slice(raw).map_err(|e| e.to_string())
+    }
+}
+
 fn repo_location(store: &Store, repo: &str) -> Result<(PathBuf, bool), ApiError> {
     let Some(cfg) = store.snapshot_repos.get(repo) else {
         return Err(ApiError::new(
@@ -264,6 +325,22 @@ fn repo_location(store: &Store, repo: &str) -> Result<(PathBuf, bool), ApiError>
 }
 
 fn verify_snapshot_repo(store: &Store, repo: &str) -> Response {
+    match repo_s3_config(store, repo) {
+        Err(e) => return err_response(e),
+        Ok(Some(s3)) => {
+            let probe = format!("{}.slop-verify-{}", s3.base_path, now_millis());
+            if let Err(e) = s3.put_object(&probe, b"ok") {
+                return err_response(ApiError::new(
+                    "repository_verification_exception",
+                    &format!("[{}] S3 repository is not writable: {}", repo, e),
+                    500,
+                ));
+            }
+            let _ = s3.delete_object(&probe);
+            return json_response(200, json!({"nodes": { NODE_ID: {"name": NODE_NAME} }}));
+        }
+        Ok(None) => {}
+    }
     let (loc, _) = match repo_location(store, repo) {
         Ok(v) => v,
         Err(e) => return err_response(e),
@@ -365,17 +442,36 @@ fn create_snapshot(store: &Store, req: &Req, repo: &str, snap: &str) -> Response
             400,
         ));
     }
-    let (loc, compress) = match repo_location(store, repo) {
+    let s3_opt = match repo_s3_config(store, repo) {
         Ok(v) => v,
         Err(e) => return err_response(e),
     };
-    if find_snapshot_file(&loc, snap).is_some() {
-        return err_response(ApiError::new(
-            "invalid_snapshot_name_exception",
-            &format!("[{}:{}] snapshot with the same name already exists", repo, snap),
-            400,
-        ));
-    }
+    let (loc, compress) = if let Some(ref s3) = s3_opt {
+        for ext in [".json.gz", ".json"] {
+            let key = format!("{}{}{}{}", s3.base_path, SNAPSHOT_FILE_PREFIX, snap, ext);
+            if matches!(s3.get_object(&key), Ok(Some(_))) {
+                return err_response(ApiError::new(
+                    "invalid_snapshot_name_exception",
+                    &format!("[{}:{}] snapshot with the same name already exists", repo, snap),
+                    400,
+                ));
+            }
+        }
+        (PathBuf::new(), s3.compress)
+    } else {
+        let (loc, compress) = match repo_location(store, repo) {
+            Ok(v) => v,
+            Err(e) => return err_response(e),
+        };
+        if find_snapshot_file(&loc, snap).is_some() {
+            return err_response(ApiError::new(
+                "invalid_snapshot_name_exception",
+                &format!("[{}:{}] snapshot with the same name already exists", repo, snap),
+                400,
+            ));
+        }
+        (loc, compress)
+    };
     let body = match parse_json_obj(req) {
         Ok(b) => b,
         Err(e) => return err_response(e),
@@ -531,13 +627,29 @@ fn create_snapshot(store: &Store, req: &Req, repo: &str, snap: &str) -> Response
         index_data,
         global_state,
     };
-    let dst = snapshot_file_path(&loc, snap, compress);
-    if let Err(e) = write_snapshot_file_atomic(&dst, &sf, compress) {
-        return err_response(ApiError::new(
-            "snapshot_exception",
-            &format!("[{}:{}] failed to write snapshot: {}", repo, snap, e),
-            500,
-        ));
+    if let Some(ref s3) = s3_opt {
+        let ext = if compress { ".json.gz" } else { ".json" };
+        let key = format!("{}{}{}{}", s3.base_path, SNAPSHOT_FILE_PREFIX, snap, ext);
+        let data = match encode_snapshot_bytes(&sf, compress) {
+            Ok(d) => d,
+            Err(e) => return err_response(ApiError::new("snapshot_exception", &e, 500)),
+        };
+        if let Err(e) = s3.put_object(&key, &data) {
+            return err_response(ApiError::new(
+                "snapshot_exception",
+                &format!("[{}:{}] failed to upload snapshot to S3: {}", repo, snap, e),
+                500,
+            ));
+        }
+    } else {
+        let dst = snapshot_file_path(&loc, snap, compress);
+        if let Err(e) = write_snapshot_file_atomic(&dst, &sf, compress) {
+            return err_response(ApiError::new(
+                "snapshot_exception",
+                &format!("[{}:{}] failed to write snapshot: {}", repo, snap, e),
+                500,
+            ));
+        }
     }
     if req.bool_param("wait_for_completion") {
         json_response(200, json!({"snapshot": info}))
@@ -547,6 +659,71 @@ fn create_snapshot(store: &Store, req: &Req, repo: &str, snap: &str) -> Response
 }
 
 fn get_snapshots(store: &Store, repo: &str, spec: &str) -> Response {
+    match repo_s3_config(store, repo) {
+        Err(e) => return err_response(e),
+        Ok(Some(s3)) => {
+            if spec == "_all" || spec == "*" {
+                let prefix = format!("{}{}", s3.base_path, SNAPSHOT_FILE_PREFIX);
+                let keys = match s3.list_keys(&prefix) {
+                    Ok(k) => k,
+                    Err(e) => return err_response(ApiError::new("repository_exception", &e, 500)),
+                };
+                let mut out: Vec<Value> = Vec::new();
+                for k in keys {
+                    if !k.ends_with(".json.gz") && !k.ends_with(".json") {
+                        continue;
+                    }
+                    if let Ok(Some(raw)) = s3.get_object(&k) {
+                        if let Ok(sf) = decode_snapshot_bytes(&raw, k.ends_with(".gz")) {
+                            out.push(sf.snapshot);
+                        }
+                    }
+                }
+                out.sort_by(|a, b| {
+                    let sa = a.get("snapshot").and_then(Value::as_str).unwrap_or("");
+                    let sb = b.get("snapshot").and_then(Value::as_str).unwrap_or("");
+                    sa.cmp(sb)
+                });
+                return json_response(200, json!({"snapshots": out}));
+            }
+            let mut out = Vec::new();
+            for raw in spec.split(',') {
+                let name = raw.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let mut found_sf: Option<SnapshotFile> = None;
+                for ext in [".json.gz", ".json"] {
+                    let key = format!("{}{}{}{}", s3.base_path, SNAPSHOT_FILE_PREFIX, name, ext);
+                    match s3.get_object(&key) {
+                        Ok(Some(raw)) => match decode_snapshot_bytes(&raw, ext.ends_with(".gz")) {
+                            Ok(sf) => {
+                                found_sf = Some(sf);
+                                break;
+                            }
+                            Err(e) => {
+                                return err_response(ApiError::new("snapshot_exception", &e, 500));
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(e) => return err_response(ApiError::new("snapshot_exception", &e, 500)),
+                    }
+                }
+                match found_sf {
+                    Some(sf) => out.push(sf.snapshot),
+                    None => {
+                        return err_response(ApiError::new(
+                            "snapshot_missing_exception",
+                            &format!("[{}:{}] is missing", repo, name),
+                            404,
+                        ));
+                    }
+                }
+            }
+            return json_response(200, json!({"snapshots": out}));
+        }
+        Ok(None) => {}
+    }
     let (loc, _) = match repo_location(store, repo) {
         Ok(v) => v,
         Err(e) => return err_response(e),
@@ -603,6 +780,31 @@ fn get_snapshot_status(store: &Store, repo: &str) -> Response {
 }
 
 fn delete_snapshot(store: &Store, repo: &str, snap: &str) -> Response {
+    match repo_s3_config(store, repo) {
+        Err(e) => return err_response(e),
+        Ok(Some(s3)) => {
+            let mut deleted = false;
+            for ext in [".json.gz", ".json"] {
+                let key = format!("{}{}{}{}", s3.base_path, SNAPSHOT_FILE_PREFIX, snap, ext);
+                if matches!(s3.get_object(&key), Ok(Some(_))) {
+                    if let Err(e) = s3.delete_object(&key) {
+                        return err_response(ApiError::new("snapshot_exception", &e, 500));
+                    }
+                    deleted = true;
+                    break;
+                }
+            }
+            if !deleted {
+                return err_response(ApiError::new(
+                    "snapshot_missing_exception",
+                    &format!("[{}:{}] is missing", repo, snap),
+                    404,
+                ));
+            }
+            return json_response(200, json!({"acknowledged": true}));
+        }
+        Ok(None) => {}
+    }
     let (loc, _) = match repo_location(store, repo) {
         Ok(v) => v,
         Err(e) => return err_response(e),
@@ -621,20 +823,52 @@ fn delete_snapshot(store: &Store, repo: &str, snap: &str) -> Response {
 }
 
 fn restore_snapshot(store: &mut Store, req: &Req, repo: &str, snap: &str) -> Response {
-    let (loc, _) = match repo_location(store, repo) {
-        Ok(v) => v,
+    let sf = match repo_s3_config(store, repo) {
         Err(e) => return err_response(e),
-    };
-    let Some(p) = find_snapshot_file(&loc, snap) else {
-        return err_response(ApiError::new(
-            "snapshot_missing_exception",
-            &format!("[{}:{}] is missing", repo, snap),
-            404,
-        ));
-    };
-    let sf = match read_snapshot_file(&p) {
-        Ok(s) => s,
-        Err(e) => return err_response(ApiError::new("snapshot_exception", &e, 500)),
+        Ok(Some(s3)) => {
+            let mut found_sf: Option<SnapshotFile> = None;
+            for ext in [".json.gz", ".json"] {
+                let key = format!("{}{}{}{}", s3.base_path, SNAPSHOT_FILE_PREFIX, snap, ext);
+                match s3.get_object(&key) {
+                    Ok(Some(raw)) => match decode_snapshot_bytes(&raw, ext.ends_with(".gz")) {
+                        Ok(sf) => {
+                            found_sf = Some(sf);
+                            break;
+                        }
+                        Err(e) => return err_response(ApiError::new("snapshot_exception", &e, 500)),
+                    },
+                    Ok(None) => {}
+                    Err(e) => return err_response(ApiError::new("snapshot_exception", &e, 500)),
+                }
+            }
+            match found_sf {
+                Some(sf) => sf,
+                None => {
+                    return err_response(ApiError::new(
+                        "snapshot_missing_exception",
+                        &format!("[{}:{}] is missing", repo, snap),
+                        404,
+                    ));
+                }
+            }
+        }
+        Ok(None) => {
+            let (loc, _) = match repo_location(store, repo) {
+                Ok(v) => v,
+                Err(e) => return err_response(e),
+            };
+            let Some(p) = find_snapshot_file(&loc, snap) else {
+                return err_response(ApiError::new(
+                    "snapshot_missing_exception",
+                    &format!("[{}:{}] is missing", repo, snap),
+                    404,
+                ));
+            };
+            match read_snapshot_file(&p) {
+                Ok(s) => s,
+                Err(e) => return err_response(ApiError::new("snapshot_exception", &e, 500)),
+            }
+        }
     };
     let body = match parse_json_obj(req) {
         Ok(b) => b,

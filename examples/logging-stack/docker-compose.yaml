@@ -1,0 +1,38 @@
+# 1-command logging & observability stack:
+#   Fluent Bit -> SlopenSearch (Rust) -> Grafana + Prometheus (/_metrics)
+#
+# Usage:
+#   docker compose -f examples/logging-stack/docker-compose.yaml up -d
+
+services:
+  slopensearch:
+    image: ghcr.io/ksimonm/slopensearch:rust
+    ports:
+      - "9200:9200"
+    environment:
+      SLOP_MEMORY_LIMIT: "256m"
+      SLOP_TRANSLOG_DURABILITY: "async"
+    volumes:
+      - slop_data:/data
+    mem_limit: 256m
+
+  fluent-bit:
+    image: cr.fluentbit.io/fluent/fluent-bit:3.2
+    depends_on:
+      - slopensearch
+    volumes:
+      - ./fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_INSTALL_PLUGINS: "grafana-opensearch-datasource"
+    depends_on:
+      - slopensearch
+
+volumes:
+  slop_data:

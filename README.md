@@ -21,11 +21,15 @@ against the same black-box compatibility suite and benchmarked against OpenSearc
 
 - **Compatibility first.** ~8,300 black-box REST tests verified against OpenSearch 3.10.1 (Lucene
   10.6.0) pin down status codes, error types, response shapes, Painless/expression semantics,
-  Hybrid Search (BM25 + k-NN with RRF & normalization pipelines), `/_snapshot` backup/restore,
-  SQL & PPL (`/_plugins/_sql`, `/_plugins/_ppl`), and Prometheus `/_metrics`.
+  Hybrid Search (BM25 + k-NN with RRF & normalization pipelines), `/_snapshot` (`fs` and S3-compatible
+  AWS SigV4 backup/restore), ISM lifecycle policies (`/_plugins/_ism`), SQL & PPL (`/_plugins/_sql`,
+  `/_plugins/_ppl`), and Prometheus `/_metrics`.
 - **Faster than OpenSearch.** Both binaries run without a JVM, start in ~100 ms, use a fraction of
   the memory, and outperform OpenSearch 3.10.1 across indexing, search, aggregations, sorting,
   scripting, and k-NN.
+- **Ready to deploy.** Includes a multi-node [Helm chart](charts/slopensearch/Chart.yaml) with
+  Prometheus `ServiceMonitor`, a 1-command [Fluent Bit → SlopenSearch → Grafana stack](examples/logging-stack/docker-compose.yaml),
+  and a [Hybrid Search RAG demo](examples/rag-hybrid-search/demo.py).
 
 ## Status
 
@@ -33,12 +37,26 @@ Verified on 2026-12-26 against OpenSearch 3.10.1 (Lucene 10.6.0):
 
 | Test suite | Go | Rust |
 |---|---:|---:|
-| Single-node REST, 4 parallel workers | 8,298 passed | 8,298 passed |
+| Single-node REST, 4 parallel workers | 8,300 passed | 8,300 passed |
 | Crash recovery with `SIGKILL` (`test_95`) | 31 passed | 31 passed |
 | Multi-node cluster & shard routing (`test_96`) | 148 passed | 148 passed |
 | Cross-DC & Cross-Cluster Search (`test_97`) | 147 passed | 147 passed |
 | Server config, TLS, auth & storage faults (`test_98`) | 10 passed | 10 passed |
 | OpenSearch Dashboards 3.9.0 UI & API E2E ([spec](docs/dashboards-compatibility.md)) | 100 / 100 passed | 100 / 100 passed |
+
+### Disk-backed aggregations at 1,000,000 docs (256 MiB limit, NVMe)
+
+Streaming `terms`, `cardinality` (50k unique keywords), `histogram`, and `stats` directly over
+immutable disk segments without decompressing `_source`:
+
+| Metric | SlopenSearch Go | SlopenSearch Rust |
+|---|---:|---:|
+| Bulk index 1,000,000 docs | 27.35 s (36,558 docs/s) | 29.61 s (33,777 docs/s) |
+| Steady-state RSS | **29.1 MiB** | **38.3 MiB** |
+| `terms` (`region`) | 1.16 ms | **0.95 ms** |
+| `cardinality` (50k unique `user_id`) | 1.44 ms | **0.90 ms** |
+| `histogram` (`amount`, interval 100) | **0.71 ms** | 1.03 ms |
+| `stats` (`amount`) | **0.73 ms** | 1.04 ms |
 
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
 WAL + snapshots and survive `SIGKILL`; pass `SLOP_IN_MEMORY=true` for ephemeral in-memory runs.

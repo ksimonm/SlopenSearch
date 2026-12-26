@@ -957,6 +957,7 @@ impl Segment {
 
     // ---- Columnar fast field readers ----
 
+    #[allow(dead_code)]
     pub fn read_num_value(&self, field: &str, doc_id: u32) -> Option<f64> {
         let meta = self.header.num_fields.get(field)?;
         let mut b = [0u8; 8];

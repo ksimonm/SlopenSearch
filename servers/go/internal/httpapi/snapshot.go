@@ -137,44 +137,62 @@ func (s *Server) putSnapshotRepo(w http.ResponseWriter, r *http.Request, repo st
 		return
 	}
 	typ, _ := body["type"].(string)
-	if typ != "fs" {
-		writeError(w, &apierr.Error{
-			Type:   "repository_exception",
-			Status: 400,
-			Reason: fmt.Sprintf("[%s] unknown repository type [%s] (supported: [fs])", repo, typ),
-		})
-		return
-	}
 	settingsMap, _ := body["settings"].(map[string]any)
-	loc, _ := settingsMap["location"].(string)
-	loc = strings.TrimSpace(loc)
-	if loc == "" {
+	switch typ {
+	case "fs":
+		loc, _ := settingsMap["location"].(string)
+		loc = strings.TrimSpace(loc)
+		if loc == "" {
+			writeError(w, &apierr.Error{
+				Type:   "repository_exception",
+				Status: 400,
+				Reason: fmt.Sprintf("[%s] location setting is required for [fs] repository", repo),
+			})
+			return
+		}
+		if err := os.MkdirAll(loc, 0o755); err != nil {
+			writeError(w, &apierr.Error{
+				Type:   "repository_verification_exception",
+				Status: 500,
+				Reason: fmt.Sprintf("[%s] failed to create repository location [%s]: %v", repo, loc, err),
+			})
+			return
+		}
+		storedSettings := map[string]any{"location": loc}
+		for k, v := range settingsMap {
+			storedSettings[k] = v
+		}
+		s.mu.Lock()
+		s.SnapshotRepos[repo] = map[string]any{
+			"type":     "fs",
+			"settings": storedSettings,
+		}
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"acknowledged": true})
+	case "s3":
+		if _, err := parseS3RepoConfig(settingsMap); err != nil {
+			writeError(w, &apierr.Error{
+				Type:   "repository_exception",
+				Status: 400,
+				Reason: fmt.Sprintf("[%s] %v", repo, err),
+			})
+			return
+		}
+		storedSettings := deepCopyMap(settingsMap)
+		s.mu.Lock()
+		s.SnapshotRepos[repo] = map[string]any{
+			"type":     "s3",
+			"settings": storedSettings,
+		}
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"acknowledged": true})
+	default:
 		writeError(w, &apierr.Error{
 			Type:   "repository_exception",
 			Status: 400,
-			Reason: fmt.Sprintf("[%s] location setting is required for [fs] repository", repo),
+			Reason: fmt.Sprintf("[%s] unknown repository type [%s] (supported: [fs, s3])", repo, typ),
 		})
-		return
 	}
-	if err := os.MkdirAll(loc, 0o755); err != nil {
-		writeError(w, &apierr.Error{
-			Type:   "repository_verification_exception",
-			Status: 500,
-			Reason: fmt.Sprintf("[%s] failed to create repository location [%s]: %v", repo, loc, err),
-		})
-		return
-	}
-	storedSettings := map[string]any{"location": loc}
-	for k, v := range settingsMap {
-		storedSettings[k] = v
-	}
-	s.mu.Lock()
-	s.SnapshotRepos[repo] = map[string]any{
-		"type":     "fs",
-		"settings": storedSettings,
-	}
-	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"acknowledged": true})
 }
 
 func (s *Server) getSnapshotRepos(w http.ResponseWriter, spec string) {
@@ -217,6 +235,27 @@ func (s *Server) getSnapshotRepos(w http.ResponseWriter, spec string) {
 }
 
 func (s *Server) verifySnapshotRepo(w http.ResponseWriter, repo string) {
+	if s3cfg, ok, err := s.repoS3Config(repo); err != nil {
+		writeError(w, err)
+		return
+	} else if ok {
+		probeKey := s3cfg.basePath + fmt.Sprintf(".slop-verify-%d", time.Now().UnixNano())
+		if werr := s3cfg.putObject(probeKey, []byte("ok")); werr != nil {
+			writeError(w, &apierr.Error{
+				Type:   "repository_verification_exception",
+				Status: 500,
+				Reason: fmt.Sprintf("[%s] S3 repository is not writable: %v", repo, werr),
+			})
+			return
+		}
+		_ = s3cfg.deleteObject(probeKey)
+		writeJSON(w, 200, map[string]any{
+			"nodes": map[string]any{
+				model.NodeID: map[string]any{"name": model.NodeName},
+			},
+		})
+		return
+	}
 	loc, _, err := s.repoLocation(repo)
 	if err != nil {
 		writeError(w, err)
@@ -252,6 +291,66 @@ func (s *Server) deleteSnapshotRepo(w http.ResponseWriter, repo string) {
 	}
 	delete(s.SnapshotRepos, repo)
 	writeJSON(w, 200, map[string]any{"acknowledged": true})
+}
+
+func (s *Server) repoS3Config(repo string) (*s3RepoConfig, bool, *apierr.Error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cfg, ok := s.SnapshotRepos[repo]
+	if !ok {
+		return nil, false, &apierr.Error{
+			Type:   "repository_missing_exception",
+			Status: 404,
+			Reason: fmt.Sprintf("[%s] missing", repo),
+		}
+	}
+	if typ, _ := cfg["type"].(string); typ != "s3" {
+		return nil, false, nil
+	}
+	sm, _ := cfg["settings"].(map[string]any)
+	s3c, err := parseS3RepoConfig(sm)
+	if err != nil {
+		return nil, false, &apierr.Error{Type: "repository_exception", Status: 400, Reason: err.Error()}
+	}
+	return s3c, true, nil
+}
+
+func encodeSnapshotBytes(sf *snapshotFile, compress bool) ([]byte, error) {
+	raw, err := json.Marshal(sf)
+	if err != nil {
+		return nil, err
+	}
+	if !compress {
+		return raw, nil
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func decodeSnapshotBytes(raw []byte, gz bool) (*snapshotFile, error) {
+	if gz {
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		raw, err = io.ReadAll(zr)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var sf snapshotFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return nil, err
+	}
+	return &sf, nil
 }
 
 func (s *Server) repoLocation(repo string) (string, bool, *apierr.Error) {
@@ -362,18 +461,40 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request, repo, sn
 		})
 		return
 	}
-	loc, compress, repoErr := s.repoLocation(repo)
-	if repoErr != nil {
-		writeError(w, repoErr)
+	s3cfg, isS3, s3Err := s.repoS3Config(repo)
+	if s3Err != nil {
+		writeError(w, s3Err)
 		return
 	}
-	if _, exists := findSnapshotFile(loc, snap); exists {
-		writeError(w, &apierr.Error{
-			Type:   "invalid_snapshot_name_exception",
-			Status: 400,
-			Reason: fmt.Sprintf("[%s:%s] snapshot with the same name already exists", repo, snap),
-		})
-		return
+	var loc string
+	var compress bool
+	if isS3 {
+		compress = s3cfg.compress
+		for _, ext := range []string{".json.gz", ".json"} {
+			if _, found, err := s3cfg.getObject(s3cfg.basePath + snapshotFilePrefix + snap + ext); err == nil && found {
+				writeError(w, &apierr.Error{
+					Type:   "invalid_snapshot_name_exception",
+					Status: 400,
+					Reason: fmt.Sprintf("[%s:%s] snapshot with the same name already exists", repo, snap),
+				})
+				return
+			}
+		}
+	} else {
+		var repoErr *apierr.Error
+		loc, compress, repoErr = s.repoLocation(repo)
+		if repoErr != nil {
+			writeError(w, repoErr)
+			return
+		}
+		if _, exists := findSnapshotFile(loc, snap); exists {
+			writeError(w, &apierr.Error{
+				Type:   "invalid_snapshot_name_exception",
+				Status: 400,
+				Reason: fmt.Sprintf("[%s:%s] snapshot with the same name already exists", repo, snap),
+			})
+			return
+		}
 	}
 	body, apiErr := readJSON(r)
 	if apiErr != nil {
@@ -553,14 +674,34 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request, repo, sn
 		IndexData:   indexData,
 		GlobalState: globalData,
 	}
-	dst := snapshotFilePath(loc, snap, compress)
-	if err := writeSnapshotFileAtomic(dst, sf, compress); err != nil {
-		writeError(w, &apierr.Error{
-			Type:   "snapshot_exception",
-			Status: 500,
-			Reason: fmt.Sprintf("[%s:%s] failed to write snapshot: %v", repo, snap, err),
-		})
-		return
+	if isS3 {
+		ext := ".json.gz"
+		if !compress {
+			ext = ".json"
+		}
+		data, err := encodeSnapshotBytes(sf, compress)
+		if err != nil {
+			writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
+			return
+		}
+		if err := s3cfg.putObject(s3cfg.basePath+snapshotFilePrefix+snap+ext, data); err != nil {
+			writeError(w, &apierr.Error{
+				Type:   "snapshot_exception",
+				Status: 500,
+				Reason: fmt.Sprintf("[%s:%s] failed to upload snapshot to S3: %v", repo, snap, err),
+			})
+			return
+		}
+	} else {
+		dst := snapshotFilePath(loc, snap, compress)
+		if err := writeSnapshotFileAtomic(dst, sf, compress); err != nil {
+			writeError(w, &apierr.Error{
+				Type:   "snapshot_exception",
+				Status: 500,
+				Reason: fmt.Sprintf("[%s:%s] failed to write snapshot: %v", repo, snap, err),
+			})
+			return
+		}
 	}
 	if queryBool(r, "wait_for_completion") {
 		writeJSON(w, 200, map[string]any{"snapshot": info})
@@ -598,6 +739,72 @@ func (s *Server) listAllRepoSnapshots(loc string) ([]map[string]any, error) {
 }
 
 func (s *Server) getSnapshots(w http.ResponseWriter, repo, spec string) {
+	if s3cfg, isS3, s3Err := s.repoS3Config(repo); s3Err != nil {
+		writeError(w, s3Err)
+		return
+	} else if isS3 {
+		if spec == "_all" || spec == "*" {
+			keys, err := s3cfg.listKeys(s3cfg.basePath + snapshotFilePrefix)
+			if err != nil {
+				writeError(w, &apierr.Error{Type: "repository_exception", Status: 500, Reason: err.Error()})
+				return
+			}
+			out := make([]map[string]any, 0, len(keys))
+			for _, k := range keys {
+				if !strings.HasSuffix(k, ".json.gz") && !strings.HasSuffix(k, ".json") {
+					continue
+				}
+				raw, found, err := s3cfg.getObject(k)
+				if err != nil || !found {
+					continue
+				}
+				if sf, err := decodeSnapshotBytes(raw, strings.HasSuffix(k, ".gz")); err == nil {
+					out = append(out, sf.Info)
+				}
+			}
+			sort.Slice(out, func(i, j int) bool {
+				a, _ := out[i]["snapshot"].(string)
+				b, _ := out[j]["snapshot"].(string)
+				return a < b
+			})
+			writeJSON(w, 200, map[string]any{"snapshots": out})
+			return
+		}
+		var out []map[string]any
+		for _, name := range strings.Split(spec, ",") {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			var sf *snapshotFile
+			for _, ext := range []string{".json.gz", ".json"} {
+				raw, found, err := s3cfg.getObject(s3cfg.basePath + snapshotFilePrefix + name + ext)
+				if err != nil {
+					writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
+					return
+				}
+				if found {
+					sf, err = decodeSnapshotBytes(raw, strings.HasSuffix(ext, ".gz"))
+					if err != nil {
+						writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
+						return
+					}
+					break
+				}
+			}
+			if sf == nil {
+				writeError(w, &apierr.Error{
+					Type:   "snapshot_missing_exception",
+					Status: 404,
+					Reason: fmt.Sprintf("[%s:%s] is missing", repo, name),
+				})
+				return
+			}
+			out = append(out, sf.Info)
+		}
+		writeJSON(w, 200, map[string]any{"snapshots": out})
+		return
+	}
 	loc, _, repoErr := s.repoLocation(repo)
 	if repoErr != nil {
 		writeError(w, repoErr)
@@ -650,6 +857,33 @@ func (s *Server) getSnapshotStatus(w http.ResponseWriter, repo string) {
 }
 
 func (s *Server) deleteSnapshot(w http.ResponseWriter, repo, snap string) {
+	if s3cfg, isS3, s3Err := s.repoS3Config(repo); s3Err != nil {
+		writeError(w, s3Err)
+		return
+	} else if isS3 {
+		deleted := false
+		for _, ext := range []string{".json.gz", ".json"} {
+			key := s3cfg.basePath + snapshotFilePrefix + snap + ext
+			if _, found, err := s3cfg.getObject(key); err == nil && found {
+				if derr := s3cfg.deleteObject(key); derr != nil {
+					writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: derr.Error()})
+					return
+				}
+				deleted = true
+				break
+			}
+		}
+		if !deleted {
+			writeError(w, &apierr.Error{
+				Type:   "snapshot_missing_exception",
+				Status: 404,
+				Reason: fmt.Sprintf("[%s:%s] is missing", repo, snap),
+			})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"acknowledged": true})
+		return
+	}
 	loc, _, repoErr := s.repoLocation(repo)
 	if repoErr != nil {
 		writeError(w, repoErr)
@@ -672,24 +906,55 @@ func (s *Server) deleteSnapshot(w http.ResponseWriter, repo, snap string) {
 }
 
 func (s *Server) restoreSnapshot(w http.ResponseWriter, r *http.Request, repo, snap string) {
-	loc, _, repoErr := s.repoLocation(repo)
-	if repoErr != nil {
-		writeError(w, repoErr)
+	var sf *snapshotFile
+	if s3cfg, isS3, s3Err := s.repoS3Config(repo); s3Err != nil {
+		writeError(w, s3Err)
 		return
-	}
-	p, ok := findSnapshotFile(loc, snap)
-	if !ok {
-		writeError(w, &apierr.Error{
-			Type:   "snapshot_missing_exception",
-			Status: 404,
-			Reason: fmt.Sprintf("[%s:%s] is missing", repo, snap),
-		})
-		return
-	}
-	sf, err := readSnapshotFile(p)
-	if err != nil {
-		writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
-		return
+	} else if isS3 {
+		for _, ext := range []string{".json.gz", ".json"} {
+			raw, found, err := s3cfg.getObject(s3cfg.basePath + snapshotFilePrefix + snap + ext)
+			if err != nil {
+				writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
+				return
+			}
+			if found {
+				sf, err = decodeSnapshotBytes(raw, strings.HasSuffix(ext, ".gz"))
+				if err != nil {
+					writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
+					return
+				}
+				break
+			}
+		}
+		if sf == nil {
+			writeError(w, &apierr.Error{
+				Type:   "snapshot_missing_exception",
+				Status: 404,
+				Reason: fmt.Sprintf("[%s:%s] is missing", repo, snap),
+			})
+			return
+		}
+	} else {
+		loc, _, repoErr := s.repoLocation(repo)
+		if repoErr != nil {
+			writeError(w, repoErr)
+			return
+		}
+		p, ok := findSnapshotFile(loc, snap)
+		if !ok {
+			writeError(w, &apierr.Error{
+				Type:   "snapshot_missing_exception",
+				Status: 404,
+				Reason: fmt.Sprintf("[%s:%s] is missing", repo, snap),
+			})
+			return
+		}
+		var err error
+		sf, err = readSnapshotFile(p)
+		if err != nil {
+			writeError(w, &apierr.Error{Type: "snapshot_exception", Status: 500, Reason: err.Error()})
+			return
+		}
 	}
 	body, apiErr := readJSON(r)
 	if apiErr != nil {

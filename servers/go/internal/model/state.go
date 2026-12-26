@@ -18,6 +18,8 @@ type State struct {
 	SearchPipelines     map[string]map[string]any
 	Scripts             map[string]map[string]any
 	SnapshotRepos       map[string]map[string]any
+	IsmPolicies         map[string]map[string]any
+	IsmManaged          map[string]map[string]any
 }
 
 // NewState returns an empty cluster state.
@@ -35,6 +37,8 @@ func NewState() State {
 		SearchPipelines:     map[string]map[string]any{},
 		Scripts:             map[string]map[string]any{},
 		SnapshotRepos:       map[string]map[string]any{},
+		IsmPolicies:         map[string]map[string]any{},
+		IsmManaged:          map[string]map[string]any{},
 	}
 }
 

@@ -641,10 +641,12 @@ type segSortSpec struct {
 }
 
 type segAggSpec struct {
-	name  string
-	kind  string // "terms", "avg", "min", "max", "sum", "stats", "value_count"
-	field string
-	size  int
+	name        string
+	kind        string // "terms", "cardinality", "histogram", "avg", "min", "max", "sum", "stats", "value_count"
+	field       string
+	size        int
+	interval    float64
+	minDocCount uint64
 }
 
 func parseSegQuery(idx *model.Index, q map[string]any) (*segQuery, bool) {
@@ -950,6 +952,44 @@ func parseSegAggs(idx *model.Index, body map[string]any) ([]segAggSpec, bool) {
 					sz = int(sv)
 				}
 				out = append(out, segAggSpec{name: name, kind: "terms", field: field, size: sz})
+			case "cardinality":
+				for k := range bm {
+					if k != "field" && k != "precision_threshold" {
+						return nil, false
+					}
+				}
+				fs, ok := bm["field"].(string)
+				if !ok {
+					return nil, false
+				}
+				field := mapping.ResolveAliasField(idx, fs)
+				if idx.FieldTypes[field] != "keyword" {
+					return nil, false
+				}
+				out = append(out, segAggSpec{name: name, kind: "cardinality", field: field})
+			case "histogram":
+				for k := range bm {
+					if k != "field" && k != "interval" && k != "min_doc_count" {
+						return nil, false
+					}
+				}
+				fs, ok := bm["field"].(string)
+				if !ok {
+					return nil, false
+				}
+				interval, ok := jsonv.ToFloat(bm["interval"])
+				if !ok || interval <= 0 || math.IsNaN(interval) || math.IsInf(interval, 0) {
+					return nil, false
+				}
+				field := mapping.ResolveAliasField(idx, fs)
+				if !segIsNumericType(idx.FieldTypes[field]) {
+					return nil, false
+				}
+				var mdc uint64
+				if v, ok := jsonv.ToFloat(bm["min_doc_count"]); ok && v > 0 {
+					mdc = uint64(v)
+				}
+				out = append(out, segAggSpec{name: name, kind: "histogram", field: field, interval: interval, minDocCount: mdc})
 			case "avg", "min", "max", "sum", "stats", "value_count":
 				if len(bm) != 1 {
 					return nil, false
@@ -1413,6 +1453,7 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 	maxScore := 0.0
 
 	termAggs := make([]map[string]uint64, len(aggs))
+	histAggs := make([]map[int64]uint64, len(aggs))
 	type metricAcc struct {
 		cnt      uint64
 		sum, min, max float64
@@ -1420,6 +1461,7 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 	metricAggs := make([]metricAcc, len(aggs))
 	for i := range aggs {
 		termAggs[i] = map[string]uint64{}
+		histAggs[i] = map[int64]uint64{}
 		metricAggs[i] = metricAcc{min: math.Inf(1), max: math.Inf(-1)}
 	}
 
@@ -1429,6 +1471,7 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 		maxScore    float64
 		items       []segTopHit
 		termAggs    []map[string]uint64
+		histAggs    []map[int64]uint64
 		metricAggs  []metricAcc
 	}
 	evalOneSeg := func(segIdx int, seg *model.DiskSegment) segPartial {
@@ -1441,9 +1484,11 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 
 		if len(aggs) > 0 {
 			p.termAggs = make([]map[string]uint64, len(aggs))
+			p.histAggs = make([]map[int64]uint64, len(aggs))
 			p.metricAggs = make([]metricAcc, len(aggs))
 			for i := range aggs {
 				p.termAggs[i] = map[string]uint64{}
+				p.histAggs[i] = map[int64]uint64{}
 				p.metricAggs[i] = metricAcc{min: math.Inf(1), max: math.Inf(-1)}
 			}
 			docIDs := make([]uint32, len(matches))
@@ -1451,8 +1496,34 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 				docIDs[i] = m.doc
 			}
 			for ai, agg := range aggs {
-				if agg.kind == "terms" {
+				if agg.kind == "terms" || agg.kind == "cardinality" {
 					seg.AggKwTerms(agg.field, docIDs, p.termAggs[ai])
+				} else if agg.kind == "histogram" {
+					hm := p.histAggs[ai]
+					var rawBuf []byte
+					var vals []float64
+					const chunkDocs = uint32(8192)
+					ws, we := ^uint32(0), uint32(0)
+					inv := agg.interval
+					for _, d := range docIDs {
+						if d < ws || d >= we {
+							ws = (d / chunkDocs) * chunkDocs
+							we = ws + chunkDocs
+							if we > seg.Header.NumDocs {
+								we = seg.Header.NumDocs
+							}
+							if !seg.ReadNumChunk(agg.field, ws, int(we-ws), &rawBuf, &vals) {
+								vals = nil
+							}
+						}
+						if int(d-ws) < len(vals) {
+							v := vals[d-ws]
+							if !math.IsNaN(v) {
+								b := int64(math.Floor(v / inv))
+								hm[b]++
+							}
+						}
+					}
 				} else {
 					acc := &p.metricAggs[ai]
 					var rawBuf []byte
@@ -1603,6 +1674,11 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 				termAggs[ai][k] += c
 			}
 		}
+		for ai := range p.histAggs {
+			for k, c := range p.histAggs[ai] {
+				histAggs[ai][k] += c
+			}
+		}
 		for ai := range p.metricAggs {
 			if p.metricAggs[ai].cnt > 0 {
 				acc := &metricAggs[ai]
@@ -1725,6 +1801,47 @@ func TrySearchSegments(idx *model.Index, body map[string]any, from, size, trackT
 					"sum_other_doc_count":         other,
 					"buckets":                     buckets,
 				}
+			} else if agg.kind == "cardinality" {
+				aggsOut[agg.name] = map[string]any{"value": len(termAggs[ai])}
+			} else if agg.kind == "histogram" {
+				hm := histAggs[ai]
+				buckets := []any{}
+				if len(hm) > 0 {
+					var minB, maxB int64
+					first := true
+					for b := range hm {
+						if first || b < minB {
+							minB = b
+						}
+						if first || b > maxB {
+							maxB = b
+						}
+						first = false
+					}
+					if agg.minDocCount == 0 && maxB-minB <= 100000 {
+						for b := minB; b <= maxB; b++ {
+							buckets = append(buckets, map[string]any{
+								"key":       float64(b) * agg.interval,
+								"doc_count": hm[b],
+							})
+						}
+					} else {
+						keys := make([]int64, 0, len(hm))
+						for b, c := range hm {
+							if c >= agg.minDocCount {
+								keys = append(keys, b)
+							}
+						}
+						sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+						for _, b := range keys {
+							buckets = append(buckets, map[string]any{
+								"key":       float64(b) * agg.interval,
+								"doc_count": hm[b],
+							})
+						}
+					}
+				}
+				aggsOut[agg.name] = map[string]any{"buckets": buckets}
 			} else {
 				acc := metricAggs[ai]
 				switch agg.kind {

@@ -620,6 +620,8 @@ struct SortSpec {
 
 enum AggSpec {
     Terms { name: String, field: String, size: usize },
+    Cardinality { name: String, field: String },
+    Histogram { name: String, field: String, interval: f64, min_doc_count: u64 },
     Metric { name: String, kind: &'static str, field: String },
 }
 
@@ -842,6 +844,40 @@ fn parse_aggs(idx: &Index, bodym: &Map<String, Value>) -> Option<Vec<AggSpec>> {
                 }
                 let size = bm.get("size").and_then(to_f64).map(|x| x as usize).unwrap_or(10);
                 out.push(AggSpec::Terms { name: name.clone(), field, size });
+            }
+            "cardinality" => {
+                for k in bm.keys() {
+                    if !matches!(k.as_str(), "field" | "precision_threshold") {
+                        return None;
+                    }
+                }
+                let field = resolve_alias_field(idx, bm.get("field")?.as_str()?);
+                if idx.field_types.get(&field).map(String::as_str) != Some("keyword") {
+                    return None;
+                }
+                out.push(AggSpec::Cardinality { name: name.clone(), field });
+            }
+            "histogram" => {
+                for k in bm.keys() {
+                    if !matches!(k.as_str(), "field" | "interval" | "min_doc_count") {
+                        return None;
+                    }
+                }
+                let field = resolve_alias_field(idx, bm.get("field")?.as_str()?);
+                let ft = idx.field_types.get(&field).map(String::as_str)?;
+                if !is_numeric_type(ft) {
+                    return None;
+                }
+                let interval = bm.get("interval").and_then(to_f64)?;
+                if !(interval > 0.0 && interval.is_finite()) {
+                    return None;
+                }
+                let min_doc_count = bm
+                    .get("min_doc_count")
+                    .and_then(to_f64)
+                    .map(|x| x.max(0.0) as u64)
+                    .unwrap_or(0);
+                out.push(AggSpec::Histogram { name: name.clone(), field, interval, min_doc_count });
             }
             "avg" | "min" | "max" | "sum" | "stats" | "value_count" => {
                 if bm.len() != 1 || !bm.contains_key("field") {
@@ -1226,6 +1262,7 @@ pub fn try_search_segments(
 
     // Agg accumulators
     let mut term_aggs: Vec<HashMap<String, u64>> = aggs.iter().map(|_| HashMap::new()).collect();
+    let mut hist_aggs: Vec<HashMap<i64, u64>> = aggs.iter().map(|_| HashMap::new()).collect();
     let mut metric_aggs: Vec<(u64, f64, f64, f64)> = aggs
         .iter()
         .map(|_| (0u64, 0.0f64, f64::INFINITY, f64::NEG_INFINITY))
@@ -1235,6 +1272,7 @@ pub fn try_search_segments(
         let mut local_heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(k_limit.min(4096) + 1);
         let mut local_max_score: Option<f64> = None;
         let mut local_terms: Vec<HashMap<String, u64>> = aggs.iter().map(|_| HashMap::new()).collect();
+        let mut local_hists: Vec<HashMap<i64, u64>> = aggs.iter().map(|_| HashMap::new()).collect();
         let mut local_metrics: Vec<(u64, f64, f64, f64)> = aggs
             .iter()
             .map(|_| (0u64, 0.0f64, f64::INFINITY, f64::NEG_INFINITY))
@@ -1243,24 +1281,59 @@ pub fn try_search_segments(
         let matches = eval_seg_query(seg, &seg_q, need_score, &bm25_stats);
         let local_total = matches.len();
         if local_total == 0 {
-            return (0usize, None, local_heap, local_terms, local_metrics);
+            return (0usize, None, local_heap, local_terms, local_hists, local_metrics);
         }
 
         if !aggs.is_empty() {
+            const CHUNK_DOCS: u32 = 8192;
+            let seg_n = seg.num_docs();
             let doc_ids: Vec<u32> = matches.iter().map(|&(d, _)| d).collect();
             for (ai, agg) in aggs.iter().enumerate() {
                 match agg {
-                    AggSpec::Terms { field, .. } => {
+                    AggSpec::Terms { field, .. } | AggSpec::Cardinality { field, .. } => {
                         seg.agg_kw_terms(field, &doc_ids, &mut local_terms[ai]);
+                    }
+                    AggSpec::Histogram { field, interval, .. } => {
+                        let hm = &mut local_hists[ai];
+                        let mut raw_buf = Vec::new();
+                        let mut vals = Vec::new();
+                        let (mut ws, mut we) = (u32::MAX, 0u32);
+                        for &d in &doc_ids {
+                            if d < ws || d >= we {
+                                ws = (d / CHUNK_DOCS) * CHUNK_DOCS;
+                                we = (ws + CHUNK_DOCS).min(seg_n);
+                                if !seg.read_num_chunk(field, ws, (we - ws) as usize, &mut raw_buf, &mut vals) {
+                                    vals.clear();
+                                }
+                            }
+                            if let Some(&v) = vals.get((d - ws) as usize) {
+                                if !v.is_nan() {
+                                    let b = (v / *interval).floor() as i64;
+                                    *hm.entry(b).or_insert(0) += 1;
+                                }
+                            }
+                        }
                     }
                     AggSpec::Metric { field, .. } => {
                         let acc = &mut local_metrics[ai];
+                        let mut raw_buf = Vec::new();
+                        let mut vals = Vec::new();
+                        let (mut ws, mut we) = (u32::MAX, 0u32);
                         for &d in &doc_ids {
-                            if let Some(v) = seg.read_num_value(field, d) {
-                                acc.0 += 1;
-                                acc.1 += v;
-                                if v < acc.2 { acc.2 = v; }
-                                if v > acc.3 { acc.3 = v; }
+                            if d < ws || d >= we {
+                                ws = (d / CHUNK_DOCS) * CHUNK_DOCS;
+                                we = (ws + CHUNK_DOCS).min(seg_n);
+                                if !seg.read_num_chunk(field, ws, (we - ws) as usize, &mut raw_buf, &mut vals) {
+                                    vals.clear();
+                                }
+                            }
+                            if let Some(&v) = vals.get((d - ws) as usize) {
+                                if !v.is_nan() {
+                                    acc.0 += 1;
+                                    acc.1 += v;
+                                    if v < acc.2 { acc.2 = v; }
+                                    if v > acc.3 { acc.3 = v; }
+                                }
                             }
                         }
                     }
@@ -1338,7 +1411,7 @@ pub fn try_search_segments(
                 }
             }
         }
-        (local_total, local_max_score, local_heap, local_terms, local_metrics)
+        (local_total, local_max_score, local_heap, local_terms, local_hists, local_metrics)
     };
 
     let seg_results: Vec<_> = if vis_segs.len() >= 2 {
@@ -1356,7 +1429,7 @@ pub fn try_search_segments(
             .collect()
     };
 
-    for (ltotal, lmax, lheap, lterms, lmetrics) in seg_results {
+    for (ltotal, lmax, lheap, lterms, lhists, lmetrics) in seg_results {
         total_hits += ltotal;
         if let Some(lm) = lmax {
             max_score = Some(match max_score {
@@ -1377,6 +1450,11 @@ pub fn try_search_segments(
         for (ai, tm) in lterms.into_iter().enumerate() {
             for (k, c) in tm {
                 *term_aggs[ai].entry(k).or_insert(0) += c;
+            }
+        }
+        for (ai, hm) in lhists.into_iter().enumerate() {
+            for (k, c) in hm {
+                *hist_aggs[ai].entry(k).or_insert(0) += c;
             }
         }
         for (ai, m) in lmetrics.into_iter().enumerate() {
@@ -1493,6 +1571,34 @@ pub fn try_search_segments(
                             "buckets": buckets,
                         }),
                     );
+                }
+                AggSpec::Cardinality { name, .. } => {
+                    aggs_out.insert(name.clone(), json!({"value": term_aggs[ai].len()}));
+                }
+                AggSpec::Histogram { name, interval, min_doc_count, .. } => {
+                    let hm = &hist_aggs[ai];
+                    let mut buckets = Vec::new();
+                    if !hm.is_empty() {
+                        let min_b = *hm.keys().min().unwrap();
+                        let max_b = *hm.keys().max().unwrap();
+                        if *min_doc_count == 0 && max_b - min_b <= 100_000 {
+                            for b in min_b..=max_b {
+                                let c = hm.get(&b).copied().unwrap_or(0);
+                                buckets.push(json!({"key": (b as f64) * *interval, "doc_count": c}));
+                            }
+                        } else {
+                            let mut keys: Vec<i64> = hm
+                                .iter()
+                                .filter(|&(_, &c)| c >= *min_doc_count)
+                                .map(|(&b, _)| b)
+                                .collect();
+                            keys.sort();
+                            for b in keys {
+                                buckets.push(json!({"key": (b as f64) * *interval, "doc_count": hm[&b]}));
+                            }
+                        }
+                    }
+                    aggs_out.insert(name.clone(), json!({"buckets": buckets}));
                 }
                 AggSpec::Metric { name, kind, .. } => {
                     let (cnt, sum, min, max) = metric_aggs[ai];

@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-slopensearch
+  labels:
+    app.kubernetes.io/name: slopensearch
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  serviceName: {{ .Release.Name }}-slopensearch-headless
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: slopensearch
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: slopensearch
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      containers:
+        - name: slopensearch
+          image: "{{ .Values.image.repository }}:{{ default (printf "v%s-%s" .Chart.AppVersion .Values.engine) .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+            - name: transport
+              containerPort: {{ .Values.service.transportPort }}
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: {{ .Values.service.port | quote }}
+            - name: SLOP_DATA_DIR
+              value: "/data"
+            - name: SLOP_CLUSTER_NAME
+              value: {{ .Values.clusterName | quote }}
+            - name: SLOP_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SLOP_MEMORY_LIMIT
+              value: {{ .Values.memoryLimit | quote }}
+            - name: SLOP_TRANSLOG_DURABILITY
+              value: {{ .Values.translogDurability | quote }}
+            {{- if gt (int .Values.replicaCount) 1 }}
+            - name: SLOP_TRANSPORT_PORT
+              value: {{ .Values.service.transportPort | quote }}
+            - name: SLOP_TRANSPORT_TOKEN
+              value: {{ .Values.transportToken | quote }}
+            - name: SLOP_SEED_HOSTS
+              value: "{{ range $i := until (int .Values.replicaCount) }}{{ if $i }},{{ end }}{{ $.Release.Name }}-slopensearch-{{ $i }}.{{ $.Release.Name }}-slopensearch-headless:{{ $.Values.service.transportPort }}{{ end }}"
+            - name: SLOP_INITIAL_MANAGER_NODES
+              value: "{{ range $i := until (int .Values.replicaCount) }}{{ if $i }},{{ end }}{{ $.Release.Name }}-slopensearch-{{ $i }}{{ end }}"
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- else }}
+      volumes:
+        - name: data
+          emptyDir: {}
+  {{- end }}

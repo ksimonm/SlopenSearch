@@ -1,0 +1,40 @@
+# Default values for slopensearch.
+# Choose engine: "go" or "rust"
+engine: rust
+
+replicaCount: 3
+
+image:
+  repository: ghcr.io/ksimonm/slopensearch
+  # Overrides tag; defaults to "<appVersion>-<engine>"
+  tag: ""
+  pullPolicy: IfNotPresent
+
+clusterName: slopensearch-k8s
+transportToken: "change-me-in-production"
+memoryLimit: "512m"
+translogDurability: "request"
+
+service:
+  type: ClusterIP
+  port: 9200
+  transportPort: 9300
+
+persistence:
+  enabled: true
+  storageClass: ""
+  size: 20Gi
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 128Mi
+  limits:
+    cpu: "2"
+    memory: 512Mi
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}

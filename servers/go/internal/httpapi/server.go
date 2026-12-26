@@ -523,6 +523,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleSqlPpl(w, r, segs[1:])
 		return
 	}
+	if segs[0] == "_plugins" && len(segs) >= 2 && segs[1] == "_ism" {
+		s.handleIsm(w, r, segs[1:])
+		return
+	}
 	if segs[0] == "_bulk" {
 		s.handleBulk(w, r, "")
 		return
