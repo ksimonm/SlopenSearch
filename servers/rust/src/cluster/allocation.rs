@@ -867,3 +867,155 @@ fn filter_copies_by_node_spec(
         .cloned()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_node(id: &str, name: &str, zone: &str) -> NodeInfo {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("zone".to_string(), zone.to_string());
+        NodeInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            roles: vec![
+                "cluster_manager".to_string(),
+                "data".to_string(),
+                "ingest".to_string(),
+            ],
+            attrs,
+            http_addr: "127.0.0.1:9200".to_string(),
+            transport_addr: "127.0.0.1:9300".to_string(),
+            cluster_name: "test-cluster".to_string(),
+        }
+    }
+
+    fn test_snapshot(nodes: Vec<NodeInfo>) -> Snapshot {
+        let local = nodes[0].clone();
+        let manager_id = local.id.clone();
+        Snapshot {
+            multi_node: true,
+            cluster_name: "test-cluster".to_string(),
+            cluster_uuid: "uuid-1".to_string(),
+            term: 1,
+            manager_id,
+            has_quorum: true,
+            local,
+            nodes,
+            last_committed_config: vec![],
+            last_accepted_config: vec![],
+            voting_config_exclusions: vec![],
+        }
+    }
+
+    #[test]
+    fn expand_replicas_specs() {
+        assert_eq!(expand_replicas("0-all", 4), Some(3));
+        assert_eq!(expand_replicas("0-all", 1), Some(0));
+        assert_eq!(expand_replicas("0-1", 4), Some(1));
+        assert_eq!(expand_replicas("1-3", 2), Some(1));
+        assert_eq!(expand_replicas("2-4", 2), Some(2));
+        assert_eq!(expand_replicas("false", 4), None);
+        assert_eq!(expand_replicas("", 4), None);
+        assert_eq!(expand_replicas("bad", 4), None);
+    }
+
+    #[test]
+    fn zone_awareness_separates_primary_and_replica() {
+        let snap = test_snapshot(vec![
+            test_node("n1", "dc1-a", "dc1"),
+            test_node("n2", "dc1-b", "dc1"),
+            test_node("n3", "dc2-a", "dc2"),
+            test_node("n4", "dc2-b", "dc2"),
+        ]);
+        let cfg = AllocationSettings {
+            cluster_enable: "all".to_string(),
+            total_shards_per_node: -1,
+            awareness_attr: "zone".to_string(),
+            forced_zones: vec!["dc1".to_string(), "dc2".to_string()],
+            ..Default::default()
+        };
+        let alloc = allocate_index(&snap, "orders", 3, 1, &cfg);
+        assert_eq!(alloc.shards.len(), 3);
+        for (s, copies) in alloc.shards.iter().enumerate() {
+            assert_eq!(copies.len(), 2, "shard {s}");
+            assert_eq!(copies[0].state, "STARTED");
+            assert_eq!(copies[1].state, "STARTED");
+            let z0 = snap.node_by_id(&copies[0].node_id).unwrap().attrs.get("zone");
+            let z1 = snap.node_by_id(&copies[1].node_id).unwrap().attrs.get("zone");
+            assert_ne!(z0, z1, "shard {s}: primary and replica in same zone");
+        }
+    }
+
+    #[test]
+    fn forced_awareness_node_left_on_dc2_outage() {
+        let snap = test_snapshot(vec![
+            test_node("n1", "dc1-a", "dc1"),
+            test_node("n2", "dc1-b", "dc1"),
+        ]);
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            0,
+            AllocationOverride {
+                left_node_id: "n3".to_string(),
+                ..Default::default()
+            },
+        );
+        let cfg = AllocationSettings {
+            cluster_enable: "all".to_string(),
+            total_shards_per_node: -1,
+            awareness_attr: "zone".to_string(),
+            forced_zones: vec!["dc1".to_string(), "dc2".to_string()],
+            overrides,
+            ..Default::default()
+        };
+        let alloc = allocate_index(&snap, "dc2down", 1, 1, &cfg);
+        let copies = &alloc.shards[0];
+        assert_eq!(copies[0].state, "STARTED");
+        assert!(copies[0].primary);
+        assert_eq!(copies[1].state, "UNASSIGNED");
+        assert_eq!(copies[1].unassigned_reason, "NODE_LEFT");
+
+        let explain = explain_unassigned(&snap, &alloc, 0, false, &cfg);
+        assert_eq!(explain["can_allocate"], "no");
+        assert_eq!(explain["unassigned_info"]["reason"], "NODE_LEFT");
+        let decs = explain["node_allocation_decisions"].as_array().unwrap();
+        assert_eq!(decs.len(), 2);
+        for d in decs {
+            let has_awareness_no = d["deciders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["decider"] == "awareness" && x["decision"] == "NO");
+            assert!(has_awareness_no, "missing awareness=NO decider: {d}");
+        }
+    }
+
+    #[test]
+    fn allocation_filters_and_total_shards_per_node() {
+        let snap = test_snapshot(vec![
+            test_node("n1", "dc1-a", "dc1"),
+            test_node("n2", "dc2-a", "dc2"),
+        ]);
+        let mut exclude = HashMap::new();
+        exclude.insert("zone".to_string(), vec!["dc2".to_string()]);
+        let cfg = AllocationSettings {
+            cluster_enable: "all".to_string(),
+            exclude,
+            total_shards_per_node: 2,
+            ..Default::default()
+        };
+        let alloc = allocate_index(&snap, "filtered", 3, 0, &cfg);
+        let mut started = 0;
+        let mut unassigned = 0;
+        for copies in &alloc.shards {
+            if copies[0].state == "STARTED" {
+                assert_eq!(copies[0].node_id, "n1");
+                started += 1;
+            } else {
+                unassigned += 1;
+            }
+        }
+        assert_eq!((started, unassigned), (2, 1));
+    }
+}

@@ -58,6 +58,11 @@ jobs:
           go vet ./...
           go test ./...
           go build -o "$RUNNER_TEMP/slopensearch" .
+      - name: Cache Rust build
+        if: matrix.engine == 'rust'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: servers/rust
       - name: Build and unit test Rust
         if: matrix.engine == 'rust'
         working-directory: servers/rust
@@ -71,8 +76,6 @@ jobs:
         run: |
           servers/restart.sh "$PORT" "$RUNNER_TEMP/slopensearch"
           python -m pytest -n 4 --dist loadfile --tb=line -m 'not (persistence or multinode or crossdc or server_config)'
-          servers/restart.sh "$PORT" "$RUNNER_TEMP/slopensearch"
-          python -m pytest --tb=line -m 'not (persistence or multinode or crossdc or server_config)'
       - name: Crash recovery tests
         run: |
           servers/restart.sh "$PORT" "$RUNNER_TEMP/slopensearch"
