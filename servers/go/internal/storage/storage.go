@@ -33,7 +33,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"slopensearch/internal/model"
@@ -130,7 +129,7 @@ func Open(dir string, st *model.State, locks Locks, recovered func(*model.Index)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFile(lf); err != nil {
 		lf.Close()
 		return nil, fmt.Errorf("data directory %s is in use by another process: %w", dir, err)
 	}

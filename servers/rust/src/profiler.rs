@@ -6,14 +6,22 @@
 //!
 //! Nothing is sampled until a profile is started. `scripts/profile.sh` drives it.
 
+#[cfg(unix)]
 use std::sync::Mutex;
 
 use crate::errors::text_response;
 use crate::http::Req;
 use axum::response::Response;
 
+#[cfg(unix)]
 static GUARD: Mutex<Option<pprof::ProfilerGuard<'static>>> = Mutex::new(None);
 
+#[cfg(not(unix))]
+pub fn handle(_req: &Req) -> Response {
+    text_response(501, "text/plain", "profiling is not supported on this platform\n".into())
+}
+
+#[cfg(unix)]
 pub fn handle(req: &Req) -> Response {
     let action = req.path.trim_start_matches("/_slop/profile").trim_matches('/');
     let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());

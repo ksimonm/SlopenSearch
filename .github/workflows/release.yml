@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.5.0)'
         required: true
 
 permissions:
@@ -18,42 +18,94 @@ jobs:
   build-go:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        goarch: [amd64, arm64]
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ''
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            ext: ''
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            ext: ''
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            ext: '.exe'
+            archive: zip
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
           go-version-file: servers/go/go.mod
           cache-dependency-path: servers/go/go.sum
-      - name: Build Go binary (linux/${{ matrix.goarch }})
+      - name: Build Go binary (${{ matrix.goos }}/${{ matrix.goarch }})
         working-directory: servers/go
         env:
           CGO_ENABLED: '0'
-          GOOS: linux
+          GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
-          go build -trimpath -ldflags="-s -w" -o "../../slopensearch-go-linux-${{ matrix.goarch }}" .
-          tar -czf "../../slopensearch-go-linux-${{ matrix.goarch }}.tar.gz" -C ../.. "slopensearch-go-linux-${{ matrix.goarch }}"
+          BIN="slopensearch-go-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
+          go build -trimpath -ldflags="-s -w" -o "../../${BIN}" .
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd ../.. && zip -q "slopensearch-go-${{ matrix.goos }}-${{ matrix.goarch }}.zip" "${BIN}")
+          else
+            tar -czf "../../slopensearch-go-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" -C ../.. "${BIN}"
+          fi
       - uses: actions/upload-artifact@v6
         with:
-          name: go-linux-${{ matrix.goarch }}
-          path: slopensearch-go-linux-${{ matrix.goarch }}.tar.gz
+          name: go-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: slopensearch-go-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
 
   build-rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-amd64
+            ext: ''
+            archive: tar.gz
+          - os: macos-latest
+            platform: darwin-arm64
+            ext: ''
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-amd64
+            ext: '.exe'
+            archive: zip
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - name: Build Rust binary (linux/amd64)
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: servers/rust
+      - name: Build Rust binary (${{ matrix.platform }})
+        shell: bash
         working-directory: servers/rust
         run: |
           cargo build --release --locked
-          cp target/release/slopensearch ../../slopensearch-rust-linux-amd64
-          tar -czf ../../slopensearch-rust-linux-amd64.tar.gz -C ../.. slopensearch-rust-linux-amd64
+          BIN="slopensearch-rust-${{ matrix.platform }}${{ matrix.ext }}"
+          cp "target/release/slopensearch${{ matrix.ext }}" "../../${BIN}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd ../.. && 7z a -tzip "slopensearch-rust-${{ matrix.platform }}.zip" "${BIN}" >/dev/null)
+          else
+            tar -czf "../../slopensearch-rust-${{ matrix.platform }}.tar.gz" -C ../.. "${BIN}"
+          fi
       - uses: actions/upload-artifact@v6
         with:
-          name: rust-linux-amd64
-          path: slopensearch-rust-linux-amd64.tar.gz
+          name: rust-${{ matrix.platform }}
+          path: slopensearch-rust-${{ matrix.platform }}.${{ matrix.archive }}
 
   docker:
     runs-on: ubuntu-latest
@@ -89,12 +141,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v6
         with:
-          pattern: '*-linux-*'
+          pattern: 'go-*'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: 'rust-*'
           path: dist
           merge-multiple: true
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

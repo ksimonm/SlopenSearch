@@ -23,4 +23,6 @@ yaml-rust2 = { version = "0.13", default-features = false }
 rayon = "1"
 ryu = "1"
 hashbrown = "0.15"
+
+[target.'cfg(unix)'.dependencies]
 pprof = { version = "0.15", features = ["flamegraph"] }
