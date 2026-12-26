@@ -57,6 +57,22 @@ immutable disk segments without decompressing `_source`:
 | `histogram` (`amount`, interval 100) | **0.71 ms** | 1.03 ms |
 | `stats` (`amount`) | **0.73 ms** | 1.04 ms |
 
+### 10 GiB raw JSON payload vs OpenSearch 3.10.1 (NVMe, 4 parallel bulk clients)
+
+20,480 × 512 KiB structured log documents (`10.00 GiB` raw JSON; indexed `region`, `service`, `latency_ms`, `message` + stored `payload`), `SIGKILL` crash & cold recovery on NVMe (OpenSearch 3.10.1 tripped `HTTP 429` circuit breakers at `-Xms1g -Xmx1g` and required `-Xms2g -Xmx2g` in a 4 GiB container):
+
+| Metric | OpenSearch 3.10.1 (`2g` heap) | SlopenSearch Go | SlopenSearch Rust |
+|---|---:|---:|---:|
+| Bulk ingest (10 GiB raw) | **69.4 s (147.6 MiB/s)** | 133.9 s (76.5 MiB/s) | 200.3 s (51.1 MiB/s) |
+| Peak / Steady RAM (RSS) | 2,826 / 2,825 MiB | **356 / 246 MiB** | **412 / 119 MiB** |
+| Post-`SIGKILL` RAM (RSS) | 2,631.7 MiB | **35.7 MiB** (74× lower) | **16.4 MiB** (160× lower) |
+| NVMe disk used | 768.7 MiB (13.3×) | **6.3 MiB** (gzip) | **502.3 MiB** (Snappy) |
+| `_count` | 12.85 ms | 1.05 ms (12× faster) | **0.51 ms** (25× faster) |
+| `match` (`checkout`) | 46.29 ms | 3.23 ms (14× faster) | **1.22 ms** (38× faster) |
+| `aggs` (`terms`+`stats`+`hist`) | 53.13 ms | 1.45 ms (37× faster) | **0.98 ms** (54× faster) |
+| `_doc` (512 KiB `_source`) | 9.95 ms | 25.35 ms | **4.01 ms** (2.5× faster) |
+| `SIGKILL` cold recovery | 17,803 ms (17.8 s) | **53 ms** (336× faster) | **52 ms** (342× faster) |
+
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
 WAL + snapshots and survive `SIGKILL`; pass `SLOP_IN_MEMORY=true` for ephemeral in-memory runs.
 
