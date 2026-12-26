@@ -127,6 +127,12 @@ func SortedKeys(m map[string]any) []string {
 
 // Unmarshal decodes JSON with numbers as json.Number.
 func Unmarshal(b []byte, v any) error {
+	if dst, ok := v.(*map[string]any); ok {
+		if m, fastOK := fastUnmarshalMap(b); fastOK {
+			*dst = m
+			return nil
+		}
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	return dec.Decode(v)
