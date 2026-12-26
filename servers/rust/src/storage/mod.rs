@@ -780,12 +780,16 @@ impl Serialize for DocRecord<'_> {
             record.serialize_entry("s", seq_no)?;
         }
         if let Some(doc) = self.idx.docs.get(self.id) {
-            record.serialize_entry("src", doc)?;
             if let Some(raw) = self.idx.raw_sources.get(self.id) {
                 match std::str::from_utf8(raw.as_ref()) {
                     Ok(source) => record.serialize_entry("raw", source)?,
-                    Err(_) => record.serialize_entry("raw64", &base64::prelude::BASE64_STANDARD.encode(raw.as_ref()))?,
+                    Err(_) => {
+                        record.serialize_entry("src", doc)?;
+                        record.serialize_entry("raw64", &base64::prelude::BASE64_STANDARD.encode(raw.as_ref()))?;
+                    }
                 }
+            } else {
+                record.serialize_entry("src", doc)?;
             }
             if let Some(routing) = self.idx.routing.get(self.id) {
                 record.serialize_entry("r", routing)?;
@@ -1023,9 +1027,19 @@ fn apply_doc(store: &mut Store, index: &str, d: &mut Value, track_order: bool) {
     if track_order && !idx.docs.contains_key(&id) {
         idx.order.push(id.clone());
     }
-    let source = d.get_mut("src").map(Value::take).unwrap_or_else(|| Value::Object(Map::new()));
+    let raw_opt = match d.get_mut("raw").map(Value::take) {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    };
+    let source = match d.get_mut("src").map(Value::take) {
+        Some(v) => v,
+        None => raw_opt
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| Value::Object(Map::new())),
+    };
     idx.docs.insert(id.clone(), source);
-    if let Some(Value::String(raw)) = d.get_mut("raw").map(Value::take) {
+    if let Some(raw) = raw_opt {
         idx.retain_raw_source(&id, raw.as_bytes());
     } else if let Some(raw) = d.get("raw64").and_then(|v| v.as_str()).and_then(|s| base64::prelude::BASE64_STANDARD.decode(s).ok()) {
         idx.retain_raw_source(&id, &raw);

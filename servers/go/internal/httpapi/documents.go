@@ -903,7 +903,35 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 			return
 		}
 	}
-	doc, ok := idx.DocSource(id)
+	sourceEnabled := idx.SourceEnabled()
+	includes, excludes, omit, _ := sourceFilterFromQuery(r.URL.Query())
+	if !sourceEnabled {
+		omit = true
+	}
+	if len(includes) == 0 && len(excludes) == 0 {
+		mInc, mExc, _ := mappingSourceSpec(idx)
+		includes, excludes = mInc, mExc
+	}
+	storedSpecRaw := r.URL.Query().Get("stored_fields")
+	if storedSpecRaw != "" {
+		_, _, _, explicitSource := sourceFilterFromQuery(r.URL.Query())
+		if !explicitSource {
+			omit = true
+		}
+	}
+
+	var doc map[string]any
+	var rawSource []byte
+	var ok bool
+	if !omit && len(includes) == 0 && len(excludes) == 0 && storedSpecRaw == "" {
+		if raw, hasRaw := idx.DocRawBytes(id); hasRaw {
+			rawSource = raw
+			ok = true
+		}
+	}
+	if !ok {
+		doc, ok = idx.DocSource(id)
+	}
 	if !ok || !idx.RoutingMatches(id, routing) {
 		writeJSON(w, 404, map[string]any{"_index": idx.Name, "_id": id, "found": false})
 		return
@@ -926,22 +954,6 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 	if term == 0 {
 		term = 1
 	}
-	sourceEnabled := idx.SourceEnabled()
-	includes, excludes, omit, _ := sourceFilterFromQuery(r.URL.Query())
-	if !sourceEnabled {
-		omit = true
-	}
-	if len(includes) == 0 && len(excludes) == 0 {
-		mInc, mExc, _ := mappingSourceSpec(idx)
-		includes, excludes = mInc, mExc
-	}
-	storedSpecRaw := r.URL.Query().Get("stored_fields")
-	if storedSpecRaw != "" {
-		_, _, _, explicitSource := sourceFilterFromQuery(r.URL.Query())
-		if !explicitSource {
-			omit = true
-		}
-	}
 	resp := ojson.Object{
 		{"_index", idx.Name}, {"_id", id}, {"_version", ver}, {"_seq_no", seq},
 		{"_primary_term", term},
@@ -956,7 +968,9 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 	resp = append(resp, ojson.KV{"found", true})
 	if !omit {
 		if len(includes) == 0 && len(excludes) == 0 {
-			if raw, ok := idx.RawDocs[id]; ok && len(raw) > 0 {
+			if len(rawSource) > 0 {
+				resp = append(resp, ojson.KV{"_source", ojson.Verbatim(rawSource)})
+			} else if raw, ok := idx.RawDocs[id]; ok && len(raw) > 0 {
 				resp = append(resp, ojson.KV{"_source", ojson.Verbatim(raw)})
 			} else {
 				resp = append(resp, ojson.KV{"_source", doc})
@@ -971,8 +985,10 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 			resp = append(resp, ojson.KV{"_source", jsonv.NormalizeNumbers(search.FilterSource(doc, includes, excludes))})
 		}
 	}
-	if fields := storedFieldsFor(idx, doc, storedSpec(storedSpecRaw, idx)); fields != nil {
-		resp = append(resp, ojson.KV{"fields", fields})
+	if doc != nil {
+		if fields := storedFieldsFor(idx, doc, storedSpec(storedSpecRaw, idx)); fields != nil {
+			resp = append(resp, ojson.KV{"fields", fields})
+		}
 	}
 	if rr, ok := idx.Routing[id]; ok && rr != "" {
 		resp = append(resp, ojson.KV{"_routing", rr})

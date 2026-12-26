@@ -8,6 +8,28 @@ import "slopensearch/internal/jsonv"
 // DocSource returns the parsed _source map for document id, decoding it on
 // demand from CompactDocs when Docs[id] is nil. Returns (nil, false) if id
 // does not exist in the index.
+// DocRawBytes returns the stored raw JSON bytes for a live document (from RAM
+// or an immutable disk segment) without unmarshaling it into a map.
+func (idx *Index) DocRawBytes(id string) ([]byte, bool) {
+	if raw, ok := idx.RawDocs[id]; ok && len(raw) > 0 {
+		return raw, true
+	}
+	if _, live := idx.Docs[id]; live {
+		if raw := idx.CompactDocs[id]; len(raw) > 0 {
+			return raw, true
+		}
+		return nil, false
+	}
+	if idx.Segments != nil {
+		if seg, d, ok := idx.Segments.FindLive(id); ok {
+			if raw, err := seg.ReadSourceBytes(d); err == nil && len(raw) > 0 {
+				return raw, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func (idx *Index) DocSource(id string) (map[string]any, bool) {
 	doc, live := idx.Docs[id]
 	if !live {

@@ -63,15 +63,15 @@ immutable disk segments without decompressing `_source`:
 
 | Metric | OpenSearch 3.10.1 (`2g` heap) | SlopenSearch Go | SlopenSearch Rust |
 |---|---:|---:|---:|
-| Bulk ingest (10 GiB raw) | **69.4 s (147.6 MiB/s)** | 133.9 s (76.5 MiB/s) | 200.3 s (51.1 MiB/s) |
-| Peak / Steady RAM (RSS) | 2,826 / 2,825 MiB | **356 / 246 MiB** | **412 / 119 MiB** |
-| Post-`SIGKILL` RAM (RSS) | 2,631.7 MiB | **35.7 MiB** (74× lower) | **16.4 MiB** (160× lower) |
+| Bulk ingest (10 GiB raw) | 69.4 s (147.6 MiB/s) | 121.7 s (84.2 MiB/s) | **44.3 s (231.2 MiB/s — 1.57× faster)** |
+| Peak / Steady RAM (RSS) | 2,826 / 2,825 MiB | **271.5 / 196.4 MiB** | **390.6 / 175.6 MiB** |
+| Post-`SIGKILL` RAM (RSS) | 2,631.7 MiB | **18.2 MiB** (145× lower) | **15.8 MiB** (167× lower) |
 | NVMe disk used | 768.7 MiB (13.3×) | **6.3 MiB** (gzip) | **502.3 MiB** (Snappy) |
-| `_count` | 12.85 ms | 1.05 ms (12× faster) | **0.51 ms** (25× faster) |
-| `match` (`checkout`) | 46.29 ms | 3.23 ms (14× faster) | **1.22 ms** (38× faster) |
-| `aggs` (`terms`+`stats`+`hist`) | 53.13 ms | 1.45 ms (37× faster) | **0.98 ms** (54× faster) |
-| `_doc` (512 KiB `_source`) | 9.95 ms | 25.35 ms | **4.01 ms** (2.5× faster) |
-| `SIGKILL` cold recovery | 17,803 ms (17.8 s) | **53 ms** (336× faster) | **52 ms** (342× faster) |
+| `_count` | 12.85 ms | **0.59 ms** (22× faster) | 0.76 ms (17× faster) |
+| `match` (`checkout`) | 46.29 ms | 1.97 ms (23× faster) | **1.67 ms** (28× faster) |
+| `aggs` (`terms`+`stats`+`hist`) | 53.13 ms | 1.41 ms (38× faster) | **1.07 ms** (50× faster) |
+| `_doc` (512 KiB `_source`) | 9.95 ms | **1.98 ms** (5× faster) | 3.88 ms (2.6× faster) |
+| `SIGKILL` cold recovery | 17,803 ms (17.8 s) | **52 ms** (342× faster) | 54 ms (330× faster) |
 
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
 WAL + snapshots and survive `SIGKILL`; pass `SLOP_IN_MEMORY=true` for ephemeral in-memory runs.

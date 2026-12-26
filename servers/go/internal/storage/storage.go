@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"slopensearch/internal/jsonv"
 	"slopensearch/internal/model"
 )
 
@@ -507,14 +508,14 @@ func encodeDocPut(buf *pbuf, idx *model.Index, name, id string) {
 	} else {
 		buf.byte(0)
 	}
-	if raw, ok := idx.RawDocs[id]; ok && raw != nil {
-		buf.byte(1)
+	if raw, ok := idx.RawDocs[id]; ok && len(raw) > 0 {
+		buf.byte(2)
 		buf.bytes(raw)
 	} else {
 		buf.byte(0)
+		doc, _ := idx.DocSource(id)
+		buf.val(doc)
 	}
-	doc, _ := idx.DocSource(id)
-	buf.val(doc)
 }
 
 func encodeGlobal(s *model.State) []byte {
@@ -727,12 +728,23 @@ func applyFrame(s *model.State, data []byte) error {
 			} else {
 				delete(idx.Routing, id)
 			}
-			if r.byte() == 1 {
+			switch r.byte() {
+			case 2:
+				raw := r.bytes()
+				idx.RawDocs[id] = raw
+				var doc map[string]any
+				_ = jsonv.Unmarshal(raw, &doc)
+				if doc == nil {
+					doc = map[string]any{}
+				}
+				idx.SetDoc(id, doc)
+			case 1:
 				idx.RawDocs[id] = r.bytes()
-			} else {
+				idx.SetDoc(id, persistMap(r.val()))
+			default:
 				delete(idx.RawDocs, id)
+				idx.SetDoc(id, persistMap(r.val()))
 			}
-			idx.SetDoc(id, persistMap(r.val()))
 			idx.SetVersion(id, ver, true)
 		case recDocDel:
 			idx := get(r.str())
