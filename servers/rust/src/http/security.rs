@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use ring::pbkdf2;
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+use ring::{hmac, pbkdf2};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -61,9 +61,39 @@ struct ConfigFile {
     roles: HashMap<String, Role>,
 }
 
+struct JwtConfig {
+    secret: Vec<u8>,
+    issuer: String,
+    audience: String,
+    subject_claim: String,
+    roles_claim: String,
+}
+
+fn load_jwt_from_env() -> Option<JwtConfig> {
+    let sec = std::env::var("SLOP_JWT_SECRET").ok().filter(|s| !s.is_empty())?;
+    let sub = std::env::var("SLOP_JWT_SUBJECT_CLAIM")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "sub".to_string());
+    let roles = std::env::var("SLOP_JWT_ROLES_CLAIM")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "roles".to_string());
+    Some(JwtConfig {
+        secret: sec.into_bytes(),
+        issuer: std::env::var("SLOP_JWT_ISSUER").unwrap_or_default().trim().to_string(),
+        audience: std::env::var("SLOP_JWT_AUDIENCE").unwrap_or_default().trim().to_string(),
+        subject_claim: sub,
+        roles_claim: roles,
+    })
+}
+
 pub(crate) struct Security {
     users: HashMap<String, User>,
     roles: HashMap<String, Role>,
+    jwt: Option<JwtConfig>,
     verification_slots: tokio::sync::Semaphore,
 }
 
@@ -94,13 +124,13 @@ pub(super) fn bulk_action(op: &str) -> &str {
 
 pub(crate) struct IndexAccess {
     config: Arc<Security>,
-    user: String,
+    roles: Vec<String>,
     description: String,
 }
 
 impl IndexAccess {
     pub(super) fn allowed(&self, action: &str, index: &str) -> bool {
-        self.config.allowed(&self.config.users[&self.user], action, index)
+        self.config.allowed_roles(&self.roles, action, index)
     }
 
     pub(super) fn denied(&self, action: &str) -> ApiError {
@@ -245,8 +275,16 @@ impl IndexAccess {
 
 impl Security {
     pub(crate) fn load_from_env(tls_enabled: bool) -> Result<Option<Arc<Self>>, String> {
+        let jwt = load_jwt_from_env();
         let Some(path) = std::env::var_os("SLOP_AUTH_FILE").filter(|v| !v.is_empty()) else {
-            return Ok(None);
+            return Ok(jwt.map(|j| {
+                Arc::new(Self {
+                    users: HashMap::new(),
+                    roles: HashMap::new(),
+                    jwt: Some(j),
+                    verification_slots: tokio::sync::Semaphore::new(16),
+                })
+            }));
         };
         if !tls_enabled {
             return Err("SLOP_AUTH_FILE requires HTTPS".into());
@@ -289,8 +327,85 @@ impl Security {
         Ok(Some(Arc::new(Self {
             users,
             roles: config.roles,
+            jwt,
             verification_slots: tokio::sync::Semaphore::new(16),
         })))
+    }
+
+    fn verify_jwt(&self, token: &str) -> Option<(String, Vec<String>, Vec<String>, HashMap<String, String>, HashMap<String, bool>)> {
+        let jwt = self.jwt.as_ref()?;
+        let mut parts = token.split('.');
+        let h_b64 = parts.next()?;
+        let p_b64 = parts.next()?;
+        let s_b64 = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let header_bytes = URL_SAFE_NO_PAD.decode(h_b64).ok()?;
+        let header: Value = serde_json::from_slice(&header_bytes).ok()?;
+        if header.get("alg").and_then(Value::as_str) != Some("HS256") {
+            return None;
+        }
+        let sig = URL_SAFE_NO_PAD.decode(s_b64).ok()?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &jwt.secret);
+        let signing_input = format!("{h_b64}.{p_b64}");
+        hmac::verify(&key, signing_input.as_bytes(), &sig).ok()?;
+        let payload_bytes = URL_SAFE_NO_PAD.decode(p_b64).ok()?;
+        let claims: Value = serde_json::from_slice(&payload_bytes).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        if let Some(exp) = claims.get("exp").and_then(Value::as_f64) {
+            if now >= exp {
+                return None;
+            }
+        }
+        if let Some(nbf) = claims.get("nbf").and_then(Value::as_f64) {
+            if now < nbf {
+                return None;
+            }
+        }
+        if !jwt.issuer.is_empty()
+            && claims.get("iss").and_then(Value::as_str) != Some(jwt.issuer.as_str())
+        {
+            return None;
+        }
+        if !jwt.audience.is_empty() {
+            let aud_ok = match claims.get("aud") {
+                Some(Value::String(s)) => s == &jwt.audience,
+                Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(jwt.audience.as_str())),
+                _ => false,
+            };
+            if !aud_ok {
+                return None;
+            }
+        }
+        let sub = claims
+            .get(&jwt.subject_claim)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let mut roles = Vec::new();
+        match claims.get(&jwt.roles_claim) {
+            Some(Value::Array(arr)) => {
+                for v in arr {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        roles.push(s.to_string());
+                    }
+                }
+            }
+            Some(Value::String(s)) => {
+                for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    roles.push(p.to_string());
+                }
+            }
+            _ => {}
+        }
+        let mut attrs = HashMap::new();
+        attrs.insert("auth_type".to_string(), "jwt".to_string());
+        Some((sub, roles.clone(), roles, attrs, HashMap::new()))
     }
 
     pub(super) async fn authorize(
@@ -299,33 +414,55 @@ impl Security {
         peer: Peer,
     ) -> Option<Response> {
         let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
-        let Some((name, password)) = headers.next().and_then(credentials) else {
+        let Some(first_hdr) = headers.next() else {
             return Some(unauthorized());
         };
         if headers.next().is_some() {
             return Some(unauthorized());
         }
-        let cfg = self.clone();
-        let Ok(verified) = tokio::task::spawn_blocking(move || {
-            // Keep password verification off the async workers and cap simultaneous work.
-            let _permit = cfg.verification_slots.try_acquire().map_err(|_| ())?;
-            let user = cfg.users.get(&name);
-            let salt = user.map_or([0; 16], |user| user.salt);
-            let key = user.map_or([0; 32], |user| user.key);
-            let valid =
-                pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, &password, &key).is_ok();
-            Ok::<_, ()>((valid && user.is_some()).then_some(name))
-        })
-        .await
-        else {
-            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        let (name, user_roles, backend_roles, attributes, tenants) = if let Some(bearer) = first_hdr
+            .to_str()
+            .ok()
+            .filter(|v| v.len() > 7 && v[..7].eq_ignore_ascii_case("Bearer "))
+            .map(|v| v[7..].trim())
+        {
+            match self.verify_jwt(bearer) {
+                Some(v) => v,
+                None => return Some(unauthorized()),
+            }
+        } else {
+            let Some((name, password)) = credentials(first_hdr) else {
+                return Some(unauthorized());
+            };
+            let cfg = self.clone();
+            let Ok(verified) = tokio::task::spawn_blocking(move || {
+                // Keep password verification off the async workers and cap simultaneous work.
+                let _permit = cfg.verification_slots.try_acquire().map_err(|_| ())?;
+                let user = cfg.users.get(&name);
+                let salt = user.map_or([0; 16], |user| user.salt);
+                let key = user.map_or([0; 32], |user| user.key);
+                let valid =
+                    pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, &password, &key).is_ok();
+                Ok::<_, ()>((valid && user.is_some()).then_some(name))
+            })
+            .await
+            else {
+                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            };
+            let name = match verified {
+                Ok(Some(name)) => name,
+                Ok(None) => return Some(unauthorized()),
+                Err(()) => return Some(StatusCode::TOO_MANY_REQUESTS.into_response()),
+            };
+            let u = &self.users[&name];
+            (
+                name,
+                u.roles.clone(),
+                u.backend_roles.clone(),
+                u.attributes.clone(),
+                u.tenants.clone(),
+            )
         };
-        let name = match verified {
-            Ok(Some(name)) => name,
-            Ok(None) => return Some(unauthorized()),
-            Err(()) => return Some(StatusCode::TOO_MANY_REQUESTS.into_response()),
-        };
-        let user = &self.users[&name];
         let requested_tenant = request
             .headers()
             .get("securitytenant")
@@ -335,25 +472,25 @@ impl Security {
         let tenant_label = requested_tenant.as_deref().unwrap_or("null");
         let description = format!(
             "User [name={name}, backend_roles=[{}], requestedTenant={tenant_label}]",
-            user.backend_roles.join(", ")
+            backend_roles.join(", ")
         );
         let path = request.uri().path();
         let method = request.method().as_str();
         if path == "/_plugins/_security/authinfo" && matches!(method, "GET" | "POST") {
-            let mut attr_names: Vec<&str> = user.attributes.keys().map(String::as_str).collect();
+            let mut attr_names: Vec<&str> = attributes.keys().map(String::as_str).collect();
             attr_names.sort_unstable();
             return Some(json_response(
                 200,
                 json!({
                     "user": description, "user_name": name, "user_requested_tenant": requested_tenant,
-                    "remote_address": peer.address.to_string(), "backend_roles": user.backend_roles, "roles": user.roles,
-                    "custom_attribute_names": attr_names, "tenants": user.tenants, "principal": null,
+                    "remote_address": peer.address.to_string(), "backend_roles": backend_roles, "roles": user_roles,
+                    "custom_attribute_names": attr_names, "tenants": tenants, "principal": null,
                     "peer_certificates": peer.certificates.to_string(), "sso_logout_url": null
                 }),
             ));
         }
         let (action, index) = security_action(method, path);
-        if !self.allowed(user, action, index) {
+        if !self.allowed_roles(&user_roles, action, index) {
             let action = if action.is_empty() {
                 format!("{method} {path}")
             } else {
@@ -365,31 +502,33 @@ impl Security {
                 403,
             )));
         }
-        let scoped = index.is_empty() && action.starts_with("indices:data/") && !user.roles.iter().any(|role| role == "all_access");
+        let scoped = index.is_empty() && action.starts_with("indices:data/") && !user_roles.iter().any(|role| role == "all_access");
         request.headers_mut().remove(header::AUTHORIZATION);
         if scoped {
             request.extensions_mut().insert(Arc::new(IndexAccess {
-                config: self.clone(), user: name, description,
+                config: self.clone(), roles: user_roles, description,
             }));
         }
         None
     }
 
-    fn allowed(&self, user: &User, action: &str, index: &str) -> bool {
+    fn allowed_roles(&self, roles: &[String], action: &str, index: &str) -> bool {
         match action {
             DELETE_BY_QUERY => {
-                return self.allowed(user, SEARCH, index) && self.allowed(user, DELETE, index);
+                return self.allowed_roles(roles, SEARCH, index) && self.allowed_roles(roles, DELETE, index);
             }
             UPDATE_BY_QUERY => {
-                return self.allowed(user, SEARCH, index) && self.allowed(user, UPDATE, index);
+                return self.allowed_roles(roles, SEARCH, index) && self.allowed_roles(roles, UPDATE, index);
             }
             _ => {}
         }
-        user.roles.iter().any(|role| {
+        roles.iter().any(|role| {
             if role == "all_access" {
                 return true;
             }
-            let role = &self.roles[role];
+            let Some(role) = self.roles.get(role) else {
+                return false;
+            };
             if role.cluster_monitor && action.starts_with("cluster:monitor/") {
                 return true;
             }

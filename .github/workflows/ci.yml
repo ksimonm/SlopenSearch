@@ -39,14 +39,14 @@ jobs:
       SLOP_DATA_DIR: /tmp/slopensearch-data
       RESTART_LOG: /tmp/slopensearch.log
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: requirements.txt
       - run: python -m pip install -r requirements.txt
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         if: matrix.engine == 'go'
         with:
           go-version-file: servers/go/go.mod

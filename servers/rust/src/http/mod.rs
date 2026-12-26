@@ -4,6 +4,7 @@
 //! outside this module depends on it.
 
 pub(crate) mod admin;
+pub(crate) mod alerting;
 pub(crate) mod alias;
 pub(crate) mod allocation_api;
 pub(crate) mod analyze_api;
@@ -40,6 +41,7 @@ pub(crate) mod scroll_pages;
 pub(crate) mod search;
 pub(crate) mod search_templates;
 pub(crate) mod security;
+pub(crate) mod security_api;
 pub(crate) mod shared;
 pub(crate) mod snapshot;
 pub(crate) mod sql_ppl;
@@ -324,6 +326,26 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         }
         return resp;
     }
+    let cors_origin = std::env::var("SLOP_CORS_ALLOW_ORIGIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref origin) = cors_origin {
+        if method == axum::http::Method::OPTIONS && headers.get("origin").is_some() {
+            let mut resp = axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let h = resp.headers_mut();
+            if let Ok(v) = origin.parse() {
+                h.insert("access-control-allow-origin", v);
+            }
+            h.insert("access-control-allow-methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS".parse().unwrap());
+            h.insert("access-control-allow-headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant".parse().unwrap());
+            h.insert("access-control-allow-credentials", "true".parse().unwrap());
+            return resp;
+        }
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let mut req = Req {
         method: method.as_str().to_string(),
@@ -592,6 +614,15 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         }
         resp = axum::response::Response::from_parts(parts, axum::body::Body::empty());
     }
+    if let Some(origin) = cors_origin {
+        let h = resp.headers_mut();
+        if let Ok(v) = origin.parse() {
+            h.insert("access-control-allow-origin", v);
+        }
+        h.insert("access-control-allow-methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS".parse().unwrap());
+        h.insert("access-control-allow-headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant".parse().unwrap());
+        h.insert("access-control-allow-credentials", "true".parse().unwrap());
+    }
     resp
 }
 
@@ -743,6 +774,12 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         }
         "_plugins" if segs.len() >= 2 && segs[1] == "_replication" => {
             return ccr::handle(store, req, &segs[1..]);
+        }
+        "_plugins" if segs.len() >= 2 && segs[1] == "_security" => {
+            return security_api::handle(store, req, &segs[1..]);
+        }
+        "_plugins" if segs.len() >= 2 && segs[1] == "_alerting" => {
+            return alerting::handle(store, req, &segs[1..]);
         }
         "_mget" => return docs::handle_mget(store, req, ""),
         "_mtermvectors" => return docs::handle_mtermvectors(store, req, ""),

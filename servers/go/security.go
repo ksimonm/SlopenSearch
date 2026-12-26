@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"slopensearch/internal/httpapi"
 	"slopensearch/internal/wildcard"
@@ -39,14 +42,53 @@ type securityUser struct {
 	key          []byte
 }
 
+type jwtConfig struct {
+	secret       []byte
+	issuer       string
+	audience     string
+	subjectClaim string
+	rolesClaim   string
+}
+
 type securityConfig struct {
 	Users map[string]securityUser `json:"users"`
 	Roles map[string]securityRole `json:"roles"`
+	jwt   *jwtConfig
+}
+
+func loadJWTFromEnv() *jwtConfig {
+	sec := os.Getenv("SLOP_JWT_SECRET")
+	if sec == "" {
+		return nil
+	}
+	sub := strings.TrimSpace(os.Getenv("SLOP_JWT_SUBJECT_CLAIM"))
+	if sub == "" {
+		sub = "sub"
+	}
+	roles := strings.TrimSpace(os.Getenv("SLOP_JWT_ROLES_CLAIM"))
+	if roles == "" {
+		roles = "roles"
+	}
+	return &jwtConfig{
+		secret:       []byte(sec),
+		issuer:       strings.TrimSpace(os.Getenv("SLOP_JWT_ISSUER")),
+		audience:     strings.TrimSpace(os.Getenv("SLOP_JWT_AUDIENCE")),
+		subjectClaim: sub,
+		rolesClaim:   roles,
+	}
 }
 
 func loadSecurity(path string, tlsEnabled bool) (*securityConfig, error) {
+	jwtCfg := loadJWTFromEnv()
 	if path == "" {
-		return nil, nil
+		if jwtCfg == nil {
+			return nil, nil
+		}
+		return &securityConfig{
+			Users: map[string]securityUser{},
+			Roles: map[string]securityRole{},
+			jwt:   jwtCfg,
+		}, nil
 	}
 	if !tlsEnabled {
 		return nil, fmt.Errorf("SLOP_AUTH_FILE requires HTTPS")
@@ -86,12 +128,113 @@ func loadSecurity(path string, tlsEnabled bool) (*securityConfig, error) {
 		}
 		cfg.Users[name] = user
 	}
+	cfg.jwt = jwtCfg
 	return &cfg, nil
 }
 
+func (cfg *securityConfig) verifyJWT(token string) (string, securityUser, bool) {
+	if cfg.jwt == nil {
+		return "", securityUser{}, false
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", securityUser{}, false
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", securityUser{}, false
+	}
+	var hdr map[string]any
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+		return "", securityUser{}, false
+	}
+	if alg, _ := hdr["alg"].(string); alg != "HS256" {
+		return "", securityUser{}, false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return "", securityUser{}, false
+	}
+	mac := hmac.New(sha256.New, cfg.jwt.secret)
+	mac.Write([]byte(parts[0] + "." + parts[1]))
+	expected := mac.Sum(nil)
+	if subtle.ConstantTimeCompare(sig, expected) != 1 {
+		return "", securityUser{}, false
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", securityUser{}, false
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return "", securityUser{}, false
+	}
+	now := float64(time.Now().Unix())
+	if exp, ok := claims["exp"].(float64); ok && now >= exp {
+		return "", securityUser{}, false
+	}
+	if nbf, ok := claims["nbf"].(float64); ok && now < nbf {
+		return "", securityUser{}, false
+	}
+	if cfg.jwt.issuer != "" {
+		if iss, _ := claims["iss"].(string); iss != cfg.jwt.issuer {
+			return "", securityUser{}, false
+		}
+	}
+	if cfg.jwt.audience != "" {
+		audOK := false
+		switch av := claims["aud"].(type) {
+		case string:
+			audOK = av == cfg.jwt.audience
+		case []any:
+			for _, item := range av {
+				if s, ok := item.(string); ok && s == cfg.jwt.audience {
+					audOK = true
+					break
+				}
+			}
+		}
+		if !audOK {
+			return "", securityUser{}, false
+		}
+	}
+	sub, _ := claims[cfg.jwt.subjectClaim].(string)
+	if strings.TrimSpace(sub) == "" {
+		return "", securityUser{}, false
+	}
+	var roles []string
+	switch rv := claims[cfg.jwt.rolesClaim].(type) {
+	case []any:
+		for _, item := range rv {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				roles = append(roles, strings.TrimSpace(s))
+			}
+		}
+	case string:
+		for _, p := range strings.Split(rv, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				roles = append(roles, p)
+			}
+		}
+	}
+	return sub, securityUser{
+		Roles:        roles,
+		BackendRoles: append([]string{}, roles...),
+		Attributes:   map[string]string{"auth_type": "jwt"},
+		Tenants:      map[string]bool{},
+	}, true
+}
+
 func (cfg *securityConfig) authenticate(r *http.Request) (string, securityUser, bool) {
+	authVals := r.Header.Values("Authorization")
+	if len(authVals) != 1 {
+		return "", securityUser{}, false
+	}
+	if cfg.jwt != nil && len(authVals[0]) > 7 && strings.EqualFold(authVals[0][:7], "Bearer ") {
+		return cfg.verifyJWT(strings.TrimSpace(authVals[0][7:]))
+	}
 	name, password, ok := r.BasicAuth()
-	if !ok || len(r.Header.Values("Authorization")) != 1 {
+	if !ok {
 		return "", securityUser{}, false
 	}
 	user, exists := cfg.Users[name]

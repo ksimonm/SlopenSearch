@@ -440,3 +440,90 @@ class TestCrossClusterReplication:
         assert wr.status_code in (200, 201), wr.text
         follower.post("/payments-dr/_refresh")
         assert follower.get("/payments-dr/_count").json()["count"] == 7
+
+
+def _make_hs256_jwt(payload: dict, secret: str) -> str:
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    def _b64u(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    h = _b64u(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    p = _b64u(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(secret.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest()
+    return f"{h}.{p}.{_b64u(sig)}"
+
+
+class TestJWTOIDCAndCORS:
+    def test_jwt_bearer_auth_and_cors_preflight(self):
+        if not SLOP_BIN or not os.path.exists(SLOP_BIN):
+            pytest.skip("SLOP_TEST_BINARY is not set")
+
+        secret = "super-secret-oidc-key-2026"
+        port = _free_port()
+        root = tempfile.mkdtemp(prefix="slop-jwt-")
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOST": "127.0.0.1",
+                "PORT": str(port),
+                "SLOP_DATA_DIR": root,
+                "SLOP_JWT_SECRET": secret,
+                "SLOP_JWT_ISSUER": "https://idp.example.com",
+                "SLOP_JWT_AUDIENCE": "slopensearch",
+                "SLOP_CORS_ALLOW_ORIGIN": "http://localhost:5601",
+            }
+        )
+        node = _NodeProc("jwt-node", "dc1", port, 0, root, env)
+        node.start()
+        try:
+            # Wait for port to accept connections (returns 401 without auth)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    r = httpx.get(f"{node.url}/", timeout=2.0)
+                    if r.status_code == 401:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.1)
+
+            c = httpx.Client(base_url=node.url, timeout=10.0)
+            now = int(time.time())
+
+            # 1. Missing / bad signature / expired / wrong issuer -> 401
+            assert c.get("/").status_code == 401
+            bad_sig = _make_hs256_jwt({"sub": "alice", "roles": ["all_access"], "iss": "https://idp.example.com", "aud": "slopensearch", "exp": now + 300}, "wrong-secret")
+            assert c.get("/", headers={"Authorization": f"Bearer {bad_sig}"}).status_code == 401
+            expired = _make_hs256_jwt({"sub": "alice", "roles": ["all_access"], "iss": "https://idp.example.com", "aud": "slopensearch", "exp": now - 10}, secret)
+            assert c.get("/", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+            wrong_iss = _make_hs256_jwt({"sub": "alice", "roles": ["all_access"], "iss": "https://evil.example.com", "aud": "slopensearch", "exp": now + 300}, secret)
+            assert c.get("/", headers={"Authorization": f"Bearer {wrong_iss}"}).status_code == 401
+
+            # 2. Valid JWT with unprivileged role -> 403 on cluster write
+            limited = _make_hs256_jwt({"sub": "bob", "roles": ["guest"], "iss": "https://idp.example.com", "aud": "slopensearch", "exp": now + 300}, secret)
+            assert c.put("/secret-idx", headers={"Authorization": f"Bearer {limited}"}).status_code == 403
+
+            # 3. Valid JWT with all_access -> 200 on authinfo + CRUD + CORS headers
+            admin_tok = _make_hs256_jwt({"sub": "alice", "roles": ["all_access"], "iss": "https://idp.example.com", "aud": "slopensearch", "exp": now + 300}, secret)
+            hdrs = {"Authorization": f"Bearer {admin_tok}", "Origin": "http://localhost:5601"}
+
+            ai = c.get("/_plugins/_security/authinfo", headers=hdrs)
+            assert ai.status_code == 200, ai.text
+            assert ai.json()["user_name"] == "alice"
+            assert ai.json()["roles"] == ["all_access"]
+
+            cr = c.put("/jwt-docs", headers=hdrs, json={"settings": {"number_of_shards": 1, "number_of_replicas": 0}})
+            assert cr.status_code == 200, cr.text
+            assert cr.headers.get("access-control-allow-origin") == "http://localhost:5601"
+
+            # 4. CORS preflight OPTIONS works for Dashboards browser clients
+            opt = c.options("/_search", headers=hdrs)
+            assert opt.status_code == 200
+            assert opt.headers.get("access-control-allow-origin") == "http://localhost:5601"
+        finally:
+            node.stop()
+            shutil.rmtree(root, ignore_errors=True)

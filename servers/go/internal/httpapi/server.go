@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -384,6 +385,16 @@ func (s *Server) getIndex(name string) (*model.Index, *apierr.Error) {
 
 // ServeHTTP answers one REST request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if corsOrigin := strings.TrimSpace(os.Getenv("SLOP_CORS_ALLOW_ORIGIN")); corsOrigin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", corsOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
 	// http.max_content_length: OpenSearch answers 413 with an empty body
 	if r.ContentLength > maxContentLength {
 		w.Header().Set("Content-Length", "0")
@@ -529,6 +540,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	}
 	if segs[0] == "_plugins" && len(segs) >= 2 && segs[1] == "_replication" {
 		s.handleCCR(w, r, segs[1:])
+		return
+	}
+	if segs[0] == "_plugins" && len(segs) >= 2 && segs[1] == "_security" {
+		s.handleSecurityPlugin(w, r, segs[1:])
+		return
+	}
+	if segs[0] == "_plugins" && len(segs) >= 2 && segs[1] == "_alerting" {
+		s.handleAlerting(w, r, segs[1:])
 		return
 	}
 	if segs[0] == "_bulk" {
