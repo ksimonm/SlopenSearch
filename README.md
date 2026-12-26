@@ -19,24 +19,25 @@ SlopenSearch speaks the **OpenSearch 3.10 REST API** closely enough that existin
 notice the difference. It ships two independent implementations — **Go** and **Rust** — verified
 against the same black-box compatibility suite and benchmarked against OpenSearch 3.10.1.
 
-- **Compatibility first.** ~7,500 black-box REST tests recorded against a real OpenSearch 3.10.1
-  pin down status codes, error types, response shapes, Painless/expression semantics, and edge cases.
+- **Compatibility first.** ~8,300 black-box REST tests verified against OpenSearch 3.10.1 (Lucene
+  10.6.0) pin down status codes, error types, response shapes, Painless/expression semantics,
+  Hybrid Search (BM25 + k-NN with RRF & normalization pipelines), `/_snapshot` backup/restore,
+  SQL & PPL (`/_plugins/_sql`, `/_plugins/_ppl`), and Prometheus `/_metrics`.
 - **Faster than OpenSearch.** Both binaries run without a JVM, start in ~100 ms, use a fraction of
   the memory, and outperform OpenSearch 3.10.1 across indexing, search, aggregations, sorting,
   scripting, and k-NN.
 
 ## Status
 
-Verified on 2026-12-17 against OpenSearch 3.10.1 reference recordings:
+Verified on 2026-12-26 against OpenSearch 3.10.1 (Lucene 10.6.0):
 
 | Test suite | Go | Rust |
 |---|---:|---:|
-| Single-node REST, sequential | 7,201 passed | 7,201 passed |
-| Single-node REST, 4 parallel workers | 7,201 passed | 7,201 passed |
+| Single-node REST, 4 parallel workers | 8,298 passed | 8,298 passed |
 | Crash recovery with `SIGKILL` (`test_95`) | 31 passed | 31 passed |
 | Multi-node cluster & shard routing (`test_96`) | 148 passed | 148 passed |
 | Cross-DC & Cross-Cluster Search (`test_97`) | 147 passed | 147 passed |
-| Server config, TLS, auth & storage faults (`test_98`) | 9 passed | 9 passed |
+| Server config, TLS, auth & storage faults (`test_98`) | 10 passed | 10 passed |
 | OpenSearch Dashboards 3.9.0 UI & API E2E ([spec](docs/dashboards-compatibility.md)) | 100 / 100 passed | 100 / 100 passed |
 
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
