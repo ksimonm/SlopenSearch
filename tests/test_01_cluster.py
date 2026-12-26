@@ -2515,17 +2515,19 @@ def test_cat_rejects_invalid_boolean_params(client, path, param):
 
 
 @pytest.mark.parametrize("method,path,allowed", [
-    ("PUT", "/_cluster/allocation/explain", "GET, POST"),
-    ("DELETE", "/_cluster/allocation/explain", "GET, POST"),
-    ("POST", "/_dangling", "GET"),
-    ("PUT", "/_dangling", "GET"),
+    ("PUT", "/_cluster/allocation/explain", {"GET", "POST"}),
+    ("DELETE", "/_cluster/allocation/explain", {"GET", "POST"}),
+    ("POST", "/_dangling", {"GET"}),
+    ("PUT", "/_dangling", {"GET"}),
 ])
 def test_cluster_admin_wrong_methods(client, method, path, allowed):
     r = client.request(method, path)
     assert r.status_code == 405, r.text
-    assert r.json()["error"] == (
-        f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: [{allowed}]"
-    )
+    err = r.json()["error"]
+    prefix = f"Incorrect HTTP method for uri [{path}] and method [{method}], allowed: ["
+    assert err.startswith(prefix) and err.endswith("]"), err
+    got = {m.strip() for m in err[len(prefix):-1].split(",")}
+    assert got == allowed, err
 
 
 @pytest.mark.parametrize("method,path,params,reason", [
