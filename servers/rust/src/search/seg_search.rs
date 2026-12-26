@@ -50,6 +50,50 @@ pub struct DetachedMemtable {
     pub text_analyzers: Vec<(String, String, Arc<crate::search::analyzed::FieldAnalyzer>)>,
 }
 
+fn seg_field_prop<'a>(mappings: &'a Value, field: &str) -> Option<&'a Map<String, Value>> {
+    let mut props = mappings.get("properties")?.as_object()?;
+    let parts: Vec<&str> = field.split('.').collect();
+    let mut cur = None;
+    for (i, part) in parts.iter().enumerate() {
+        let next = props.get(*part)?.as_object()?;
+        cur = Some(next);
+        if i + 1 < parts.len() {
+            if let Some(sub) = next.get("properties").and_then(Value::as_object) {
+                props = sub;
+            } else if let Some(sub) = next.get("fields").and_then(Value::as_object) {
+                props = sub;
+            } else {
+                return None;
+            }
+        }
+    }
+    cur
+}
+
+fn seg_prop_bool(prop: &Map<String, Value>, key: &str, def: bool) -> bool {
+    match prop.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+        _ => def,
+    }
+}
+
+fn seg_skip_field(idx: &Index, field: &str, ft: &str) -> bool {
+    let Some(prop) = seg_field_prop(&idx.mappings, field) else {
+        return false;
+    };
+    if !seg_prop_bool(prop, "enabled", true) {
+        return true;
+    }
+    let indexed = seg_prop_bool(prop, "index", true);
+    if ft == "text" {
+        return !indexed;
+    }
+    let doc_values = seg_prop_bool(prop, "doc_values", true);
+    !indexed && !doc_values
+}
+
 /// Atomically detaches `idx`'s memtable when all memtable documents are unrefreshed
 /// (`pending`), reserving `seg_id` and resetting `idx`'s maps in O(1) under `store.write()`.
 pub fn detach_pending_memtable(idx: &mut Index, seg_root: &Path) -> Option<DetachedMemtable> {
@@ -100,6 +144,9 @@ pub fn detach_pending_memtable(idx: &mut Index, seg_root: &Path) -> Option<Detac
     let mut num_fields: Vec<String> = Vec::new();
     let mut geo_fields: Vec<String> = Vec::new();
     for (field, ft) in idx.field_types.iter() {
+        if seg_skip_field(idx, field, ft) {
+            continue;
+        }
         match ft.as_str() {
             "text" => text_fields.push(field.clone()),
             "keyword" => kw_fields.push(field.clone()),
@@ -388,6 +435,9 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
     let mut num_fields: Vec<String> = Vec::new();
     let mut geo_fields: Vec<String> = Vec::new();
     for (field, ft) in idx.field_types.iter() {
+        if seg_skip_field(idx, field, ft) {
+            continue;
+        }
         match ft.as_str() {
             "text" => text_fields.push(field.clone()),
             "keyword" => kw_fields.push(field.clone()),

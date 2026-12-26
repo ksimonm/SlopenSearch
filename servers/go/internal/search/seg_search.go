@@ -55,6 +55,66 @@ type DetachedMemtable struct {
 	AnalysisIdx   *analysis.Index
 }
 
+func segFieldProp(mappings map[string]any, field string) map[string]any {
+	props, _ := mappings["properties"].(map[string]any)
+	parts := strings.Split(field, ".")
+	var cur map[string]any
+	for i, part := range parts {
+		if props == nil {
+			return nil
+		}
+		next, ok := props[part].(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = next
+		if i < len(parts)-1 {
+			if sub, ok := cur["properties"].(map[string]any); ok {
+				props = sub
+			} else if sub, ok := cur["fields"].(map[string]any); ok {
+				props = sub
+			} else {
+				props = nil
+			}
+		}
+	}
+	return cur
+}
+
+func segPropBool(prop map[string]any, key string, def bool) bool {
+	if prop == nil {
+		return def
+	}
+	switch v := prop[key].(type) {
+	case bool:
+		return v
+	case string:
+		if strings.EqualFold(v, "false") {
+			return false
+		}
+		if strings.EqualFold(v, "true") {
+			return true
+		}
+	}
+	return def
+}
+
+func segSkipField(idx *model.Index, field, ft string) bool {
+	prop := segFieldProp(idx.Mappings, field)
+	if prop == nil {
+		return false
+	}
+	if !segPropBool(prop, "enabled", true) {
+		return true
+	}
+	indexed := segPropBool(prop, "index", true)
+	if ft == "text" {
+		return !indexed
+	}
+	docValues := segPropBool(prop, "doc_values", true)
+	return !indexed && !docValues
+}
+
 // DetachPendingMemtable atomically detaches idx's memtable when all memtable
 // documents are unrefreshed (pending), reserving the next segment ID and
 // resetting idx's maps in O(1) under the write lock. Returns nil if synchronous
@@ -110,6 +170,9 @@ func DetachPendingMemtable(idx *model.Index, segRoot string) *DetachedMemtable {
 
 	var textFields, kwFields, numFields []string
 	for field, ft := range idx.FieldTypes {
+		if segSkipField(idx, field, ft) {
+			continue
+		}
 		switch {
 		case ft == "text":
 			textFields = append(textFields, field)
@@ -388,6 +451,9 @@ func FlushMemtable(idx *model.Index, segRoot string) (bool, error) {
 
 	var textFields, kwFields, numFields []string
 	for field, ft := range idx.FieldTypes {
+		if segSkipField(idx, field, ft) {
+			continue
+		}
 		switch {
 		case ft == "text":
 			textFields = append(textFields, field)
