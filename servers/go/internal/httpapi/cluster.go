@@ -237,6 +237,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 
 	level := q.Get("level")
 	includeIndices := level == "indices" || level == "shards"
+	defer s.lockAllIndicesRead()()
 	// Health waits for named indices to exist, while unmatched wildcards
 	// contribute no indices regardless of the request's availability flags.
 	options.ignoreUnavailable = false
@@ -523,6 +524,7 @@ func (s *Server) handleClusterState(w http.ResponseWriter, r *http.Request, metr
 	if requested["master_node"] {
 		w.Header().Set("Warning", `299 OpenSearch-3.10.1-00000000 "[cluster_manager_node] is deprecated"`)
 	}
+	defer s.lockAllIndicesRead()()
 	snap := s.clusterSnapshot()
 	body := map[string]any{
 		"cluster_name": snap.ClusterName,
@@ -806,6 +808,7 @@ func (s *Server) handleClusterStats(w http.ResponseWriter, r *http.Request, node
 		writeError(w, err)
 		return
 	}
+	defer s.lockAllIndicesRead()()
 	defer s.lockAllIndicesRead()()
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	open := 0
