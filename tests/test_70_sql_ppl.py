@@ -47,12 +47,16 @@ def test_sql_show_describe_select_where_order_limit(client, sales_index):
     # SHOW TABLES
     r = client.post("/_plugins/_sql", json={"query": f"SHOW TABLES LIKE '{sales_index}'"})
     assert r.status_code == 200, r.text
-    assert [row[0] for row in r.json()["datarows"]] == [sales_index]
+    schema_names = [c["name"] for c in r.json()["schema"]]
+    tn_idx = schema_names.index("TABLE_NAME")
+    assert [row[tn_idx] for row in r.json()["datarows"]] == [sales_index]
 
     # DESCRIBE
-    r = client.post("/_plugins/_sql", json={"query": f"DESCRIBE {sales_index}"})
+    r = client.post("/_plugins/_sql", json={"query": f"DESCRIBE TABLES LIKE '{sales_index}'"})
     assert r.status_code == 200, r.text
-    cols = {row[0]: row[1] for row in r.json()["datarows"]}
+    d_schema = [c["name"] for c in r.json()["schema"]]
+    cn_idx, tn_idx = d_schema.index("COLUMN_NAME"), d_schema.index("TYPE_NAME")
+    cols = {row[cn_idx]: row[tn_idx] for row in r.json()["datarows"]}
     assert cols["region"] == "keyword" and cols["amount"] == "double"
 
     # SELECT + WHERE + ORDER BY + LIMIT
@@ -143,4 +147,4 @@ def test_ppl_pipeline_where_stats_sort_head_rename_dedup(client, sales_index):
 
     # _explain
     r = client.post("/_plugins/_ppl/_explain", json={"query": f"source={sales_index} | head 5"})
-    assert r.status_code == 200 and "root" in r.json(), r.text
+    assert r.status_code == 200 and "calcite" in r.json(), r.text

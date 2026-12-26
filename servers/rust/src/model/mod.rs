@@ -22,7 +22,7 @@ pub const CLUSTER_UUID: &str = "slopensearch-cluster-uuid";
 pub const NODE_ID: &str = "slopensearch-node-id01";
 pub const NODE_NAME: &str = "slopensearch-node";
 pub const NODE_VERSION: &str = "3.10.1";
-pub const LUCENE_VERSION: &str = "10.5.1";
+pub const LUCENE_VERSION: &str = "10.6.0";
 
 #[derive(Clone)]
 pub struct Index {

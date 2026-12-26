@@ -64,9 +64,9 @@ pub fn handle(store: &Store, req: &Req, segs: &[String]) -> Response {
         return json_response(
             200,
             json!({
-                "root": {
-                    "name": "ProjectOperator",
-                    "description": {"language": lang, "query": q_str}
+                "calcite": {
+                    "logical": format!("LogicalProject({}: {})\n", lang, q_str),
+                    "physical": format!("EnumerableIndexScan({}: {})\n", lang, q_str)
                 }
             }),
         );
@@ -795,12 +795,23 @@ fn exec_sql(store: &Store, q: &str) -> Result<SqlTable, ApiError> {
         names.sort();
         let rows = names
             .into_iter()
-            .map(|n| vec![Value::String(n), Value::String("BASE TABLE".into())])
+            .map(|n| {
+                vec![
+                    Value::String(crate::model::CLUSTER_NAME.into()),
+                    Value::Null,
+                    Value::String(n),
+                    Value::String("BASE TABLE".into()),
+                    Value::Null,
+                ]
+            })
             .collect();
         return Ok(SqlTable {
             schema: vec![
+                SchemaCol { name: "TABLE_CAT".into(), typ: "keyword".into() },
+                SchemaCol { name: "TABLE_SCHEM".into(), typ: "keyword".into() },
                 SchemaCol { name: "TABLE_NAME".into(), typ: "keyword".into() },
                 SchemaCol { name: "TABLE_TYPE".into(), typ: "keyword".into() },
+                SchemaCol { name: "REMARKS".into(), typ: "keyword".into() },
             ],
             rows,
         });

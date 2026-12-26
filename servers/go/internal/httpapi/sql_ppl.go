@@ -51,9 +51,9 @@ func (s *Server) handleSqlPpl(w http.ResponseWriter, r *http.Request, segs []str
 			lang = "ppl"
 		}
 		writeJSON(w, 200, map[string]any{
-			"root": map[string]any{
-				"name":        "ProjectOperator",
-				"description": map[string]any{"language": lang, "query": qStr},
+			"calcite": map[string]any{
+				"logical":  fmt.Sprintf("LogicalProject(%s: %s)\n", lang, qStr),
+				"physical": fmt.Sprintf("EnumerableIndexScan(%s: %s)\n", lang, qStr),
 			},
 		})
 		return
@@ -802,11 +802,17 @@ func (s *Server) execSQL(q string) (*sqlTable, *apierr.Error) {
 		sort.Strings(names)
 		rows := make([][]any, len(names))
 		for i, n := range names {
-			rows[i] = []any{n, "BASE TABLE"}
+			rows[i] = []any{model.ClusterName, nil, n, "BASE TABLE", nil}
 		}
 		return &sqlTable{
-			Schema: []sqlSchemaCol{{Name: "TABLE_NAME", Type: "keyword"}, {Name: "TABLE_TYPE", Type: "keyword"}},
-			Rows:   rows,
+			Schema: []sqlSchemaCol{
+				{Name: "TABLE_CAT", Type: "keyword"},
+				{Name: "TABLE_SCHEM", Type: "keyword"},
+				{Name: "TABLE_NAME", Type: "keyword"},
+				{Name: "TABLE_TYPE", Type: "keyword"},
+				{Name: "REMARKS", Type: "keyword"},
+			},
+			Rows: rows,
 		}, nil
 	}
 

@@ -17,7 +17,7 @@ const (
 	nodeHost       = "127.0.0.1"
 	nodeEphemeral  = "slopensearch-ephemeral-id"
 	nodeTransport  = "127.0.0.1:9300"
-	luceneVersion  = "10.5.1"
+	luceneVersion  = "10.6.0"
 	stateUUIDConst = "slopensearch-state-uuid"
 )
 

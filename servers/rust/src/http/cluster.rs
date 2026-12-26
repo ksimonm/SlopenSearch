@@ -1554,7 +1554,7 @@ fn apply_cluster_settings(
 
 pub fn handle_allocation_explain(store: &mut Store, req: &Req) -> Response {
     if req.method != "GET" && req.method != "POST" {
-        return method_not_allowed(req, &["POST", "GET"]);
+        return method_not_allowed(req, &["GET", "POST"]);
     }
     let mut body: Map<String, Value> = Map::new();
     if !req.body.is_empty() {

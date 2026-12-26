@@ -1230,7 +1230,7 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		methodNotAllowed(w, r, "POST", "GET")
+		methodNotAllowed(w, r, "GET", "POST")
 		return
 	}
 	body := map[string]any{}

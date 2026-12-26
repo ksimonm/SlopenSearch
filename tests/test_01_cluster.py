@@ -180,7 +180,7 @@ def test_root_version_block(client):
     assert v["distribution"] == "opensearch"
     assert v["number"] == "3.10.1"
     assert v["build_snapshot"] is False
-    assert v["lucene_version"] == "10.5.1"
+    assert v["lucene_version"] == "10.6.0"
     assert v["minimum_wire_compatibility_version"] == "2.19.0"
     assert v["minimum_index_compatibility_version"] == "2.0.0"
 
@@ -2420,7 +2420,7 @@ def test_cat_segments(client, env):
     assert sum(int(r["docs.count"]) for r in rows) == 3
     assert all(r["searchable"] == "true" for r in rows)
     assert all(r["segment"].startswith("_") for r in rows)
-    assert all(r["version"] == "10.5.1" for r in rows)
+    assert all(r["version"] == "10.6.0" for r in rows)
 
 
 def test_cat_segments_empty_index(client, env):
@@ -2515,8 +2515,8 @@ def test_cat_rejects_invalid_boolean_params(client, path, param):
 
 
 @pytest.mark.parametrize("method,path,allowed", [
-    ("PUT", "/_cluster/allocation/explain", "POST, GET"),
-    ("DELETE", "/_cluster/allocation/explain", "POST, GET"),
+    ("PUT", "/_cluster/allocation/explain", "GET, POST"),
+    ("DELETE", "/_cluster/allocation/explain", "GET, POST"),
     ("POST", "/_dangling", "GET"),
     ("PUT", "/_dangling", "GET"),
 ])
