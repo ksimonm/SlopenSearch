@@ -310,6 +310,8 @@ struct Inner {
     accepted_config: Vec<String>,
     voting_exclusions: Vec<VotingExclusion>,
     op_seq: i64,
+    base_op_seq: i64,
+    applied_seqs: HashSet<i64>,
     op_log: Vec<ReplicatedOp>,
     syncing_op_log: bool,
     decom_attr: String,
@@ -321,6 +323,7 @@ pub struct ClusterManager {
     cfg: Config,
     meta_path: Option<PathBuf>,
     inner: Mutex<Inner>,
+    apply_mu: tokio::sync::Mutex<()>,
     store: OnceLock<crate::http::Shared>,
 }
 
@@ -403,6 +406,7 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
         cfg,
         meta_path,
         store: OnceLock::new(),
+        apply_mu: tokio::sync::Mutex::new(()),
         inner: Mutex::new(Inner {
             manager_id: if !multi || standalone_single {
                 local.id.clone()
@@ -422,6 +426,8 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
             accepted_config: accepted,
             voting_exclusions: meta.voting_config_exclusions,
             op_seq: meta.op_seq,
+            base_op_seq: meta.op_seq,
+            applied_seqs: HashSet::new(),
             op_log: Vec::new(),
             syncing_op_log: false,
             decom_attr: String::new(),
@@ -1386,18 +1392,23 @@ impl ClusterManager {
             };
         }
         let mut f = f;
-        let resp = self.exec_local(f.clone()).await;
-        if resp.status < 400 {
-            {
+        let resp = {
+            let _apply_guard = self.apply_mu.lock().await;
+            let resp = self.exec_local(f.clone()).await;
+            if resp.status < 400 {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 g.op_seq += 1;
                 f.seq = g.op_seq;
+                g.applied_seqs.insert(f.seq);
                 g.op_log.push(ReplicatedOp {
                     seq: f.seq,
                     req: f.clone(),
                 });
                 self.save_meta_locked(&g);
             }
+            resp
+        };
+        if resp.status < 400 {
             let raw = serde_json::to_vec(&f).unwrap_or_default();
             let mut handles = Vec::new();
             for p in snap.nodes {
@@ -1433,24 +1444,39 @@ impl ClusterManager {
         .flatten();
         if let Some(ops) = ops {
             for op in ops {
-                let already = {
-                    let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    op.seq <= g.op_seq
-                };
-                if already {
-                    continue;
-                }
-                self.exec_local(op.req.clone()).await;
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if op.seq > g.op_seq {
-                    g.op_seq = op.seq;
-                    g.op_log.push(op);
-                    self.save_meta_locked(&g);
-                }
+                let mut req = op.req;
+                req.seq = op.seq;
+                let _ = self.apply_replicated_op(req).await;
             }
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.syncing_op_log = false;
+    }
+
+    async fn apply_replicated_op(&self, req: ForwardedReq) -> ForwardedResp {
+        let _apply_guard = self.apply_mu.lock().await;
+        let seq = req.seq;
+        if seq > 0 {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= g.base_op_seq || g.applied_seqs.contains(&seq) {
+                return ForwardedResp {
+                    status: 200,
+                    content_type: "application/json; charset=UTF-8".into(),
+                    body: b"{}".to_vec(),
+                };
+            }
+        }
+        let resp = self.exec_local(req.clone()).await;
+        if seq > 0 {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.applied_seqs.insert(seq);
+            if seq > g.op_seq {
+                g.op_seq = seq;
+            }
+            g.op_log.push(ReplicatedOp { seq, req });
+            self.save_meta_locked(&g);
+        }
+        resp
     }
 }
 
@@ -1484,17 +1510,7 @@ async fn handle_apply(
     if !mgr.check_token(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let seq = req.seq;
-    let resp = mgr.exec_local(req.clone()).await;
-    if seq > 0 {
-        let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if seq > g.op_seq {
-            g.op_seq = seq;
-            g.op_log.push(ReplicatedOp { seq, req });
-            mgr.save_meta_locked(&g);
-        }
-    }
-    Json(resp).into_response()
+    Json(mgr.apply_replicated_op(req).await).into_response()
 }
 
 async fn handle_forward(

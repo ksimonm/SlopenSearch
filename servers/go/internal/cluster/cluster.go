@@ -313,8 +313,11 @@ type Manager struct {
 	acceptedConfig   []string
 	votingExclusions []VotingExclusion
 	opSeq            int64
+	baseOpSeq        int64
+	appliedSeqs      map[int64]bool
 	opLog            []replicatedOp
 	syncingOpLog     bool
+	applyMu          sync.Mutex
 	onNodeLeft       func(string)
 	onNodeJoined     func(string)
 	decomAttr        string
@@ -384,6 +387,8 @@ func New(cfg Config) (*Manager, error) {
 		acceptedConfig:   meta.LastAcceptedConfig,
 		votingExclusions: meta.VotingConfigExclusions,
 		opSeq:            meta.OpSeq,
+		baseOpSeq:        meta.OpSeq,
+		appliedSeqs:      map[int64]bool{},
 		peers:            map[string]NodeInfo{local.ID: local},
 		peerSeen:         map[string]time.Time{local.ID: time.Now()},
 		lastLeaderPing:   time.Now(),
@@ -1291,21 +1296,35 @@ func (m *Manager) catchUpOpLog(leaderAddr string) {
 		return
 	}
 	for _, op := range ops {
+		req := op.Req
+		req.Seq = op.Seq
+		m.applyReplicatedOp(req)
+	}
+}
+
+func (m *Manager) applyReplicatedOp(f forwardedReq) forwardedResp {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if f.Seq > 0 {
 		m.mu.Lock()
-		already := op.Seq <= m.opSeq
+		already := f.Seq <= m.baseOpSeq || m.appliedSeqs[f.Seq]
 		m.mu.Unlock()
 		if already {
-			continue
+			return forwardedResp{Status: 200, ContentType: "application/json; charset=UTF-8", Body: []byte("{}")}
 		}
-		m.execLocal(op.Req)
+	}
+	resp := m.execLocal(f)
+	if f.Seq > 0 {
 		m.mu.Lock()
-		if op.Seq > m.opSeq {
-			m.opSeq = op.Seq
-			m.opLog = append(m.opLog, op)
-			_ = m.saveMetaLocked()
+		m.appliedSeqs[f.Seq] = true
+		if f.Seq > m.opSeq {
+			m.opSeq = f.Seq
 		}
+		m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
+		_ = m.saveMetaLocked()
 		m.mu.Unlock()
 	}
+	return resp
 }
 
 func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
@@ -1314,16 +1333,7 @@ func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	resp := m.execLocal(f)
-	if f.Seq > 0 {
-		m.mu.Lock()
-		if f.Seq > m.opSeq {
-			m.opSeq = f.Seq
-			m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
-			_ = m.saveMetaLocked()
-		}
-		m.mu.Unlock()
-	}
+	resp := m.applyReplicatedOp(f)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -1362,14 +1372,19 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 			Body:        []byte(`{"error":{"root_cause":[{"type":"cluster_manager_not_discovered_exception","reason":null}],"type":"cluster_manager_not_discovered_exception","reason":null},"status":503}`),
 		}
 	}
+	m.applyMu.Lock()
 	resp := m.execLocal(f)
 	if resp.Status < 400 {
 		m.mu.Lock()
 		m.opSeq++
 		f.Seq = m.opSeq
+		m.appliedSeqs[f.Seq] = true
 		m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
 		_ = m.saveMetaLocked()
 		m.mu.Unlock()
+	}
+	m.applyMu.Unlock()
+	if resp.Status < 400 {
 
 		var wg sync.WaitGroup
 		for _, p := range snap.Nodes {
