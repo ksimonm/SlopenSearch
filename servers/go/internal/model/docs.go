@@ -73,7 +73,6 @@ func (idx *Index) AllocSeqNo() int64 {
 
 // CurrentVersion is the _version of a document (0 if it does not exist).
 func (idx *Index) CurrentVersion(id string) int64 {
-	idx.EnsureDocState()
 	if v, ok := idx.Versions[id]; ok {
 		return v
 	}
