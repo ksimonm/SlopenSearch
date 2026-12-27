@@ -2,11 +2,10 @@ package main
 
 import (
 	"bytes"
-	"crypto/hmac"
+	"crypto"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"slopensearch/internal/httpapi"
 	"slopensearch/internal/wildcard"
 )
@@ -44,6 +44,7 @@ type securityUser struct {
 
 type jwtConfig struct {
 	secret       []byte
+	publicKey    crypto.PublicKey
 	issuer       string
 	audience     string
 	subjectClaim string
@@ -59,7 +60,17 @@ type securityConfig struct {
 
 func loadJWTFromEnv() *jwtConfig {
 	sec := os.Getenv("SLOP_JWT_SECRET")
-	if sec == "" {
+	var pubKey crypto.PublicKey
+	if pemPath := strings.TrimSpace(os.Getenv("SLOP_JWT_PUBLIC_KEY_FILE")); pemPath != "" {
+		if pemBytes, err := os.ReadFile(pemPath); err == nil {
+			if k, err := jwt.ParseRSAPublicKeyFromPEM(pemBytes); err == nil {
+				pubKey = k
+			} else if k, err := jwt.ParseECPublicKeyFromPEM(pemBytes); err == nil {
+				pubKey = k
+			}
+		}
+	}
+	if sec == "" && pubKey == nil {
 		return nil
 	}
 	sub := strings.TrimSpace(os.Getenv("SLOP_JWT_SUBJECT_CLAIM"))
@@ -72,6 +83,7 @@ func loadJWTFromEnv() *jwtConfig {
 	}
 	return &jwtConfig{
 		secret:       []byte(sec),
+		publicKey:    pubKey,
 		issuer:       strings.TrimSpace(os.Getenv("SLOP_JWT_ISSUER")),
 		audience:     strings.TrimSpace(os.Getenv("SLOP_JWT_AUDIENCE")),
 		subjectClaim: sub,
@@ -145,37 +157,38 @@ func (cfg *securityConfig) verifyJWT(token string) (string, securityUser, bool) 
 	if cfg.jwt == nil {
 		return "", securityUser{}, false
 	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", securityUser{}, false
+	var allowedMethods []string
+	if len(cfg.jwt.secret) > 0 {
+		allowedMethods = append(allowedMethods, jwt.SigningMethodHS256.Alg())
 	}
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return "", securityUser{}, false
+	if cfg.jwt.publicKey != nil {
+		allowedMethods = append(allowedMethods, jwt.SigningMethodRS256.Alg(), jwt.SigningMethodES256.Alg())
 	}
-	var hdr map[string]any
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return "", securityUser{}, false
+	opts := []jwt.ParserOption{jwt.WithValidMethods(allowedMethods)}
+	if cfg.jwt.issuer != "" {
+		opts = append(opts, jwt.WithIssuer(cfg.jwt.issuer))
 	}
-	if alg, _ := hdr["alg"].(string); alg != "HS256" {
-		return "", securityUser{}, false
+	if cfg.jwt.audience != "" {
+		opts = append(opts, jwt.WithAudience(cfg.jwt.audience))
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return "", securityUser{}, false
-	}
-	mac := hmac.New(sha256.New, cfg.jwt.secret)
-	mac.Write([]byte(parts[0] + "." + parts[1]))
-	expected := mac.Sum(nil)
-	if subtle.ConstantTimeCompare(sig, expected) != 1 {
-		return "", securityUser{}, false
-	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", securityUser{}, false
-	}
-	var claims map[string]any
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+	claims := jwt.MapClaims{}
+	parsed, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
+		switch t.Method.(type) {
+		case *jwt.SigningMethodHMAC:
+			if len(cfg.jwt.secret) == 0 {
+				return nil, fmt.Errorf("HMAC secret not configured")
+			}
+			return cfg.jwt.secret, nil
+		case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA:
+			if cfg.jwt.publicKey == nil {
+				return nil, fmt.Errorf("asymmetric public key not configured")
+			}
+			return cfg.jwt.publicKey, nil
+		default:
+			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+		}
+	}, opts...)
+	if err != nil || !parsed.Valid {
 		return "", securityUser{}, false
 	}
 	now := float64(time.Now().Unix())
@@ -188,28 +201,6 @@ func (cfg *securityConfig) verifyJWT(token string) (string, securityUser, bool) 
 	if rawNbf, exists := claims["nbf"]; exists {
 		nbf, ok := rawNbf.(float64)
 		if !ok || now < nbf {
-			return "", securityUser{}, false
-		}
-	}
-	if cfg.jwt.issuer != "" {
-		if iss, _ := claims["iss"].(string); iss != cfg.jwt.issuer {
-			return "", securityUser{}, false
-		}
-	}
-	if cfg.jwt.audience != "" {
-		audOK := false
-		switch av := claims["aud"].(type) {
-		case string:
-			audOK = av == cfg.jwt.audience
-		case []any:
-			for _, item := range av {
-				if s, ok := item.(string); ok && s == cfg.jwt.audience {
-					audOK = true
-					break
-				}
-			}
-		}
-		if !audOK {
 			return "", securityUser{}, false
 		}
 	}

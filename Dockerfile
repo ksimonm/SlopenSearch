@@ -6,7 +6,7 @@
 # Build Rust:
 #   docker build --target rust -t slopensearch:rust .
 
-FROM golang:1.25-alpine AS go-build
+FROM golang:1.26-alpine AS go-build
 WORKDIR /src
 COPY servers/go/go.mod servers/go/go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download

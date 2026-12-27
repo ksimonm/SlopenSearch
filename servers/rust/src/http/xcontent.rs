@@ -323,218 +323,96 @@ fn yaml_float(t: &str) -> bool {
 
 // ---------------------------------------------------------------- CBOR
 
-/// Converts one CBOR data item to JSON text, keeping map order.
+/// Converts one CBOR data item to JSON text, keeping map order (via `ciborium`).
 pub fn cbor_to_json(src: &[u8]) -> Result<String, String> {
-    let mut d = CborDec { b: src, i: 0, out: String::new() };
-    d.item(0)?;
-    if src[d.i..].iter().any(|b| !b.is_ascii_whitespace()) {
+    if src.is_empty() {
+        return Err("Unexpected end-of-input".to_string());
+    }
+    let mut cursor = std::io::Cursor::new(src);
+    let val: ciborium::Value = ciborium::de::from_reader(&mut cursor).map_err(|e| format!("{e}"))?;
+    let consumed = cursor.position() as usize;
+    if src[consumed..].iter().any(|b| !b.is_ascii_whitespace()) {
         return Err("Trailing data after CBOR content".to_string());
     }
-    Ok(d.out)
+    let mut out = String::new();
+    render_cbor_value(&val, 0, &mut out)?;
+    Ok(out)
 }
 
-const EOF: &str = "Unexpected end-of-input";
-
-struct CborDec<'a> {
-    b: &'a [u8],
-    i: usize,
-    out: String,
+fn render_cbor_key(k: &ciborium::Value) -> Result<String, String> {
+    match k {
+        ciborium::Value::Text(s) => Ok(s.clone()),
+        ciborium::Value::Bytes(b) => Ok(String::from_utf8_lossy(b).into_owned()),
+        ciborium::Value::Integer(n) => Ok(i128::from(*n).to_string()),
+        ciborium::Value::Float(f) => Ok(fmt_double(*f)),
+        ciborium::Value::Bool(b) => Ok(b.to_string()),
+        ciborium::Value::Null => Ok("null".to_string()),
+        other => {
+            let mut buf = String::new();
+            render_cbor_value(other, MAX_DEPTH, &mut buf)?;
+            Ok(buf)
+        }
+    }
 }
 
-impl CborDec<'_> {
-    fn byte(&mut self) -> Result<u8, String> {
-        let c = *self.b.get(self.i).ok_or(EOF)?;
-        self.i += 1;
-        Ok(c)
+fn render_cbor_value(v: &ciborium::Value, depth: usize, out: &mut String) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err("document nested too deeply".to_string());
     }
-
-    fn take(&mut self, n: usize) -> Result<&[u8], String> {
-        if self.b.len() - self.i < n {
-            return Err(EOF.to_string());
+    match v {
+        ciborium::Value::Integer(n) => out.push_str(&i128::from(*n).to_string()),
+        ciborium::Value::Bytes(b) => out.push_str(&encode_string(&BASE64_STANDARD.encode(b))),
+        ciborium::Value::Text(s) => out.push_str(&encode_string(s)),
+        ciborium::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        ciborium::Value::Null => out.push_str("null"),
+        ciborium::Value::Float(f) => {
+            let f32_v = *f as f32;
+            if f.is_finite() && (f32_v as f64) == *f {
+                out.push_str(&fmt_float(f32_v));
+            } else {
+                out.push_str(&fmt_double(*f));
+            }
         }
-        let s = &self.b[self.i..self.i + n];
-        self.i += n;
-        Ok(s)
-    }
-
-    /// The argument of an item head (None: indefinite length).
-    fn arg(&mut self, ai: u8) -> Result<Option<u64>, String> {
-        Ok(Some(match ai {
-            0..=23 => ai as u64,
-            24..=27 => {
-                let n = 1usize << (ai - 24);
-                self.take(n)?.iter().fold(0u64, |a, b| a << 8 | *b as u64)
-            }
-            31 => return Ok(None),
-            _ => return Err(format!("Invalid CBOR additional information [{}]", ai)),
-        }))
-    }
-
-    /// A definite or indefinite byte or text string.
-    fn string(&mut self, major: u8, ai: u8) -> Result<Vec<u8>, String> {
-        match self.arg(ai)? {
-            Some(n) => {
-                let n = usize::try_from(n).map_err(|_| EOF.to_string())?;
-                Ok(self.take(n)?.to_vec())
-            }
-            None => {
-                let mut out = Vec::new();
-                loop {
-                    let h = self.byte()?;
-                    if h == 0xff {
-                        return Ok(out);
-                    }
-                    if h >> 5 != major || h & 0x1f == 31 {
-                        return Err("Invalid chunk in indefinite-length string".to_string());
-                    }
-                    out.extend(self.string(major, h & 0x1f)?);
+        ciborium::Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
                 }
+                render_cbor_value(item, depth + 1, out)?;
             }
+            out.push(']');
         }
-    }
-
-    fn text(&mut self, ai: u8) -> Result<String, String> {
-        String::from_utf8(self.string(3, ai)?).map_err(|_| "Invalid UTF-8 in CBOR text string".to_string())
-    }
-
-    fn item(&mut self, depth: usize) -> Result<(), String> {
-        if depth > MAX_DEPTH {
-            return Err("document nested too deeply".to_string());
-        }
-        let h = self.byte()?;
-        let (major, ai) = (h >> 5, h & 0x1f);
-        match major {
-            0 => {
-                let n = self.arg(ai)?.ok_or("Invalid indefinite-length integer")?;
-                self.out.push_str(&n.to_string());
-            }
-            1 => {
-                let n = self.arg(ai)?.ok_or("Invalid indefinite-length integer")?;
-                self.out.push_str(&(-1 - n as i128).to_string());
-            }
-            2 => {
-                let b = self.string(2, ai)?;
-                self.out.push_str(&encode_string(&BASE64_STANDARD.encode(b)));
-            }
-            3 => {
-                let s = self.text(ai)?;
-                self.out.push_str(&encode_string(&s));
-            }
-            4 | 5 => {
-                let count = self.arg(ai)?;
-                let (open, close) = if major == 4 { ('[', ']') } else { ('{', '}') };
-                self.out.push(open);
-                let mut k = 0u64;
-                loop {
-                    match count {
-                        Some(n) if k >= n => break,
-                        None => {
-                            if *self.b.get(self.i).ok_or(EOF)? == 0xff {
-                                self.i += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if k > 0 {
-                        self.out.push(',');
-                    }
-                    if major == 5 {
-                        let key = self.key()?;
-                        self.out.push_str(&encode_string(&key));
-                        self.out.push(':');
-                    }
-                    self.item(depth + 1)?;
-                    k += 1;
+        ciborium::Value::Map(entries) => {
+            out.push('{');
+            for (idx, (k, val)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
                 }
-                self.out.push(close);
+                let key = render_cbor_key(k)?;
+                out.push_str(&encode_string(&key));
+                out.push(':');
+                render_cbor_value(val, depth + 1, out)?;
             }
-            6 => {
-                let tag = self.arg(ai)?.ok_or("Invalid indefinite-length tag")?;
-                if tag == 2 || tag == 3 {
-                    let h = self.byte()?;
-                    if h >> 5 != 2 {
-                        return Err("Invalid bignum content".to_string());
-                    }
-                    let mag = self.string(2, h & 0x1f)?;
-                    let mut s = big_decimal(&mag);
-                    if tag == 3 {
-                        // -1 - n
+            out.push('}');
+        }
+        ciborium::Value::Tag(tag, inner) => {
+            if *tag == 2 || *tag == 3 {
+                if let ciborium::Value::Bytes(mag) = inner.as_ref() {
+                    let mut s = big_decimal(mag);
+                    if *tag == 3 {
                         s = format!("-{}", decimal_add_one(&s));
                     }
-                    self.out.push_str(&s);
-                } else {
-                    self.item(depth + 1)?;
+                    out.push_str(&s);
+                    return Ok(());
                 }
+                return Err("Invalid bignum content".to_string());
             }
-            _ => match ai {
-                20 => self.out.push_str("false"),
-                21 => self.out.push_str("true"),
-                25 => {
-                    let b = self.take(2)?;
-                    let f = half_to_f32(u16::from_be_bytes([b[0], b[1]]));
-                    self.out.push_str(&fmt_float(f));
-                }
-                26 => {
-                    let b = self.take(4)?;
-                    let f = f32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-                    self.out.push_str(&fmt_float(f));
-                }
-                27 => {
-                    let b = self.take(8)?;
-                    let f = f64::from_be_bytes(b.try_into().unwrap());
-                    self.out.push_str(&fmt_double(f));
-                }
-                24 => {
-                    self.take(1)?;
-                    self.out.push_str("null");
-                }
-                31 => return Err("Unexpected break".to_string()),
-                28..=30 => return Err(format!("Invalid CBOR additional information [{}]", ai)),
-                _ => self.out.push_str("null"),
-            },
+            render_cbor_value(inner, depth + 1, out)?;
         }
-        Ok(())
+        _ => out.push_str("null"),
     }
-
-    /// A map key: text (or a byte string, number or null rendered as text).
-    fn key(&mut self) -> Result<String, String> {
-        let h = *self.b.get(self.i).ok_or(EOF)?;
-        let (major, ai) = (h >> 5, h & 0x1f);
-        match major {
-            3 => {
-                self.i += 1;
-                self.text(ai)
-            }
-            2 => {
-                self.i += 1;
-                Ok(String::from_utf8_lossy(&self.string(2, ai)?).to_string())
-            }
-            _ => {
-                let start = self.out.len();
-                self.item(MAX_DEPTH)?;
-                let t = self.out.split_off(start);
-                Ok(serde_json::from_str::<Value>(&t).ok().and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or(t))
-            }
-        }
-    }
-}
-
-fn half_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-    let exp = (h >> 10) & 0x1f;
-    let frac = (h & 0x3ff) as f32;
-    sign * match exp {
-        0 => frac * 2f32.powi(-24),
-        31 => {
-            if frac == 0.0 {
-                f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        e => (1.0 + frac / 1024.0) * 2f32.powi(e as i32 - 15),
-    }
+    Ok(())
 }
 
 /// The decimal text of a big-endian unsigned magnitude.

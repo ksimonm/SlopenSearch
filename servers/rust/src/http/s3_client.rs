@@ -1,19 +1,17 @@
-//! AWS SigV4 S3-compatible HTTP/HTTPS client (MinIO, LocalStack, R2, AWS S3).
+//! AWS SigV4 S3-compatible HTTP/HTTPS client (MinIO, LocalStack, R2, AWS S3),
+//! backed by pooled `ureq` (rustls) and `quick-xml` for `ListObjectsV2`.
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use quick_xml::events::Event;
+use quick_xml::Reader;
 use ring::{digest, hmac};
 use serde_json::{Map, Value};
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConnection, StreamOwned};
 
 pub struct S3RepoConfig {
     pub bucket: String,
     pub base_path: String,
-    pub host_port: String,
-    pub host_name: String,
     pub host_header: String,
     pub use_tls: bool,
     pub path_style: bool,
@@ -21,6 +19,18 @@ pub struct S3RepoConfig {
     pub access_key: String,
     pub secret_key: String,
     pub compress: bool,
+}
+
+fn s3_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
 }
 
 fn contains_ctl(s: &str) -> bool {
@@ -101,16 +111,6 @@ pub fn parse_s3_config(settings: &Map<String, Value>) -> Result<S3RepoConfig, St
     } else {
         format!("{}.{}", bucket, host_part)
     };
-    let default_port = if use_tls { 443 } else { 80 };
-    let (host_name, host_port) = if let Some((h, _p)) = effective_host.rsplit_once(':') {
-        if !h.contains(':') || h.starts_with('[') {
-            (h.trim_matches(['[', ']']).to_string(), effective_host.clone())
-        } else {
-            (effective_host.trim_matches(['[', ']']).to_string(), format!("{}:{}", effective_host, default_port))
-        }
-    } else {
-        (effective_host.clone(), format!("{}:{}", effective_host, default_port))
-    };
     let access_key = settings
         .get("access_key")
         .and_then(Value::as_str)
@@ -132,8 +132,6 @@ pub fn parse_s3_config(settings: &Map<String, Value>) -> Result<S3RepoConfig, St
     Ok(S3RepoConfig {
         bucket,
         base_path,
-        host_port,
-        host_name,
         host_header: effective_host,
         use_tls,
         path_style,
@@ -188,20 +186,39 @@ fn url_encode_path(s: &str) -> String {
     out
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml_unescape(&xml[start..start + end]))
+fn parse_list_bucket_xml(xml: &[u8]) -> Result<(Vec<String>, bool, Option<String>), String> {
+    let mut reader = Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    let mut keys = Vec::new();
+    let mut is_truncated = false;
+    let mut next_token: Option<String> = None;
+    let mut current_tag: Option<Vec<u8>> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                current_tag = Some(e.name().as_ref().to_vec());
+            }
+            Ok(Event::End(_)) => {
+                current_tag = None;
+            }
+            Ok(Event::Text(e)) => {
+                if let Some(ref tag) = current_tag {
+                    let text = e.unescape().map_err(|err| err.to_string())?.into_owned();
+                    match tag.as_slice() {
+                        b"Key" => keys.push(text),
+                        b"IsTruncated" => is_truncated = text.eq_ignore_ascii_case("true"),
+                        b"NextContinuationToken" if !text.is_empty() => next_token = Some(text),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("invalid S3 XML response: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok((keys, is_truncated, next_token))
 }
 
 impl S3RepoConfig {
@@ -227,10 +244,11 @@ impl S3RepoConfig {
         } else {
             format!("/{}", encoded_key)
         };
-        let target = if canonical_query.is_empty() {
-            path.clone()
+        let scheme = if self.use_tls { "https" } else { "http" };
+        let url = if canonical_query.is_empty() {
+            format!("{}://{}{}", scheme, self.host_header, path)
         } else {
-            format!("{}?{}", path, canonical_query)
+            format!("{}://{}{}?{}", scheme, self.host_header, path, canonical_query)
         };
 
         let now = jiff::Timestamp::now();
@@ -245,11 +263,7 @@ impl S3RepoConfig {
         );
         let payload_hash = sha256_hex(body);
 
-        let mut req_head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n",
-            method, target, self.host_header, body.len(), amz_date, payload_hash
-        );
-        if !self.access_key.is_empty() && !self.secret_key.is_empty() {
+        let auth_header = if !self.access_key.is_empty() && !self.secret_key.is_empty() {
             let canonical_headers = format!(
                 "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
                 self.host_header, payload_hash, amz_date
@@ -274,70 +288,56 @@ impl S3RepoConfig {
             let k_service = hmac_sha256(&k_region, b"s3");
             let k_signing = hmac_sha256(&k_service, b"aws4_request");
             let sig = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-            req_head.push_str(&format!(
-                "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}\r\n",
+            Some(format!(
+                "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
                 self.access_key, scope, signed_headers, sig
-            ));
-        }
-        req_head.push_str("\r\n");
-
-        let sa = self
-            .host_port
-            .to_socket_addrs()
-            .map_err(|e| format!("failed to resolve S3 endpoint {}: {}", self.host_port, e))?
-            .next()
-            .ok_or_else(|| format!("no address resolved for S3 endpoint {}", self.host_port))?;
-        let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(10))
-            .map_err(|e| format!("failed to connect to S3 endpoint {}: {}", self.host_port, e))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-        let mut resp_bytes = Vec::new();
-        if self.use_tls {
-            let tls_cfg = crate::http::tls::client_config()?;
-            let server_name = ServerName::try_from(self.host_name.clone())
-                .map_err(|_| format!("invalid TLS server name: {}", self.host_name))?;
-            let conn = ClientConnection::new(tls_cfg, server_name)
-                .map_err(|e| format!("TLS init error: {e}"))?;
-            let mut tls_stream = StreamOwned::new(conn, stream);
-            tls_stream.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
-            if !body.is_empty() {
-                tls_stream.write_all(body).map_err(|e| e.to_string())?;
-            }
-            tls_stream.flush().map_err(|e| e.to_string())?;
-            // Ignore clean UnexpectedEof if server closes TLS without close_notify after HTTP body.
-            let _ = tls_stream.read_to_end(&mut resp_bytes);
+            ))
         } else {
-            let mut plain = stream;
-            plain.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
-            if !body.is_empty() {
-                plain.write_all(body).map_err(|e| e.to_string())?;
-            }
-            plain.flush().map_err(|e| e.to_string())?;
-            plain.read_to_end(&mut resp_bytes).map_err(|e| e.to_string())?;
-        }
-
-        let sep = resp_bytes
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response from S3".to_string())?;
-        let head_str = String::from_utf8_lossy(&resp_bytes[..sep]);
-        let status: u16 = head_str
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| "missing HTTP status from S3".to_string())?;
-        let is_chunked = head_str.lines().any(|l| {
-            l.to_ascii_lowercase().starts_with("transfer-encoding:")
-                && l.to_ascii_lowercase().contains("chunked")
-        });
-        let raw_body = &resp_bytes[sep + 4..];
-        let body_out = if is_chunked {
-            decode_chunked(raw_body)
-        } else {
-            raw_body.to_vec()
+            None
         };
+
+        let agent = s3_agent();
+        let resp = match method {
+            "PUT" => {
+                let mut req = agent
+                    .put(&url)
+                    .header("x-amz-date", &amz_date)
+                    .header("x-amz-content-sha256", &payload_hash);
+                if let Some(ref auth) = auth_header {
+                    req = req.header("Authorization", auth);
+                }
+                req.send(body)
+            }
+            "DELETE" => {
+                let mut req = agent
+                    .delete(&url)
+                    .header("x-amz-date", &amz_date)
+                    .header("x-amz-content-sha256", &payload_hash);
+                if let Some(ref auth) = auth_header {
+                    req = req.header("Authorization", auth);
+                }
+                req.call()
+            }
+            _ => {
+                let mut req = agent
+                    .get(&url)
+                    .header("x-amz-date", &amz_date)
+                    .header("x-amz-content-sha256", &payload_hash);
+                if let Some(ref auth) = auth_header {
+                    req = req.header("Authorization", auth);
+                }
+                req.call()
+            }
+        }
+        .map_err(|e| format!("S3 HTTP request failed: {e}"))?;
+
+        let status = resp.status().as_u16();
+        let body_out = resp
+            .into_body()
+            .with_config()
+            .limit(256 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| format!("failed reading S3 response: {e}"))?;
         Ok((status, body_out))
     }
 
@@ -409,52 +409,18 @@ impl S3RepoConfig {
                     String::from_utf8_lossy(&body).trim()
                 ));
             }
-            let xml = String::from_utf8_lossy(&body);
-            let mut rest = xml.as_ref();
-            while let Some(start) = rest.find("<Key>") {
-                let after = &rest[start + 5..];
-                if let Some(end) = after.find("</Key>") {
-                    keys.push(xml_unescape(&after[..end]));
-                    rest = &after[end + 6..];
-                } else {
-                    break;
-                }
-            }
-            let truncated = extract_xml_tag(&xml, "IsTruncated")
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            let (page_keys, truncated, next_tok) = parse_list_bucket_xml(&body)?;
+            keys.extend(page_keys);
             if !truncated {
                 break;
             }
-            match extract_xml_tag(&xml, "NextContinuationToken") {
+            match next_tok {
                 Some(tok) if !tok.is_empty() => cont_token = Some(tok),
                 _ => break,
             }
         }
         Ok(keys)
     }
-}
-
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let sz_str = String::from_utf8_lossy(&data[..pos]);
-        let sz = usize::from_str_radix(sz_str.trim().split(';').next().unwrap_or("0"), 16)
-            .unwrap_or(0);
-        data = &data[pos + 2..];
-        if sz == 0 || data.len() < sz {
-            break;
-        }
-        out.extend_from_slice(&data[..sz]);
-        data = &data[sz..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -473,8 +439,7 @@ mod tests {
         let cfg = parse_s3_config(&m).unwrap();
         assert!(cfg.use_tls);
         assert!(!cfg.path_style);
-        assert_eq!(cfg.host_name, "my-bucket.s3.eu-central-1.amazonaws.com");
-        assert_eq!(cfg.host_port, "my-bucket.s3.eu-central-1.amazonaws.com:443");
+        assert_eq!(cfg.host_header, "my-bucket.s3.eu-central-1.amazonaws.com");
 
         let bad: Map<String, Value> = serde_json::from_value(json!({
             "bucket": "bkt",
@@ -483,7 +448,11 @@ mod tests {
         .unwrap();
         assert!(parse_s3_config(&bad).is_err());
 
-        assert_eq!(xml_unescape("a&amp;b&lt;c&gt;"), "a&b<c>");
+        let xml = br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken><Contents><Key>a&amp;b&lt;c&gt;</Key></Contents></ListBucketResult>"#;
+        let (keys, trunc, tok) = parse_list_bucket_xml(xml).unwrap();
+        assert_eq!(keys, vec!["a&b<c>"]);
+        assert!(trunc);
+        assert_eq!(tok.as_deref(), Some("tok1"));
         assert_eq!(url_encode_path("dir/my file+1.json"), "dir/my%20file%2B1.json");
     }
 }

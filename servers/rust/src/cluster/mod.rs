@@ -3,8 +3,6 @@
 //! live node membership.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -364,7 +362,7 @@ pub struct ClusterManager {
     cross_dc_zone_attr: String,
     cross_dc_delay_ms: u64,
     cross_dc_jitter_ms: u64,
-    rpc_timeout_ms: u64,
+    rpc_agent: ureq::Agent,
     election_base_ms: u64,
     leader_ping_timeout: Duration,
 }
@@ -477,6 +475,15 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
             .max(1500),
     );
 
+    let rpc_tmo = Duration::from_millis(rpc_timeout_ms);
+    let rpc_agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(rpc_tmo))
+        .timeout_global(Some(rpc_tmo))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+
     let mgr = Arc::new(ClusterManager {
         cfg,
         meta_path,
@@ -485,7 +492,7 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
         cross_dc_zone_attr: zone_attr,
         cross_dc_delay_ms: delay_ms,
         cross_dc_jitter_ms: jitter_ms,
-        rpc_timeout_ms,
+        rpc_agent,
         election_base_ms,
         leader_ping_timeout: Duration::from_millis(leader_ping_ms),
         inner: Mutex::new(Inner {
@@ -705,33 +712,34 @@ impl ClusterManager {
             return None;
         }
         self.maybe_cross_dc_delay(addr);
-        let sa = resolve_socket_addr(addr)?;
-        let tmo = Duration::from_millis(self.rpc_timeout_ms);
-        let mut stream = TcpStream::connect_timeout(&sa, tmo).ok()?;
-        let _ = stream.set_read_timeout(Some(tmo));
-        let _ = stream.set_write_timeout(Some(tmo));
-        let body_bytes = body.unwrap_or(&[]);
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body_bytes.len()
-        );
-        if body.is_some() {
-            req.push_str("Content-Type: application/json\r\n");
-        }
-        if !self.cfg.transport_token.is_empty() {
-            req.push_str(&format!("X-Slop-Transport-Token: {}\r\n", self.cfg.transport_token));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).ok()?;
-        if !body_bytes.is_empty() {
-            stream.write_all(body_bytes).ok()?;
-        }
-        let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).ok()?;
-        let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let head = std::str::from_utf8(&resp[..split]).ok()?;
-        let status: u16 = head.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
-        Some((status, resp[split + 4..].to_vec()))
+        let url = format!("http://{addr}{path}");
+        let resp = match method {
+            "POST" => {
+                let mut req = self
+                    .rpc_agent
+                    .post(&url)
+                    .header("Content-Type", "application/json");
+                if !self.cfg.transport_token.is_empty() {
+                    req = req.header("X-Slop-Transport-Token", &self.cfg.transport_token);
+                }
+                req.send(body.unwrap_or(&[])).ok()?
+            }
+            _ => {
+                let mut req = self.rpc_agent.get(&url);
+                if !self.cfg.transport_token.is_empty() {
+                    req = req.header("X-Slop-Transport-Token", &self.cfg.transport_token);
+                }
+                req.call().ok()?
+            }
+        };
+        let status = resp.status().as_u16();
+        let out = resp
+            .into_body()
+            .with_config()
+            .limit(256 * 1024 * 1024)
+            .read_to_vec()
+            .ok()?;
+        Some((status, out))
     }
 
     fn do_rpc<T: for<'de> Deserialize<'de>>(
@@ -1280,14 +1288,6 @@ pub fn probe_remote(transport_addr: &str) -> Option<(String, usize)> {
     Some((resp.node.http_addr, nc))
 }
 
-pub fn resolve_socket_addr(addr: &str) -> Option<SocketAddr> {
-    if let Ok(sa) = addr.parse::<SocketAddr>() {
-        return Some(sa);
-    }
-    use std::net::ToSocketAddrs;
-    addr.to_socket_addrs().ok()?.next()
-}
-
 fn has_http_ctl(s: &str) -> bool {
     s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
@@ -1301,56 +1301,44 @@ pub fn remote_http_request(
     if has_http_ctl(http_addr) || has_http_ctl(method) || has_http_ctl(path_and_query) {
         return None;
     }
-    let sa = resolve_socket_addr(http_addr)?;
-    let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(800)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    if !body.is_empty() {
-        req.push_str("Content-Type: application/json\r\n");
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    if !body.is_empty() {
-        stream.write_all(body).ok()?;
-    }
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).ok()?;
-    let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&resp[..split]).ok()?;
-    let status_line = head.lines().next()?;
-    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    let raw_body = &resp[split + 4..];
-    if !is_chunked {
-        return Some((status, raw_body.to_vec()));
-    }
-    let mut decoded = Vec::new();
-    let mut i = 0;
-    while i < raw_body.len() {
-        let Some(crlf) = raw_body[i..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = std::str::from_utf8(&raw_body[i..i + crlf]).ok()?.trim();
-        let size_hex = size_str.split(';').next().unwrap_or(size_str).trim();
-        let sz = usize::from_str_radix(size_hex, 16).ok()?;
-        i += crlf + 2;
-        if sz == 0 {
-            break;
+    static REMOTE_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = REMOTE_AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_millis(800)))
+            .timeout_global(Some(Duration::from_secs(5)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into()
+    });
+    let url = format!("http://{http_addr}{path_and_query}");
+    let resp = match method {
+        "POST" => {
+            let mut req = agent.post(&url);
+            if !body.is_empty() {
+                req = req.header("Content-Type", "application/json");
+            }
+            req.send(body).ok()?
         }
-        if i + sz > raw_body.len() {
-            decoded.extend_from_slice(&raw_body[i..]);
-            break;
+        "PUT" => {
+            let mut req = agent.put(&url);
+            if !body.is_empty() {
+                req = req.header("Content-Type", "application/json");
+            }
+            req.send(body).ok()?
         }
-        decoded.extend_from_slice(&raw_body[i..i + sz]);
-        i += sz + 2;
-    }
-    Some((status, decoded))
+        "DELETE" => agent.delete(&url).call().ok()?,
+        "HEAD" => agent.head(&url).call().ok()?,
+        _ => agent.get(&url).call().ok()?,
+    };
+    let status = resp.status().as_u16();
+    let out = resp
+        .into_body()
+        .with_config()
+        .limit(256 * 1024 * 1024)
+        .read_to_vec()
+        .ok()?;
+    Some((status, out))
 }
 
 async fn handle_vote(
@@ -2001,18 +1989,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_socket_addr_supports_ip_and_localhost_dns() {
-        assert_eq!(
-            resolve_socket_addr("127.0.0.1:9300").unwrap().port(),
-            9300
-        );
-        let resolved = resolve_socket_addr("localhost:9300").unwrap();
-        assert_eq!(resolved.port(), 9300);
-        assert!(resolved.ip().is_loopback());
-        assert!(resolve_socket_addr("no-port-here").is_none());
-    }
-
-    #[test]
     fn check_token_constant_time_accepts_exact_and_rejects_mismatched_lengths() {
         let cfg = Config {
             data_dir: None,
@@ -2036,7 +2012,7 @@ mod tests {
             cross_dc_zone_attr: "zone".into(),
             cross_dc_delay_ms: 0,
             cross_dc_jitter_ms: 0,
-            rpc_timeout_ms: 1000,
+            rpc_agent: ureq::Agent::new_with_defaults(),
             election_base_ms: 250,
             leader_ping_timeout: Duration::from_secs(2),
         };

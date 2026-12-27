@@ -690,7 +690,7 @@ fn send_webhook(wh_url: &str, payload: &[u8]) -> Result<(), String> {
     } else {
         return Err("webhook url must use http:// or https:// scheme".into());
     };
-    let (authority, path) = rest
+    let (authority, _path) = rest
         .find('/')
         .map(|idx| (&rest[..idx], &rest[idx..]))
         .unwrap_or((rest, "/"));
@@ -715,52 +715,32 @@ fn send_webhook(wh_url: &str, payload: &[u8]) -> Result<(), String> {
         .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
         .unwrap_or(false);
 
-    use std::io::{Read, Write};
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::net::ToSocketAddrs;
     let addrs: Vec<std::net::SocketAddr> = host_port
         .to_socket_addrs()
         .map_err(|e| format!("failed to resolve webhook host {host_port}: {e}"))?
         .collect();
-    let sa = addrs
-        .into_iter()
-        .find(|a| !is_blocked_webhook_ip(a.ip(), deny_private))
-        .ok_or_else(|| format!("webhook target [{host_name}] blocked by SSRF policy"))?;
-
-    let stream = TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(3))
-        .map_err(|e| format!("webhook connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
-    let req_head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        payload.len()
-    );
-    let mut resp = Vec::new();
-    if use_tls {
-        let tls_cfg = crate::http::tls::client_config()?;
-        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host_name.clone())
-            .map_err(|_| format!("invalid webhook TLS server name: {host_name}"))?;
-        let conn = tokio_rustls::rustls::ClientConnection::new(tls_cfg, server_name)
-            .map_err(|e| format!("webhook TLS error: {e}"))?;
-        let mut tls_stream = tokio_rustls::rustls::StreamOwned::new(conn, stream);
-        tls_stream.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
-        tls_stream.write_all(payload).map_err(|e| e.to_string())?;
-        tls_stream.flush().map_err(|e| e.to_string())?;
-        let _ = tls_stream.read_to_end(&mut resp);
-    } else {
-        let mut plain = stream;
-        plain.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
-        plain.write_all(payload).map_err(|e| e.to_string())?;
-        plain.flush().map_err(|e| e.to_string())?;
-        let _ = plain.read_to_end(&mut resp);
+    if addrs.is_empty() || addrs.iter().any(|a| is_blocked_webhook_ip(a.ip(), deny_private)) {
+        return Err(format!("webhook target [{host_name}] blocked by SSRF policy"));
     }
-    let status = resp
-        .split(|&b| b == b'\n')
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status == 0 || status >= 400 {
+
+    static WEBHOOK_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = WEBHOOK_AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(3)))
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into()
+    });
+    let resp = agent
+        .post(wh_url)
+        .header("Content-Type", "application/json")
+        .send(payload)
+        .map_err(|e| format!("webhook delivery failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
         return Err(format!("webhook returned HTTP {status}"));
     }
     Ok(())

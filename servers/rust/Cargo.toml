@@ -14,6 +14,12 @@ regex = "1"
 base64 = "0.22"
 flate2 = "1.1.11"
 snap = "1.1.2"
+lz4_flex = "0.11"
+ciborium = "0.2"
+geohash = "0.13"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+quick-xml = "0.37"
 jiff = { version = "0.2.44", default-features = false, features = ["std", "tzdb-bundle-always"] }
 md-5 = "0.11.0"
 sha1 = "0.11.0"

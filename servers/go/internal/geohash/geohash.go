@@ -1,8 +1,13 @@
 // Package geohash implements geohashes (base 32, longitude bit first) as
-// Lucene's Geohash and OpenSearch's GeoPoint read and write them.
+// Lucene's Geohash and OpenSearch's GeoPoint read and write them, backed by
+// github.com/mmcloughlin/geohash.
 package geohash
 
-import "strings"
+import (
+	"strings"
+
+	gh "github.com/mmcloughlin/geohash"
+)
 
 // Base32 is the geohash alphabet; a character's index is its 5 bits.
 const Base32 = "0123456789bcdefghjkmnpqrstuvwxyz"
@@ -14,39 +19,10 @@ const MaxPrecision = 12
 // Encode returns the geohash of precision characters of the cell holding
 // (lat, lon).
 func Encode(lat, lon float64, precision int) string {
-	latLo, latHi := -90.0, 90.0
-	lonLo, lonHi := -180.0, 180.0
-	out := make([]byte, 0, precision)
-	bit, ch := 0, 0
-	even := true
-	for len(out) < precision {
-		if even {
-			mid := (lonLo + lonHi) / 2
-			if lon >= mid {
-				ch = ch<<1 | 1
-				lonLo = mid
-			} else {
-				ch <<= 1
-				lonHi = mid
-			}
-		} else {
-			mid := (latLo + latHi) / 2
-			if lat >= mid {
-				ch = ch<<1 | 1
-				latLo = mid
-			} else {
-				ch <<= 1
-				latHi = mid
-			}
-		}
-		even = !even
-		bit++
-		if bit == 5 {
-			out = append(out, Base32[ch])
-			bit, ch = 0, 0
-		}
+	if precision <= 0 {
+		return ""
 	}
-	return string(out)
+	return gh.EncodeWithPrecision(lat, lon, uint(precision))
 }
 
 // Cell is the bounding box of a geohash cell.
@@ -56,34 +32,16 @@ type Cell struct{ LatLo, LatHi, LonLo, LonHi float64 }
 // empty hash is the whole world. bad is the first character that is not a
 // geohash character (ok is false then).
 func Bounds(s string) (c Cell, bad rune, ok bool) {
-	c = Cell{-90, 90, -180, 180}
-	even := true
+	if s == "" {
+		return Cell{-90, 90, -180, 180}, 0, true
+	}
 	for _, r := range s {
-		idx := strings.IndexRune(Base32, r)
-		if idx < 0 {
-			return c, r, false
-		}
-		for shift := 4; shift >= 0; shift-- {
-			one := (idx>>shift)&1 == 1
-			if even {
-				mid := (c.LonLo + c.LonHi) / 2
-				if one {
-					c.LonLo = mid
-				} else {
-					c.LonHi = mid
-				}
-			} else {
-				mid := (c.LatLo + c.LatHi) / 2
-				if one {
-					c.LatLo = mid
-				} else {
-					c.LatHi = mid
-				}
-			}
-			even = !even
+		if strings.IndexRune(Base32, r) < 0 {
+			return Cell{-90, 90, -180, 180}, r, false
 		}
 	}
-	return c, 0, true
+	b := gh.BoundingBox(s)
+	return Cell{LatLo: b.MinLat, LatHi: b.MaxLat, LonLo: b.MinLng, LonHi: b.MaxLng}, 0, true
 }
 
 // Center returns the center (lat, lon) of a geohash cell.

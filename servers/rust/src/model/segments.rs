@@ -282,103 +282,11 @@ pub fn bit_is_set(bits: &[u64], doc_id: u32) -> bool {
     idx < bits.len() && (bits[idx] & (1u64 << (doc_id % 64))) != 0
 }
 
-// ------------------------------------------------------------------ BlockStore (LZ4X / legacy Snappy, O(1) streaming RAM)
+// ------------------------------------------------------------------ BlockStore (lz4_flex; legacy LZ4X/Snappy decoders, O(1) streaming RAM)
 
 pub const BLOCK_CODEC_SNAPPY: u8 = 0;
 pub const BLOCK_CODEC_LZ4X: u8 = 1;
-
-const LZ4X_HASH_BITS: usize = 12;
-const LZ4X_HASH_SIZE: usize = 1 << LZ4X_HASH_BITS;
-
-#[inline]
-fn lz4x_hash4(v: u32) -> usize {
-    (v.wrapping_mul(2_654_435_761) >> (32 - LZ4X_HASH_BITS)) as usize
-}
-
-/// Fast pure-Rust LZ4-style block compressor with uvarint match lengths (no 64-byte copy cap).
-/// Achieves 700+ MiB/s on general JSON and >1,000x ratio on large repetitive payloads.
-pub fn lz4x_compress(input: &[u8], table: &mut [u32; LZ4X_HASH_SIZE], out: &mut Vec<u8>) {
-    out.clear();
-    let len = input.len();
-    out.extend_from_slice(&(len as u32).to_le_bytes());
-    if len == 0 {
-        return;
-    }
-    table.fill(u32::MAX);
-
-    let emit_literals = |src: &[u8], dst: &mut Vec<u8>| {
-        if src.is_empty() {
-            return;
-        }
-        let n = src.len();
-        if n <= 127 {
-            dst.push((n - 1) as u8);
-        } else {
-            dst.push(0x7F);
-            write_uvarint(dst, (n - 128) as u32);
-        }
-        dst.extend_from_slice(src);
-    };
-
-    let mut anchor = 0usize;
-    let mut i = 0usize;
-    if len >= 4 {
-        let limit = len - 4;
-        while i <= limit {
-            let v = u32::from_le_bytes(input[i..i + 4].try_into().unwrap());
-            let h = lz4x_hash4(v);
-            let cand = table[h];
-            table[h] = i as u32;
-
-            if cand != u32::MAX {
-                let c = cand as usize;
-                let dist = i - c;
-                if dist > 0 && dist <= 65_535 && input[c..c + 4] == input[i..i + 4] {
-                    emit_literals(&input[anchor..i], out);
-
-                    let mut mlen = 4usize;
-                    while i + mlen + 8 <= len {
-                        let a = u64::from_le_bytes(input[c + mlen..c + mlen + 8].try_into().unwrap());
-                        let b = u64::from_le_bytes(input[i + mlen..i + mlen + 8].try_into().unwrap());
-                        if a == b {
-                            mlen += 8;
-                        } else {
-                            mlen += ((a ^ b).trailing_zeros() / 8) as usize;
-                            break;
-                        }
-                    }
-                    while i + mlen < len && input[c + mlen] == input[i + mlen] {
-                        mlen += 1;
-                    }
-
-                    let extra = mlen - 4;
-                    if extra < 127 {
-                        out.push(0x80 | (extra as u8));
-                    } else {
-                        out.push(0xFF);
-                        write_uvarint(out, (extra - 127) as u32);
-                    }
-                    out.extend_from_slice(&(dist as u16).to_le_bytes());
-
-                    i += mlen;
-                    anchor = i;
-                    if i <= limit {
-                        // Seed hash table at match boundary to catch back-to-back patterns.
-                        let prev_idx = i - 2;
-                        let pv = u32::from_le_bytes(input[prev_idx..prev_idx + 4].try_into().unwrap());
-                        table[lz4x_hash4(pv)] = prev_idx as u32;
-                    }
-                    continue;
-                }
-            }
-            i += 1;
-        }
-    }
-
-    if anchor < len {
-        emit_literals(&input[anchor..len], out);
-    }
-}
+pub const BLOCK_CODEC_LZ4_FLEX: u8 = 2;
 
 pub fn lz4x_decompress(src: &[u8]) -> io::Result<Vec<u8>> {
     if src.len() < 4 {
@@ -445,7 +353,7 @@ pub fn lz4x_decompress(src: &[u8]) -> io::Result<Vec<u8>> {
 /// Streaming block-compressed store (`docs.src`).
 /// Writes compressed 16 KiB blocks directly to disk as they fill (O(1) RAM even for millions of docs!).
 /// Layout:
-/// - compressed blocks starting at byte 0 (`lz4x`, or legacy `snappy` when `header.block_codec == 0`)
+/// - compressed blocks starting at byte 0 (`lz4_flex`, or legacy `lz4x` / `snappy` on read)
 /// - `doc_entries`: `[(block_idx: u32, off: u32, len: u32); num_docs]` at `entries_off`
 /// - `block_offsets`: `[u64; block_count + 1]` at `offsets_off`
 /// - 24-byte footer: `[entries_off: u64][offsets_off: u64][num_docs: u32][block_count: u32]`
@@ -456,7 +364,6 @@ pub struct BlockStoreWriter {
     block_offsets: Vec<u64>,
     cur_buf: Vec<u8>,
     comp_buf: Vec<u8>,
-    hash_table: Box<[u32; LZ4X_HASH_SIZE]>,
 }
 
 impl BlockStoreWriter {
@@ -469,7 +376,6 @@ impl BlockStoreWriter {
             block_offsets: vec![0u64],
             cur_buf: Vec::with_capacity(BLOCK_TARGET_BYTES),
             comp_buf: Vec::with_capacity(BLOCK_TARGET_BYTES),
-            hash_table: Box::new([u32::MAX; LZ4X_HASH_SIZE]),
         })
     }
 
@@ -491,7 +397,12 @@ impl BlockStoreWriter {
         if self.cur_buf.is_empty() {
             return Ok(());
         }
-        lz4x_compress(&self.cur_buf, &mut self.hash_table, &mut self.comp_buf);
+        let max_out = lz4_flex::block::get_maximum_output_size(self.cur_buf.len());
+        self.comp_buf.resize(4 + max_out, 0);
+        self.comp_buf[..4].copy_from_slice(&(self.cur_buf.len() as u32).to_le_bytes());
+        let n = lz4_flex::block::compress_into(&self.cur_buf, &mut self.comp_buf[4..])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.comp_buf.truncate(4 + n);
         self.w.write_all(&self.comp_buf)?;
         self.file_off += self.comp_buf.len() as u64;
         self.block_offsets.push(self.file_off);
@@ -592,6 +503,8 @@ impl BlockStoreReader {
         let mut comp = vec![0u8; (end - start) as usize];
         self.file.read_exact_at(&mut comp, start)?;
         let raw = match self.codec {
+            BLOCK_CODEC_LZ4_FLEX => lz4_flex::block::decompress_size_prepended(&comp)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
             BLOCK_CODEC_LZ4X => lz4x_decompress(&comp)?,
             BLOCK_CODEC_SNAPPY => {
                 let mut dec = snap::raw::Decoder::new();
@@ -973,7 +886,7 @@ pub fn write_segment(dir: &Path, seg_id: u64, tier: u8, input: SegmentBuildInput
         id: seg_id,
         num_docs,
         tier,
-        block_codec: BLOCK_CODEC_LZ4X,
+        block_codec: BLOCK_CODEC_LZ4_FLEX,
         id_blocks,
         meta_seq_offset,
         meta_ver_offset,
@@ -2055,7 +1968,7 @@ pub fn merge_segments_with_snapshots(
         id: new_seg_id,
         num_docs: total_live,
         tier: new_tier,
-        block_codec: BLOCK_CODEC_LZ4X,
+        block_codec: BLOCK_CODEC_LZ4_FLEX,
         id_blocks,
         meta_seq_offset,
         meta_ver_offset,
@@ -2613,22 +2526,29 @@ mod tests {
     }
 
     #[test]
-    fn lz4x_roundtrip_and_high_compression_on_512kib_payload() {
-        let mut table = Box::new([u32::MAX; LZ4X_HASH_SIZE]);
+    fn lz4_flex_roundtrip_and_legacy_lz4x_decompress() {
         let mut comp = Vec::new();
+        let roundtrip = |sample: &[u8], comp: &mut Vec<u8>| {
+            let max_len = lz4_flex::block::get_maximum_output_size(sample.len());
+            comp.resize(4 + max_len, 0);
+            comp[0..4].copy_from_slice(&(sample.len() as u32).to_le_bytes());
+            let n = lz4_flex::block::compress_into(sample, &mut comp[4..]).unwrap();
+            comp.truncate(4 + n);
+            let orig = u32::from_le_bytes(comp[0..4].try_into().unwrap()) as usize;
+            let dec = lz4_flex::block::decompress(&comp[4..], orig).unwrap();
+            assert_eq!(dec, sample);
+            comp.len()
+        };
 
         // Empty & tiny inputs
         for sample in [b"".as_slice(), b"a", b"ab", b"abcd", b"hello world hello world"] {
-            lz4x_compress(sample, &mut table, &mut comp);
-            let dec = lz4x_decompress(&comp).unwrap();
-            assert_eq!(dec, sample);
+            roundtrip(sample, &mut comp);
         }
 
         // Overlapping RLE (offset=1)
         let rle = vec![b'X'; 10_000];
-        lz4x_compress(&rle, &mut table, &mut comp);
-        assert!(comp.len() < 32, "expected RLE < 32 bytes, got {}", comp.len());
-        assert_eq!(lz4x_decompress(&comp).unwrap(), rle);
+        let rle_len = roundtrip(&rle, &mut comp);
+        assert!(rle_len < 128, "expected RLE < 128 bytes, got {rle_len}");
 
         // 512 KiB repetitive structured log payload (10 GiB benchmark shape)
         let unit = r#"{"service":"checkout","region":"eu-central","msg":"payment ok","pad":"0123456789abcdef"}"#;
@@ -2637,13 +2557,11 @@ mod tests {
             big.extend_from_slice(unit.as_bytes());
         }
         big.truncate(512 * 1024);
-        lz4x_compress(&big, &mut table, &mut comp);
+        let big_len = roundtrip(&big, &mut comp);
         assert!(
-            comp.len() < 256,
-            "expected 512 KiB repetitive payload < 256 bytes, got {} bytes",
-            comp.len()
+            big_len < 4096,
+            "expected 512 KiB repetitive payload < 4096 bytes, got {big_len} bytes"
         );
-        assert_eq!(lz4x_decompress(&comp).unwrap(), big);
 
         // Pseudo-random incompressible bytes
         let mut rnd = Vec::with_capacity(32_768);
@@ -2652,8 +2570,16 @@ mod tests {
             st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             rnd.push((st >> 56) as u8);
         }
-        lz4x_compress(&rnd, &mut table, &mut comp);
-        assert_eq!(lz4x_decompress(&comp).unwrap(), rnd);
+        roundtrip(&rnd, &mut comp);
+
+        // Legacy v0.6.0 LZ4X decoder compatibility: literal "abcd" + match len 8 dist 4 => "abcdabcdabcd"
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&12u32.to_le_bytes());
+        legacy.push(3); // literal len = 4
+        legacy.extend_from_slice(b"abcd");
+        legacy.push(0x80 | 4); // match len = 4 + 4 = 8
+        legacy.extend_from_slice(&4u16.to_le_bytes());
+        assert_eq!(lz4x_decompress(&legacy).unwrap(), b"abcdabcdabcd");
     }
 
     #[test]

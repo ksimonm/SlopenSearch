@@ -2,27 +2,35 @@ package httpapi
 
 import (
 	"bytes"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/xml"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 type s3RepoConfig struct {
-	bucket    string
-	basePath  string
-	endpoint  string
-	region    string
-	accessKey string
-	secretKey string
-	pathStyle bool
-	compress  bool
+	bucket   string
+	basePath string
+	compress bool
+	client   *minio.Client
+}
+
+type s3CompatTransport struct {
+	base http.RoundTripper
+}
+
+func (t s3CompatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusOK && resp.Header.Get("Last-Modified") == "" {
+		resp.Header.Set("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT")
+	}
+	return resp, err
 }
 
 func parseS3RepoConfig(settings map[string]any) (*s3RepoConfig, error) {
@@ -53,6 +61,10 @@ func parseS3RepoConfig(settings map[string]any) (*s3RepoConfig, error) {
 		}
 		endpoint = proto + "://" + endpoint
 	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid endpoint [%s] for [s3] repository", endpoint)
+	}
 	accessKey, _ := settings["access_key"].(string)
 	secretKey, _ := settings["secret_key"].(string)
 	pathStyle := true
@@ -73,189 +85,94 @@ func parseS3RepoConfig(settings map[string]any) (*s3RepoConfig, error) {
 			compress = v != "false"
 		}
 	}
+	lookup := minio.BucketLookupDNS
+	if pathStyle {
+		lookup = minio.BucketLookupPath
+	}
+	var creds *credentials.Credentials
+	if accessKey != "" || secretKey != "" {
+		creds = credentials.NewStaticV4(accessKey, secretKey, "")
+	} else {
+		creds = credentials.NewEnvAWS()
+	}
+	secure := strings.EqualFold(u.Scheme, "https")
+	var transport http.RoundTripper
+	if tr, err := minio.DefaultTransport(secure); err == nil {
+		transport = s3CompatTransport{base: tr}
+	}
+	client, err := minio.New(u.Host, &minio.Options{
+		Creds:        creds,
+		Secure:       secure,
+		Region:       region,
+		BucketLookup: lookup,
+		Transport:    transport,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize S3 client: %w", err)
+	}
 	return &s3RepoConfig{
-		bucket:    bucket,
-		basePath:  basePath,
-		endpoint:  endpoint,
-		region:    region,
-		accessKey: accessKey,
-		secretKey: secretKey,
-		pathStyle: pathStyle,
-		compress:  compress,
+		bucket:   bucket,
+		basePath: basePath,
+		compress: compress,
+		client:   client,
 	}, nil
 }
 
-func (c *s3RepoConfig) objectURL(key, rawQuery string) string {
-	var base string
-	if c.pathStyle {
-		base = c.endpoint + "/" + c.bucket
-	} else {
-		u, err := url.Parse(c.endpoint)
-		if err == nil {
-			base = u.Scheme + "://" + c.bucket + "." + u.Host
-		} else {
-			base = c.endpoint + "/" + c.bucket
-		}
-	}
-	if key != "" {
-		base += "/" + strings.TrimLeft(key, "/")
-	}
-	if rawQuery != "" {
-		base += "?" + rawQuery
-	}
-	return base
-}
-
-func hmacSHA256(key, data []byte) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write(data)
-	return h.Sum(nil)
-}
-
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-func (c *s3RepoConfig) signAndDo(method, key, rawQuery string, body []byte) (*http.Response, error) {
-	fullURL := c.objectURL(key, rawQuery)
-	var rdr io.Reader
-	if len(body) > 0 {
-		rdr = bytes.NewReader(body)
-	}
-	req, err := http.NewRequest(method, fullURL, rdr)
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	amzDate := now.Format("20060102T150405Z")
-	dateStamp := now.Format("20060102")
-	payloadHash := sha256Hex(body)
-
-	req.Header.Set("x-amz-date", amzDate)
-	req.Header.Set("x-amz-content-sha256", payloadHash)
-	if c.accessKey != "" && c.secretKey != "" {
-		canonicalURI := req.URL.EscapedPath()
-		if canonicalURI == "" {
-			canonicalURI = "/"
-		}
-		canonicalQuery := strings.ReplaceAll(req.URL.Query().Encode(), "+", "%20")
-		canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
-			req.URL.Host, payloadHash, amzDate)
-		signedHeaders := "host;x-amz-content-sha256;x-amz-date"
-		canonicalReq := strings.Join([]string{
-			method,
-			canonicalURI,
-			canonicalQuery,
-			canonicalHeaders,
-			signedHeaders,
-			payloadHash,
-		}, "\n")
-		scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, c.region)
-		stringToSign := strings.Join([]string{
-			"AWS4-HMAC-SHA256",
-			amzDate,
-			scope,
-			sha256Hex([]byte(canonicalReq)),
-		}, "\n")
-		kDate := hmacSHA256([]byte("AWS4"+c.secretKey), []byte(dateStamp))
-		kRegion := hmacSHA256(kDate, []byte(c.region))
-		kService := hmacSHA256(kRegion, []byte("s3"))
-		kSigning := hmacSHA256(kService, []byte("aws4_request"))
-		sig := hex.EncodeToString(hmacSHA256(kSigning, []byte(stringToSign)))
-		req.Header.Set("Authorization", fmt.Sprintf(
-			"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-			c.accessKey, scope, signedHeaders, sig,
-		))
-	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	return client.Do(req)
-}
-
 func (c *s3RepoConfig) putObject(key string, data []byte) error {
-	resp, err := c.signAndDo(http.MethodPut, key, "", data)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("s3 PUT %s returned %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, err := c.client.PutObject(ctx, c.bucket, strings.TrimLeft(key, "/"), bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{
+		DisableMultipart:     true,
+		DisableContentSha256: true,
+		SendContentMd5:       true,
+	})
+	return err
 }
 
 func (c *s3RepoConfig) getObject(key string) ([]byte, bool, error) {
-	resp, err := c.signAndDo(http.MethodGet, key, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	obj, err := c.client.GetObject(ctx, c.bucket, strings.TrimLeft(key, "/"), minio.GetObjectOptions{})
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, false, nil
+	defer obj.Close()
+	data, err := io.ReadAll(obj)
+	if err != nil {
+		errResp := minio.ToErrorResponse(err)
+		if errResp.StatusCode == http.StatusNotFound || errResp.Code == "NoSuchKey" {
+			return nil, false, nil
+		}
+		return nil, false, err
 	}
-	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(resp.Body)
-		return nil, false, fmt.Errorf("s3 GET %s returned %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	b, err := io.ReadAll(resp.Body)
-	return b, true, err
+	return data, true, nil
 }
 
 func (c *s3RepoConfig) deleteObject(key string) error {
-	resp, err := c.signAndDo(http.MethodDelete, key, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := c.client.RemoveObject(ctx, c.bucket, strings.TrimLeft(key, "/"), minio.RemoveObjectOptions{})
 	if err != nil {
-		return err
+		errResp := minio.ToErrorResponse(err)
+		if errResp.StatusCode == http.StatusNotFound || errResp.Code == "NoSuchKey" {
+			return nil
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
-		msg, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("s3 DELETE %s returned %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return nil
-}
-
-type s3ListResult struct {
-	IsTruncated           bool   `xml:"IsTruncated"`
-	NextContinuationToken string `xml:"NextContinuationToken"`
-	Contents              []struct {
-		Key string `xml:"Key"`
-	} `xml:"Contents"`
+	return err
 }
 
 func (c *s3RepoConfig) listKeys(prefix string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	var keys []string
-	token := ""
-	for {
-		q := url.Values{}
-		q.Set("list-type", "2")
-		q.Set("prefix", prefix)
-		if token != "" {
-			q.Set("continuation-token", token)
+	for obj := range c.client.ListObjects(ctx, c.bucket, minio.ListObjectsOptions{
+		Prefix:    prefix,
+		Recursive: true,
+	}) {
+		if obj.Err != nil {
+			return nil, obj.Err
 		}
-		resp, err := c.signAndDo(http.MethodGet, "", q.Encode(), nil)
-		if err != nil {
-			return nil, err
-		}
-		raw, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("s3 LIST returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-		}
-		if readErr != nil {
-			return nil, readErr
-		}
-		var parsed s3ListResult
-		if err := xml.Unmarshal(raw, &parsed); err != nil {
-			return nil, err
-		}
-		for _, item := range parsed.Contents {
-			keys = append(keys, item.Key)
-		}
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
-			break
-		}
-		token = parsed.NextContinuationToken
+		keys = append(keys, obj.Key)
 	}
 	return keys, nil
 }

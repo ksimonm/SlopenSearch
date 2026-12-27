@@ -1,71 +1,30 @@
 //! Geohashes (base-32, longitude bit first), as Lucene's `Geohash` encodes them.
+//! Backed by the `geohash` crate with OpenSearch/Lucene boundary & precision semantics.
 
 pub const CHARS: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
 /// The geohash of `precision` characters of the cell holding (lat, lon).
 pub fn encode(lat: f64, lon: f64, precision: usize) -> String {
-    let (mut lat_lo, mut lat_hi, mut lon_lo, mut lon_hi) = (-90.0f64, 90.0f64, -180.0f64, 180.0f64);
-    let mut out = String::with_capacity(precision);
-    let (mut bits, mut nbits, mut even) = (0u32, 0, true);
-    while out.len() < precision {
-        if even {
-            let mid = (lon_lo + lon_hi) / 2.0;
-            if lon >= mid {
-                bits = (bits << 1) | 1;
-                lon_lo = mid;
-            } else {
-                bits <<= 1;
-                lon_hi = mid;
-            }
-        } else {
-            let mid = (lat_lo + lat_hi) / 2.0;
-            if lat >= mid {
-                bits = (bits << 1) | 1;
-                lat_lo = mid;
-            } else {
-                bits <<= 1;
-                lat_hi = mid;
-            }
-        }
-        even = !even;
-        nbits += 1;
-        if nbits == 5 {
-            out.push(CHARS[bits as usize] as char);
-            bits = 0;
-            nbits = 0;
-        }
+    if precision == 0 {
+        return String::new();
     }
-    out
+    let clamped_lat = lat.clamp(-90.0, 90.0);
+    let clamped_lon = lon.clamp(-180.0, 180.0);
+    geohash::encode(geohash::Coord { x: clamped_lon, y: clamped_lat }, precision).unwrap_or_default()
 }
 
 /// Bounds (lat_lo, lat_hi, lon_lo, lon_hi) of a geohash cell (case-insensitive); the
 /// empty hash is the whole world, an invalid character gives `None`.
 pub fn bounds(s: &str) -> Option<(f64, f64, f64, f64)> {
-    let (mut lat_lo, mut lat_hi, mut lon_lo, mut lon_hi) = (-90.0f64, 90.0f64, -180.0f64, 180.0f64);
-    let mut even = true;
-    for ch in s.chars() {
-        let idx = CHARS.iter().position(|c| *c as char == ch.to_ascii_lowercase())?;
-        for shift in (0..5).rev() {
-            let bit = (idx >> shift) & 1 == 1;
-            if even {
-                let mid = (lon_lo + lon_hi) / 2.0;
-                if bit {
-                    lon_lo = mid
-                } else {
-                    lon_hi = mid
-                }
-            } else {
-                let mid = (lat_lo + lat_hi) / 2.0;
-                if bit {
-                    lat_lo = mid
-                } else {
-                    lat_hi = mid
-                }
-            }
-            even = !even;
-        }
+    if s.is_empty() {
+        return Some((-90.0, 90.0, -180.0, 180.0));
     }
-    Some((lat_lo, lat_hi, lon_lo, lon_hi))
+    if !s.bytes().all(|b| CHARS.contains(&b.to_ascii_lowercase())) {
+        return None;
+    }
+    let lower: String = s.chars().take(12).map(|c| c.to_ascii_lowercase()).collect();
+    let rect = geohash::decode_bbox(&lower).ok()?;
+    Some((rect.min().y, rect.max().y, rect.min().x, rect.max().x))
 }
 
 /// The point a geohash stands for where OpenSearch reads a geo point

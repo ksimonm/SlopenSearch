@@ -4,8 +4,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
-use ring::{hmac, pbkdf2};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ring::pbkdf2;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -63,6 +63,7 @@ struct ConfigFile {
 
 struct JwtConfig {
     secret: Vec<u8>,
+    public_key_pem: Option<Vec<u8>>,
     issuer: String,
     audience: String,
     subject_claim: String,
@@ -70,7 +71,15 @@ struct JwtConfig {
 }
 
 fn load_jwt_from_env() -> Option<JwtConfig> {
-    let sec = std::env::var("SLOP_JWT_SECRET").ok().filter(|s| !s.is_empty())?;
+    let sec = std::env::var("SLOP_JWT_SECRET").ok().unwrap_or_default();
+    let pub_pem = std::env::var("SLOP_JWT_PUBLIC_KEY_FILE")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::read(p).ok());
+    if sec.is_empty() && pub_pem.is_none() {
+        return None;
+    }
     let sub = std::env::var("SLOP_JWT_SUBJECT_CLAIM")
         .ok()
         .map(|s| s.trim().to_string())
@@ -83,6 +92,7 @@ fn load_jwt_from_env() -> Option<JwtConfig> {
         .unwrap_or_else(|| "roles".to_string());
     Some(JwtConfig {
         secret: sec.into_bytes(),
+        public_key_pem: pub_pem,
         issuer: std::env::var("SLOP_JWT_ISSUER").unwrap_or_default().trim().to_string(),
         audience: std::env::var("SLOP_JWT_AUDIENCE").unwrap_or_default().trim().to_string(),
         subject_claim: sub,
@@ -586,24 +596,44 @@ impl Security {
 
     fn verify_jwt(&self, token: &str) -> Option<(String, Vec<String>, Vec<String>, HashMap<String, String>, HashMap<String, bool>)> {
         let jwt = self.jwt.as_ref()?;
-        let mut parts = token.split('.');
-        let h_b64 = parts.next()?;
-        let p_b64 = parts.next()?;
-        let s_b64 = parts.next()?;
-        if parts.next().is_some() {
-            return None;
+        let header = jsonwebtoken::decode_header(token).ok()?;
+        let (key, alg) = match header.alg {
+            jsonwebtoken::Algorithm::HS256 if !jwt.secret.is_empty() => (
+                jsonwebtoken::DecodingKey::from_secret(&jwt.secret),
+                jsonwebtoken::Algorithm::HS256,
+            ),
+            jsonwebtoken::Algorithm::RS256 => {
+                let pem = jwt.public_key_pem.as_ref()?;
+                (
+                    jsonwebtoken::DecodingKey::from_rsa_pem(pem).ok()?,
+                    jsonwebtoken::Algorithm::RS256,
+                )
+            }
+            jsonwebtoken::Algorithm::ES256 => {
+                let pem = jwt.public_key_pem.as_ref()?;
+                (
+                    jsonwebtoken::DecodingKey::from_ec_pem(pem).ok()?,
+                    jsonwebtoken::Algorithm::ES256,
+                )
+            }
+            _ => return None,
+        };
+        let mut validation = jsonwebtoken::Validation::new(alg);
+        validation.required_spec_claims.clear();
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.leeway = 0;
+        if !jwt.issuer.is_empty() {
+            validation.set_issuer(&[&jwt.issuer]);
         }
-        let header_bytes = URL_SAFE_NO_PAD.decode(h_b64).ok()?;
-        let header: Value = serde_json::from_slice(&header_bytes).ok()?;
-        if header.get("alg").and_then(Value::as_str) != Some("HS256") {
-            return None;
+        if !jwt.audience.is_empty() {
+            validation.set_audience(&[&jwt.audience]);
+        } else {
+            validation.validate_aud = false;
         }
-        let sig = URL_SAFE_NO_PAD.decode(s_b64).ok()?;
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &jwt.secret);
-        let signing_input = format!("{h_b64}.{p_b64}");
-        hmac::verify(&key, signing_input.as_bytes(), &sig).ok()?;
-        let payload_bytes = URL_SAFE_NO_PAD.decode(p_b64).ok()?;
-        let claims: Value = serde_json::from_slice(&payload_bytes).ok()?;
+        let data = jsonwebtoken::decode::<serde_json::Map<String, Value>>(token, &key, &validation).ok()?;
+        let claims = data.claims;
+        // Reject non-numeric exp/nbf claims strictly (jsonwebtoken ignores non-numeric exp/nbf in Map<String, Value>).
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -617,21 +647,6 @@ impl Security {
         if let Some(nbf_val) = claims.get("nbf") {
             let nbf = nbf_val.as_f64()?;
             if !nbf.is_finite() || now < nbf {
-                return None;
-            }
-        }
-        if !jwt.issuer.is_empty()
-            && claims.get("iss").and_then(Value::as_str) != Some(jwt.issuer.as_str())
-        {
-            return None;
-        }
-        if !jwt.audience.is_empty() {
-            let aud_ok = match claims.get("aud") {
-                Some(Value::String(s)) => s == &jwt.audience,
-                Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(jwt.audience.as_str())),
-                _ => false,
-            };
-            if !aud_ok {
                 return None;
             }
         }
@@ -971,6 +986,8 @@ fn security_action<'a>(method: &str, path: &'a str) -> (&'static str, &'a str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::hmac;
 
     fn make_hs256(payload: &Value, secret: &[u8]) -> String {
         let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
@@ -988,6 +1005,7 @@ mod tests {
             roles: HashMap::new(),
             jwt: Some(JwtConfig {
                 secret: secret.to_vec(),
+                public_key_pem: None,
                 issuer: String::new(),
                 audience: String::new(),
                 subject_claim: "sub".into(),
