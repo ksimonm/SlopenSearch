@@ -676,12 +676,17 @@ pub(crate) fn handle_reroute(store: &mut Store, req: &Req) -> Response {
                         let has_unassigned_replica = alloc.shards[shard_u]
                             .iter()
                             .any(|c| !c.primary && c.state == "UNASSIGNED");
-                        if already_on_node || !has_unassigned_replica {
+                        let alloc_cfg = index_allocation_settings(store, idx);
+                        let filter_err = crate::cluster::allocation::node_passes_filters(&node, &alloc_cfg).err();
+                        if already_on_node || !has_unassigned_replica || filter_err.is_some() {
+                            let extra = filter_err
+                                .map(|r| format!(": {r}"))
+                                .unwrap_or_default();
                             return err_response(ApiError::new(
                                 "illegal_argument_exception",
                                 &format!(
-                                    "[allocate_replica] allocation of [{}][{}] on node {{{}}} is not allowed",
-                                    index_name, shard_u, node.name
+                                    "[allocate_replica] allocation of [{}][{}] on node {{{}}} is not allowed{}",
+                                    index_name, shard_u, node.name, extra
                                 ),
                                 400,
                             ));
@@ -724,7 +729,7 @@ pub(crate) fn handle_reroute(store: &mut Store, req: &Req) -> Response {
     if explain {
         resp.insert("explanations".to_string(), Value::Array(explanations));
     }
-    if metric == "none" {
+    if metric == "none" || metric == "_none" {
         resp.insert(
             "state".to_string(),
             json!({"cluster_uuid": snap.cluster_uuid}),

@@ -17,9 +17,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -383,17 +385,53 @@ func (s *Server) getIndex(name string) (*model.Index, *apierr.Error) {
 	return idx, nil
 }
 
+// removeIndexLocked removes an index from s.Indices and frees any disk segments.
+func (s *Server) removeIndexLocked(name string) {
+	if idx, ok := s.Indices[name]; ok {
+		if idx.Segments != nil {
+			idx.Segments.DeleteFromDisk()
+		}
+		delete(s.Indices, name)
+	}
+}
+
+var (
+	corsOriginOnce sync.Once
+	corsOriginVal  string
+)
+
+func cachedCORSOrigin() string {
+	corsOriginOnce.Do(func() {
+		corsOriginVal = strings.TrimSpace(os.Getenv("SLOP_CORS_ALLOW_ORIGIN"))
+	})
+	return corsOriginVal
+}
+
+// HandleExternalCORS applies cached CORS headers to external HTTP responses and
+// short-circuits CORS preflight OPTIONS requests before auth middleware.
+func HandleExternalCORS(w http.ResponseWriter, r *http.Request) bool {
+	corsOrigin := cachedCORSOrigin()
+	if corsOrigin == "" {
+		return false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", corsOrigin)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant")
+	// Fetch/CORS spec forbids Access-Control-Allow-Credentials: true with wildcard '*'.
+	if corsOrigin != "*" {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+	if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" {
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+	return false
+}
+
 // ServeHTTP answers one REST request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if corsOrigin := strings.TrimSpace(os.Getenv("SLOP_CORS_ALLOW_ORIGIN")); corsOrigin != "" {
-		w.Header().Set("Access-Control-Allow-Origin", corsOrigin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
+	if HandleExternalCORS(w, r) {
+		return
 	}
 	// http.max_content_length: OpenSearch answers 413 with an empty body
 	if r.ContentLength > maxContentLength {
@@ -402,8 +440,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxContentLength)
-	if s.cluster != nil && s.cluster.Coordinate(w, r) {
+	// Decode Content-Encoding before multi-node forwarding so gzipped _bulk
+	// payloads are inflated before RBAC inspection and manager replay.
+	if e := decodeRequestBody(r); e != nil {
+		cw := &captureWriter{h: w.Header()}
+		writeError(cw, e)
+		cw.h.Set("X-OpenSearch-Version", "OpenSearch/3.10.1 (opensearch)")
+		writeFinal(w, r, cw.status, bytes.TrimRight(cw.buf.Bytes(), "\n"))
 		return
+	}
+	r.Header.Del("Content-Encoding")
+	if s.cluster != nil && s.cluster.Snapshot().MultiNode && r.Header.Get("X-Slop-Internal") != "1" && cluster.IsMutatingRequest(r.Method, r.URL.Path) {
+		if access := scopedIndexAccess(r); access != nil {
+			s.mu.RLock()
+			err := s.authorizeForwardedWrite(access, r)
+			s.mu.RUnlock()
+			if err != nil {
+				cw := &captureWriter{h: w.Header()}
+				writeError(cw, err)
+				cw.h.Set("X-OpenSearch-Version", "OpenSearch/3.10.1 (opensearch)")
+				writeFinal(w, r, cw.status, bytes.TrimRight(cw.buf.Bytes(), "\n"))
+				return
+			}
+		}
+		if s.cluster.Coordinate(w, r) {
+			return
+		}
 	}
 	cw := &captureWriter{h: w.Header()}
 	finish := func() {
@@ -445,11 +507,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.ContentLength > 0 && checkContentType(cw, r) {
-		finish()
-		return
-	}
-	if e := decodeRequestBody(r); e != nil {
-		writeError(cw, e)
 		finish()
 		return
 	}

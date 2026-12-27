@@ -666,7 +666,7 @@ pub fn post_aliases(store: &mut Store, req: &Req) -> Response {
         }
     }
     for name in &remove_indexes {
-        store.indices.remove(name);
+        store.remove_index(name);
     }
     store.bump_state();
     json_response(200, json!({"acknowledged": true}))

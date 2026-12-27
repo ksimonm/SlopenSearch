@@ -101,6 +101,11 @@ func (idx *Index) CurrentVersion(id string) int64 {
 	if _, ok := idx.Docs[id]; ok {
 		return 1
 	}
+	if idx.Segments != nil {
+		if _, _, ok := idx.Segments.FindLive(id); ok {
+			return 1
+		}
+	}
 	return 0
 }
 
@@ -129,6 +134,11 @@ func (idx *Index) PrimaryTerm(id string) int64 {
 	}
 	if _, ok := idx.SeqNos[id]; ok {
 		return 1
+	}
+	if idx.Segments != nil {
+		if _, _, ok := idx.Segments.FindLive(id); ok {
+			return 1
+		}
 	}
 	return 0
 }

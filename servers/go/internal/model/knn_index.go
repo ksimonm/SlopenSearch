@@ -670,7 +670,21 @@ func (vi *KnnVectorIndex) SearchTopKCandidates(q []float64, k int, candidates fu
 		}
 		var d, s float64
 		if isL2 {
-			d, s = l2DistF32(qf32, data[slot*dim:(slot+1)*dim])
+			v := data[slot*dim : (slot+1)*dim]
+			blocks := len(v) &^ 3
+			if blocks >= 16 {
+				d = float64(l2SumF32(qf32[:blocks], v[:blocks]))
+			} else if blocks > 0 {
+				d = float64(l2SumF32Scalar(qf32[:blocks], v[:blocks]))
+			}
+			for i := blocks; i < len(v); i++ {
+				diff := qf32[i] - v[i]
+				d += float64(diff * diff)
+			}
+			if len(h) >= k && d > h[0].Dist {
+				return
+			}
+			s = float64(float32(1 / (1 + d)))
 		} else {
 			d, s = vi.DistanceAndScore(q, qn, slot)
 		}

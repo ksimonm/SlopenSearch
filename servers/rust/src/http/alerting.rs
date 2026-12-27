@@ -278,16 +278,98 @@ fn extract_response_json(resp: Response) -> Value {
     serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))
 }
 
-fn execute_monitor(store: &mut Store, req: &Req, id: &str) -> Response {
+struct PendingWebhook {
+    tr_id: String,
+    act_id: String,
+    url: String,
+    payload: Vec<u8>,
+}
+
+/// Runs `POST /_plugins/_alerting/monitors/{id}/_execute` without holding the
+/// global store write lock while performing outbound webhook HTTP/TLS I/O.
+pub fn try_handle_shared(shared: &crate::http::Shared, req: &Req) -> Option<Response> {
+    if req.method != "POST" {
+        return None;
+    }
+    let path = req.path.trim_matches('/');
+    let segs: Vec<String> = path.split('/').map(crate::http::path_decode).collect();
+    let [p0, p1, p2, id, p4] = segs.as_slice() else {
+        return None;
+    };
+    if p0 != "_plugins" || p1 != "_alerting" || p2 != "monitors" || p4 != "_execute" {
+        return None;
+    }
+    let (resp_body, pending_hooks, sync_tok) = {
+        let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
+        let persist = crate::storage::enabled();
+        if persist && crate::storage::failed() {
+            return Some(err_response(ApiError::new(
+                "io_exception",
+                "Storage journal is unavailable",
+                503,
+            )));
+        }
+        crate::model::visibility::scheduled_refresh(&mut guard);
+        let (resp_or_val, hooks) = match execute_monitor_prepare(&mut guard, req, id) {
+            Ok(pair) => pair,
+            Err(resp) => return Some(resp),
+        };
+        let tok = if persist {
+            match crate::storage::record_request(&mut guard) {
+                Ok(t) => t,
+                Err(_) => {
+                    return Some(err_response(ApiError::new(
+                        "io_exception",
+                        "Storage journal is unavailable",
+                        503,
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        (resp_or_val, hooks, tok)
+    };
+    if let Some(tok) = sync_tok {
+        if crate::storage::sync_to(tok).is_err() {
+            return Some(err_response(ApiError::new(
+                "io_exception",
+                "Storage journal is unavailable",
+                503,
+            )));
+        }
+    }
+    let mut body = resp_body;
+    for hook in pending_hooks {
+        if let Err(e) = send_webhook(&hook.url, &hook.payload) {
+            if let Some(err_slot) = body
+                .get_mut("trigger_results")
+                .and_then(|v| v.get_mut(&hook.tr_id))
+                .and_then(|v| v.get_mut("action_results"))
+                .and_then(|v| v.get_mut(&hook.act_id))
+                .and_then(Value::as_object_mut)
+            {
+                err_slot.insert("error".to_string(), json!(e));
+            }
+        }
+    }
+    Some(json_response(200, body))
+}
+
+fn execute_monitor_prepare(
+    store: &mut Store,
+    req: &Req,
+    id: &str,
+) -> Result<(Value, Vec<PendingWebhook>), Response> {
     let dryrun = req
         .param("dryrun")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let Some(rec) = store.alert_monitors.get(id).cloned() else {
-        return err_response(ApiError::new(
+        return Err(err_response(ApiError::new(
             "resource_not_found_exception",
             &format!("Monitor {} is not found", id),
             404,
-        ));
+        )));
     };
     let mon = rec.monitor;
     let now = now_millis();
@@ -347,6 +429,7 @@ fn execute_monitor(store: &mut Store, req: &Req, id: &str) -> Response {
     }
 
     let mut trigger_results = Map::new();
+    let mut pending_hooks = Vec::new();
     if let Some(triggers) = mon.get("triggers").and_then(Value::as_array) {
         for (ti, raw_tr) in triggers.iter().enumerate() {
             let Some(tr) = raw_tr.as_object() else {
@@ -411,24 +494,21 @@ fn execute_monitor(store: &mut Store, req: &Req, id: &str) -> Response {
                             .and_then(|w| w.get("url"))
                             .and_then(Value::as_str)
                         {
-                            if let Some(rest) = wh_url.strip_prefix("http://") {
-                                let (host_port, path) = rest
-                                    .find('/')
-                                    .map(|idx| (&rest[..idx], &rest[idx..]))
-                                    .unwrap_or((rest, "/"));
-                                let payload = serde_json::to_vec(&json!({
-                                    "alert_id": alert_id,
-                                    "monitor_id": id,
-                                    "monitor_name": mon_name,
-                                    "trigger_name": tr_name,
-                                    "severity": severity,
-                                    "total_hits": first_total,
-                                }))
-                                .unwrap_or_default();
-                                let _ = crate::cluster::remote_http_request(
-                                    host_port, "POST", path, &payload,
-                                );
-                            }
+                            let payload = serde_json::to_vec(&json!({
+                                "alert_id": alert_id,
+                                "monitor_id": id,
+                                "monitor_name": mon_name,
+                                "trigger_name": tr_name,
+                                "severity": severity,
+                                "total_hits": first_total,
+                            }))
+                            .unwrap_or_default();
+                            pending_hooks.push(PendingWebhook {
+                                tr_id: tr_id.clone(),
+                                act_id: act_id.clone(),
+                                url: wh_url.to_string(),
+                                payload,
+                            });
                         }
                         action_results.insert(
                             act_id.clone(),
@@ -437,7 +517,7 @@ fn execute_monitor(store: &mut Store, req: &Req, id: &str) -> Response {
                                 "name": act_name,
                                 "output": {"subject": tr_name, "message": format!("Monitor {} triggered", mon_name)},
                                 "throttled": false,
-                                "error": null,
+                                "error": Value::Null,
                             }),
                         );
                     }
@@ -455,17 +535,36 @@ fn execute_monitor(store: &mut Store, req: &Req, id: &str) -> Response {
         }
     }
 
-    json_response(
-        200,
-        json!({
-            "monitor_name": mon_name,
-            "period_start": now,
-            "period_end": now,
-            "error": null,
-            "input_results": {"results": input_results, "error": null},
-            "trigger_results": trigger_results,
-        }),
-    )
+    let body = json!({
+        "monitor_name": mon_name,
+        "period_start": now,
+        "period_end": now,
+        "error": null,
+        "input_results": {"results": input_results, "error": null},
+        "trigger_results": trigger_results,
+    });
+    Ok((body, pending_hooks))
+}
+
+fn execute_monitor(store: &mut Store, req: &Req, id: &str) -> Response {
+    let (mut body, hooks) = match execute_monitor_prepare(store, req, id) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    for hook in hooks {
+        if let Err(e) = send_webhook(&hook.url, &hook.payload) {
+            if let Some(err_slot) = body
+                .get_mut("trigger_results")
+                .and_then(|v| v.get_mut(&hook.tr_id))
+                .and_then(|v| v.get_mut("action_results"))
+                .and_then(|v| v.get_mut(&hook.act_id))
+                .and_then(Value::as_object_mut)
+            {
+                err_slot.insert("error".to_string(), json!(e));
+            }
+        }
+    }
+    json_response(200, body)
 }
 
 fn list_alerts(store: &Store, req: &Req) -> Response {
@@ -543,6 +642,130 @@ fn acknowledge_alerts(store: &mut Store, req: &Req, monitor_id: &str) -> Respons
     )
 }
 
+fn is_blocked_webhook_ip(ip: std::net::IpAddr, deny_private: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            // Always block cloud metadata & link-local (169.254.0.0/16) and unspecified (0.0.0.0/8).
+            if (oct[0] == 169 && oct[1] == 254) || oct[0] == 0 {
+                return true;
+            }
+            if deny_private
+                && (v4.is_loopback()
+                    || v4.is_private()
+                    || (oct[0] == 100 && (oct[1] & 0xc0) == 64))
+            {
+                return true;
+            }
+            false
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_webhook_ip(std::net::IpAddr::V4(v4), deny_private);
+            }
+            let seg = v6.segments();
+            // Always block unspecified (::), link-local (fe80::/10), and AWS IMDSv2 IPv6 (fd00:ec2::254).
+            if v6.is_unspecified()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
+            {
+                return true;
+            }
+            if deny_private && (v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn send_webhook(wh_url: &str, payload: &[u8]) -> Result<(), String> {
+    if wh_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("webhook url contains invalid control characters".into());
+    }
+    let (use_tls, rest) = if let Some(r) = wh_url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = wh_url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("webhook url must use http:// or https:// scheme".into());
+    };
+    let (authority, path) = rest
+        .find('/')
+        .map(|idx| (&rest[..idx], &rest[idx..]))
+        .unwrap_or((rest, "/"));
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid webhook authority".into());
+    }
+    let default_port = if use_tls { 443 } else { 80 };
+    let (host_name, host_port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        if !h.contains(':') || h.starts_with('[') {
+            let _port: u16 = p.parse().map_err(|_| "invalid webhook port".to_string())?;
+            (h.trim_matches(['[', ']']).to_string(), authority.to_string())
+        } else {
+            (
+                authority.trim_matches(['[', ']']).to_string(),
+                format!("{authority}:{default_port}"),
+            )
+        }
+    } else {
+        (authority.to_string(), format!("{authority}:{default_port}"))
+    };
+    let deny_private = std::env::var("SLOP_WEBHOOK_DENY_PRIVATE")
+        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(false);
+
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addrs: Vec<std::net::SocketAddr> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve webhook host {host_port}: {e}"))?
+        .collect();
+    let sa = addrs
+        .into_iter()
+        .find(|a| !is_blocked_webhook_ip(a.ip(), deny_private))
+        .ok_or_else(|| format!("webhook target [{host_name}] blocked by SSRF policy"))?;
+
+    let stream = TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(3))
+        .map_err(|e| format!("webhook connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    );
+    let mut resp = Vec::new();
+    if use_tls {
+        let tls_cfg = crate::http::tls::client_config()?;
+        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host_name.clone())
+            .map_err(|_| format!("invalid webhook TLS server name: {host_name}"))?;
+        let conn = tokio_rustls::rustls::ClientConnection::new(tls_cfg, server_name)
+            .map_err(|e| format!("webhook TLS error: {e}"))?;
+        let mut tls_stream = tokio_rustls::rustls::StreamOwned::new(conn, stream);
+        tls_stream.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
+        tls_stream.write_all(payload).map_err(|e| e.to_string())?;
+        tls_stream.flush().map_err(|e| e.to_string())?;
+        let _ = tls_stream.read_to_end(&mut resp);
+    } else {
+        let mut plain = stream;
+        plain.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
+        plain.write_all(payload).map_err(|e| e.to_string())?;
+        plain.flush().map_err(|e| e.to_string())?;
+        let _ = plain.read_to_end(&mut resp);
+    }
+    let status = resp
+        .split(|&b| b == b'\n')
+        .next()
+        .and_then(|line| std::str::from_utf8(line).ok())
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status == 0 || status >= 400 {
+        return Err(format!("webhook returned HTTP {status}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +782,16 @@ mod tests {
         assert!(!eval_condition("ctx.results[0].hits.total.value != 2", 2.0));
         assert!(eval_condition("true", 0.0));
         assert!(!eval_condition("false", 10.0));
+    }
+
+    #[test]
+    fn webhook_blocks_crlf_and_cloud_metadata_ssrf() {
+        assert!(send_webhook("http://169.254.169.254/latest/meta-data/", b"{}").is_err());
+        assert!(send_webhook("http://127.0.0.1:9999/hook\r\nX-Evil: 1", b"{}").is_err());
+        assert!(send_webhook("file:///etc/passwd", b"{}").is_err());
+        assert!(is_blocked_webhook_ip("169.254.169.254".parse().unwrap(), false));
+        assert!(is_blocked_webhook_ip("10.0.0.1".parse().unwrap(), true));
+        assert!(!is_blocked_webhook_ip("127.0.0.1".parse().unwrap(), false));
+        assert!(is_blocked_webhook_ip("127.0.0.1".parse().unwrap(), true));
     }
 }

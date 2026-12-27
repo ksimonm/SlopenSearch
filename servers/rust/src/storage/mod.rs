@@ -105,6 +105,7 @@ struct Persister {
     gen: u64,
     journal: File,
     journal_bytes: u64,
+    snap_bytes: u64,
     /// The scalar counters of the global metadata and the serialized rest.
     global_scalars: [i64; 4],
     global_rest: String,
@@ -237,6 +238,49 @@ fn recover(dir: &Path) -> Result<Store, String> {
                 idx.segments = segs;
             }
         }
+        // Reconcile WAL-replayed memtable docs/tombstones against already-committed segments
+        // (protects against SIGKILL between save_manifest and compact_after_segment_flush).
+        if !idx.segments.is_empty() {
+            let mut drop_from_mem: Vec<String> = Vec::new();
+            let mut kill_in_seg: Vec<String> = Vec::new();
+            for id in idx.docs.keys() {
+                if let Some((seg, d)) = idx.segments.find_live(id) {
+                    let mem_seq = idx.seq_nos.get(id).copied().unwrap_or(-1);
+                    let seg_seq = seg.read_seq_no(d).unwrap_or(-1);
+                    if seg_seq >= mem_seq {
+                        drop_from_mem.push(id.clone());
+                    } else {
+                        kill_in_seg.push(id.clone());
+                    }
+                }
+            }
+            for (id, &tomb_seq) in idx.seq_nos.iter() {
+                if !idx.docs.contains_key(id) {
+                    if let Some((seg, d)) = idx.segments.find_live(id) {
+                        let seg_seq = seg.read_seq_no(d).unwrap_or(-1);
+                        if tomb_seq >= seg_seq {
+                            kill_in_seg.push(id.clone());
+                        }
+                    }
+                }
+            }
+            if !kill_in_seg.is_empty() {
+                idx.segments.kill_ids(&kill_in_seg);
+            }
+            if !drop_from_mem.is_empty() {
+                let drop_set: HashSet<String> = drop_from_mem.into_iter().collect();
+                for id in &drop_set {
+                    idx.docs.remove(id);
+                    idx.raw_sources.remove(id);
+                    idx.pending.remove(id);
+                    idx.routing.remove(id);
+                    idx.doc_ignored.remove(id);
+                    idx.versions.remove(id);
+                    idx.seq_nos.remove(id);
+                }
+                idx.order.retain(|id| !drop_set.contains(id));
+            }
+        }
     }
     use rayon::prelude::*;
     let durable_changes = store.indices.par_iter_mut()
@@ -265,11 +309,13 @@ fn recover(dir: &Path) -> Result<Store, String> {
         Some((journal, len)) => (gen, journal, len),
         None => (gen + 1, create_journal(dir, gen + 1).map_err(|e| e.to_string())?, 0),
     };
+    let snap_bytes = fs::metadata(dir.join(SNAPSHOT)).map(|m| m.len()).unwrap_or(0);
     let mut p = Persister {
         dir: dir.to_path_buf(),
         gen: active_gen,
         journal,
         journal_bytes,
+        snap_bytes,
         global_scalars: [0; 4],
         global_rest: String::new(),
         indices: HashMap::new(),
@@ -325,7 +371,15 @@ fn remove_stale_journals(dir: &Path, keep: u64) {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 fn global_async_durability() -> bool {
@@ -358,6 +412,7 @@ pub fn segments_root() -> Option<PathBuf> {
 pub fn compact_after_segment_flush(store: &mut Store) -> io::Result<()> {
     let Some(p) = PERSISTER.get() else { return Ok(()) };
     let mut guard = p.lock().unwrap_or_else(|e| e.into_inner());
+    guard.check_failure()?;
     let next_gen = guard.gen + 1;
     let new_journal = create_journal(&guard.dir, next_gen)?;
     guard.write_snapshot(store, next_gen)?;
@@ -477,7 +532,9 @@ impl Persister {
         self.journal_bytes += line.len() as u64;
         CURRENT_GEN.store(self.gen, Ordering::Release);
         let seq = WRITTEN_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        if self.journal_bytes > COMPACT_BYTES {
+        if self.journal_bytes > COMPACT_BYTES
+            && self.journal_bytes > self.snap_bytes.saturating_mul(2)
+        {
             self.compact(store).map_err(|e| self.fail("compact journal", e))?;
             self.dirty_unsynced = false;
             CURRENT_GEN.store(self.gen, Ordering::Release);
@@ -629,8 +686,10 @@ impl Persister {
             writer.flush()?;
             writer.get_ref().sync_all()?;
         }
-        fs::rename(&tmp, self.dir.join(SNAPSHOT))?;
+        let snap_dst = self.dir.join(SNAPSHOT);
+        fs::rename(&tmp, &snap_dst)?;
         sync_dir(&self.dir)?;
+        self.snap_bytes = fs::metadata(&snap_dst).map(|m| m.len()).unwrap_or(0);
         self.reset_persisted_state(store, scalars, rest);
         Ok(())
     }
@@ -801,6 +860,56 @@ impl Serialize for DocRecord<'_> {
     }
 }
 
+struct FlushingDocRecord<'a> {
+    id: &'a str,
+    raw: &'a [u8],
+    version: Option<i64>,
+    seq_no: Option<i64>,
+    routing: Option<&'a str>,
+}
+
+impl Serialize for FlushingDocRecord<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut record = serializer.serialize_map(None)?;
+        record.serialize_entry("id", self.id)?;
+        if let Some(v) = self.version {
+            record.serialize_entry("v", &v)?;
+        }
+        if let Some(s) = self.seq_no {
+            record.serialize_entry("s", &s)?;
+        }
+        match std::str::from_utf8(self.raw) {
+            Ok(source) => record.serialize_entry("raw", source)?,
+            Err(_) => {
+                if let Ok(v) = serde_json::from_slice::<Value>(self.raw) {
+                    record.serialize_entry("src", &v)?;
+                }
+                record.serialize_entry("raw64", &base64::prelude::BASE64_STANDARD.encode(self.raw))?;
+            }
+        }
+        if let Some(r) = self.routing {
+            if !r.is_empty() {
+                record.serialize_entry("r", r)?;
+            }
+        }
+        record.end()
+    }
+}
+
+enum AnyDocRecord<'a> {
+    Mem(DocRecord<'a>),
+    Flushing(FlushingDocRecord<'a>),
+}
+
+impl Serialize for AnyDocRecord<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            AnyDocRecord::Mem(r) => r.serialize(serializer),
+            AnyDocRecord::Flushing(r) => r.serialize(serializer),
+        }
+    }
+}
+
 struct IndexRecord<'a> {
     idx: &'a Index,
     tagged: bool,
@@ -809,17 +918,49 @@ struct IndexRecord<'a> {
 impl Serialize for IndexRecord<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let idx = self.idx;
-        let mut ids: HashSet<_> = idx.versions.keys().collect();
-        ids.extend(idx.docs.keys());
-        let mut ids: Vec<_> = ids.into_iter().collect();
-        ids.sort_by_key(|id| idx.seq_nos.get(*id).copied().unwrap_or(-1));
-        let docs: Vec<_> = ids.into_iter().map(|id| DocRecord { idx, id, tagged: false }).collect();
+        let mut mem_ids: HashSet<&str> = idx.versions.keys().map(String::as_str).collect();
+        mem_ids.extend(idx.docs.keys().map(String::as_str));
+
+        let mut docs_with_seq: Vec<(i64, AnyDocRecord<'_>)> = Vec::with_capacity(mem_ids.len());
+        let mut order: Vec<&str> = Vec::with_capacity(idx.order.len());
+        let mut flushing_seen: HashSet<&str> = HashSet::new();
+        for batch in idx.flushing.iter().rev() {
+            let killed = batch.killed.read().unwrap_or_else(|e| e.into_inner());
+            for (pos, id) in batch.ids.iter().enumerate() {
+                if mem_ids.contains(id.as_str()) || killed.contains(id.as_str()) || !flushing_seen.insert(id.as_str()) {
+                    continue;
+                }
+                let seq_no = batch.seq_nos.get(id).copied();
+                docs_with_seq.push((
+                    seq_no.unwrap_or(-1),
+                    AnyDocRecord::Flushing(FlushingDocRecord {
+                        id: id.as_str(),
+                        raw: &batch.sources[pos],
+                        version: batch.versions.get(id).copied(),
+                        seq_no,
+                        routing: batch.routing.get(id).map(String::as_str),
+                    }),
+                ));
+                order.push(id.as_str());
+            }
+        }
+        for id in mem_ids {
+            docs_with_seq.push((
+                idx.seq_nos.get(id).copied().unwrap_or(-1),
+                AnyDocRecord::Mem(DocRecord { idx, id, tagged: false }),
+            ));
+        }
+        for id in idx.order.iter() {
+            order.push(id.as_str());
+        }
+        docs_with_seq.sort_by_key(|(seq, _)| *seq);
+        let docs: Vec<AnyDocRecord<'_>> = docs_with_seq.into_iter().map(|(_, r)| r).collect();
 
         let mut record = serializer.serialize_map(Some(if self.tagged { 6 } else { 5 }))?;
         record.serialize_entry("name", &idx.name)?;
         record.serialize_entry("meta", &index_meta(idx))?;
         record.serialize_entry("counters", &counters(idx))?;
-        record.serialize_entry("order", &idx.order)?;
+        record.serialize_entry("order", &order)?;
         record.serialize_entry("docs", &docs)?;
         if self.tagged {
             record.serialize_entry("t", "index")?;
@@ -1063,6 +1204,7 @@ mod tests {
             gen: 1,
             journal,
             journal_bytes: 0,
+            snap_bytes: 0,
             global_scalars: [0; 4],
             global_rest: String::new(),
             indices: HashMap::new(),

@@ -11,9 +11,25 @@ image:
   pullPolicy: IfNotPresent
 
 clusterName: slopensearch-k8s
+# Set existingSecret to load SLOP_TRANSPORT_TOKEN from a Kubernetes Secret
+# instead of plaintext values.yaml.
+existingSecret: ""
+existingSecretKey: "transport-token"
 transportToken: "change-me-in-production"
 memoryLimit: "512m"
 translogDurability: "request"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  fsGroup: 65534
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
 
 service:
   type: ClusterIP

@@ -51,9 +51,10 @@ type jwtConfig struct {
 }
 
 type securityConfig struct {
-	Users map[string]securityUser `json:"users"`
-	Roles map[string]securityRole `json:"roles"`
-	jwt   *jwtConfig
+	Users       map[string]securityUser `json:"users"`
+	Roles       map[string]securityRole `json:"roles"`
+	jwt         *jwtConfig
+	verifySlots chan struct{}
 }
 
 func loadJWTFromEnv() *jwtConfig {
@@ -80,14 +81,21 @@ func loadJWTFromEnv() *jwtConfig {
 
 func loadSecurity(path string, tlsEnabled bool) (*securityConfig, error) {
 	jwtCfg := loadJWTFromEnv()
+	if jwtCfg != nil && !tlsEnabled {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("SLOP_JWT_REQUIRE_TLS")), "true") {
+			return nil, fmt.Errorf("SLOP_JWT_SECRET requires HTTPS when SLOP_JWT_REQUIRE_TLS=true")
+		}
+		fmt.Fprintln(os.Stderr, "WARNING: SLOP_JWT_SECRET enabled without TLS; set SLOP_JWT_REQUIRE_TLS=true in production")
+	}
 	if path == "" {
 		if jwtCfg == nil {
 			return nil, nil
 		}
 		return &securityConfig{
-			Users: map[string]securityUser{},
-			Roles: map[string]securityRole{},
-			jwt:   jwtCfg,
+			Users:       map[string]securityUser{},
+			Roles:       map[string]securityRole{},
+			jwt:         jwtCfg,
+			verifySlots: make(chan struct{}, 16),
 		}, nil
 	}
 	if !tlsEnabled {
@@ -129,6 +137,7 @@ func loadSecurity(path string, tlsEnabled bool) (*securityConfig, error) {
 		cfg.Users[name] = user
 	}
 	cfg.jwt = jwtCfg
+	cfg.verifySlots = make(chan struct{}, 16)
 	return &cfg, nil
 }
 
@@ -170,11 +179,17 @@ func (cfg *securityConfig) verifyJWT(token string) (string, securityUser, bool) 
 		return "", securityUser{}, false
 	}
 	now := float64(time.Now().Unix())
-	if exp, ok := claims["exp"].(float64); ok && now >= exp {
-		return "", securityUser{}, false
+	if rawExp, exists := claims["exp"]; exists {
+		exp, ok := rawExp.(float64)
+		if !ok || now >= exp {
+			return "", securityUser{}, false
+		}
 	}
-	if nbf, ok := claims["nbf"].(float64); ok && now < nbf {
-		return "", securityUser{}, false
+	if rawNbf, exists := claims["nbf"]; exists {
+		nbf, ok := rawNbf.(float64)
+		if !ok || now < nbf {
+			return "", securityUser{}, false
+		}
 	}
 	if cfg.jwt.issuer != "" {
 		if iss, _ := claims["iss"].(string); iss != cfg.jwt.issuer {
@@ -237,12 +252,30 @@ func (cfg *securityConfig) authenticate(r *http.Request) (string, securityUser, 
 	if !ok {
 		return "", securityUser{}, false
 	}
-	user, exists := cfg.Users[name]
-	if !exists {
-		user.salt = make([]byte, 16)
-		user.key = make([]byte, 32)
+	if cfg.verifySlots != nil {
+		cfg.verifySlots <- struct{}{}
+		defer func() { <-cfg.verifySlots }()
 	}
-	key, err := pbkdf2.Key(sha256.New, password, user.salt, passwordRounds, 32)
+	user, exists := cfg.Users[name]
+	rounds := passwordRounds
+	if !exists {
+		if dynUser, dynOK := httpapi.LookupDynamicUser(name); dynOK {
+			user = securityUser{
+				salt:         dynUser.Salt,
+				key:          dynUser.Key,
+				Roles:        dynUser.Roles,
+				BackendRoles: dynUser.BackendRoles,
+				Attributes:   dynUser.Attributes,
+				Tenants:      map[string]bool{},
+			}
+			rounds = dynUser.Rounds
+			exists = true
+		} else {
+			user.salt = make([]byte, 16)
+			user.key = make([]byte, 32)
+		}
+	}
+	key, err := pbkdf2.Key(sha256.New, password, user.salt, rounds, 32)
 	return name, user, err == nil && subtle.ConstantTimeCompare(key, user.key) == 1 && exists
 }
 
@@ -335,7 +368,13 @@ func (cfg *securityConfig) allowed(user securityUser, action, index string) bool
 		if name == "all_access" {
 			return true
 		}
-		role := cfg.Roles[name]
+		role, ok := cfg.Roles[name]
+		if !ok {
+			if httpapi.DynamicRoleAllowed(name, action, index) {
+				return true
+			}
+			continue
+		}
 		if role.ClusterMonitor && strings.HasPrefix(action, "cluster:monitor/") {
 			return true
 		}
@@ -417,6 +456,32 @@ func (cfg *securityConfig) wrap(next http.Handler) http.Handler {
 			})
 			return
 		}
+		if r.URL.Path == "/_plugins/_security/api/account" && r.Method == http.MethodGet {
+			roles := append([]string{}, user.Roles...)
+			backend := append([]string{}, user.BackendRoles...)
+			attrNames := make([]string, 0, len(user.Attributes))
+			for k := range user.Attributes {
+				attrNames = append(attrNames, k)
+			}
+			slices.Sort(attrNames)
+			tenants := map[string]bool{}
+			for k, v := range user.Tenants {
+				tenants[k] = v
+			}
+			writeSecurityJSON(w, 200, map[string]any{
+				"user_name":                 name,
+				"is_reserved":               false,
+				"is_hidden":                 false,
+				"is_internal_user":          true,
+				"user_requested_tenant":     requestedTenantVal,
+				"backend_roles":             backend,
+				"custom_attribute_names":    attrNames,
+				"tenants":                   tenants,
+				"roles":                     roles,
+				"opendistro_security_roles": roles,
+			})
+			return
+		}
 		action, index := securityAction(r.Method, r.URL.Path)
 		if !cfg.allowed(user, action, index) {
 			if action == "" {
@@ -429,7 +494,7 @@ func (cfg *securityConfig) wrap(next http.Handler) http.Handler {
 			return
 		}
 		r.Header.Del("Authorization")
-		if index == "" && strings.HasPrefix(action, "indices:data/") && !slices.Contains(user.Roles, "all_access") {
+		if strings.HasPrefix(action, "indices:data/") && !slices.Contains(user.Roles, "all_access") {
 			r = httpapi.WithIndexAccess(r, description, func(action, index string) bool {
 				return cfg.allowed(user, action, index)
 			})

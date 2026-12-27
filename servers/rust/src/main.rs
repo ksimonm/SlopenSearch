@@ -99,8 +99,15 @@ async fn run() {
     };
     let (host, port) = parse_host_port();
     let addr = format!("{}:{}", host, port);
-    let store: http::Shared = Arc::new(RwLock::new(storage::open()));
-    let cluster_mgr = cluster::init(cluster::Config::from_env(&addr));
+    let cluster_cfg = cluster::Config::from_env(&addr);
+    if security.is_some() && !cluster_cfg.transport_addr.is_empty() && cluster_cfg.transport_token.is_empty() {
+        eprintln!("slopensearch (rust): SLOP_TRANSPORT_TOKEN is required when transport.port is enabled with authentication");
+        std::process::exit(1);
+    }
+    let opened = storage::open();
+    http::security::sync_dynamic_rbac(&opened);
+    let store: http::Shared = Arc::new(RwLock::new(opened));
+    let cluster_mgr = cluster::init(cluster_cfg);
     if let Err(err) = cluster_mgr.start(store.clone()).await {
         eprintln!("slopensearch (rust): {err}");
         std::process::exit(1);

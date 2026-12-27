@@ -245,8 +245,9 @@ pub fn handle_data_stream(store: &mut Store, req: &Req, spec: &str) -> Response 
                     continue;
                 }
                 if let Some(ds) = store.data_streams.get(n) {
-                    for bn in &ds.backing_indices {
-                        store.indices.remove(bn);
+                    let backing = ds.backing_indices.clone();
+                    for bn in &backing {
+                        store.remove_index(bn);
                     }
                     store.data_streams.remove(n);
                     deleted = true;
@@ -258,7 +259,7 @@ pub fn handle_data_stream(store: &mut Store, req: &Req, spec: &str) -> Response 
                             let ds = store.data_streams.get(&ds_name).unwrap();
                             let backing = ds.backing_indices.clone();
                             for bn in backing {
-                                store.indices.remove(&bn);
+                                store.remove_index(&bn);
                             }
                             store.data_streams.remove(&ds_name);
                             deleted = true;

@@ -358,6 +358,7 @@ pub fn create_index_internal(
         inverted: Default::default(),
         knn_index: Default::default(),
         segments: Default::default(),
+        flushing: Vec::new(),
         memtable_bytes: 0,
         doc_ignored: std::collections::HashMap::new().into(),
         versions: std::collections::HashMap::new().into(),
@@ -456,7 +457,7 @@ pub fn delete_indices(store: &mut Store, req: &Req, spec: &str) -> Response {
         }
     }
     for name in &names {
-        store.indices.remove(name);
+        store.remove_index(name);
     }
     store.bump_state();
     json_response(200, json!({"acknowledged": true}))

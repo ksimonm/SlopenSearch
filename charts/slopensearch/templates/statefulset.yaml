@@ -18,10 +18,18 @@ spec:
         app.kubernetes.io/name: slopensearch
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: slopensearch
           image: "{{ .Values.image.repository }}:{{ default (printf "v%s-%s" .Chart.AppVersion .Values.engine) .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
@@ -45,13 +53,24 @@ spec:
             - name: SLOP_TRANSLOG_DURABILITY
               value: {{ .Values.translogDurability | quote }}
             {{- if gt (int .Values.replicaCount) 1 }}
+            - name: SLOP_TRANSPORT_HOST
+              value: "0.0.0.0"
+            - name: SLOP_TRANSPORT_PUBLISH_HOST
+              value: "$(SLOP_NODE_NAME).{{ .Release.Name }}-slopensearch-headless"
             - name: SLOP_TRANSPORT_PORT
               value: {{ .Values.service.transportPort | quote }}
             - name: SLOP_TRANSPORT_TOKEN
+              {{- if .Values.existingSecret }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | quote }}
+                  key: {{ .Values.existingSecretKey | default "transport-token" | quote }}
+              {{- else }}
               value: {{ .Values.transportToken | quote }}
+              {{- end }}
             - name: SLOP_SEED_HOSTS
               value: "{{ range $i := until (int .Values.replicaCount) }}{{ if $i }},{{ end }}{{ $.Release.Name }}-slopensearch-{{ $i }}.{{ $.Release.Name }}-slopensearch-headless:{{ $.Values.service.transportPort }}{{ end }}"
-            - name: SLOP_INITIAL_MANAGER_NODES
+            - name: SLOP_INITIAL_CLUSTER_MANAGER_NODES
               value: "{{ range $i := until (int .Values.replicaCount) }}{{ if $i }},{{ end }}{{ $.Release.Name }}-slopensearch-{{ $i }}{{ end }}"
             {{- end }}
           readinessProbe:

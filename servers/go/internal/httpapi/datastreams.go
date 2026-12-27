@@ -255,7 +255,7 @@ func (s *Server) handleDataStream(w http.ResponseWriter, r *http.Request, spec s
 			}
 			if ds := s.resolveDataStream(n); ds != nil {
 				for _, bn := range ds.BackingIndices {
-					delete(s.Indices, bn)
+					s.removeIndexLocked(bn)
 				}
 				delete(s.DataStreams, n)
 				deleted = true
@@ -266,7 +266,7 @@ func (s *Server) handleDataStream(w http.ResponseWriter, r *http.Request, spec s
 					if wildcard.Match(n, dsName) {
 						ds := s.DataStreams[dsName]
 						for _, bn := range ds.BackingIndices {
-							delete(s.Indices, bn)
+							s.removeIndexLocked(bn)
 						}
 						delete(s.DataStreams, dsName)
 						deleted = true

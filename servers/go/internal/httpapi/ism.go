@@ -547,7 +547,7 @@ func (s *Server) ismExecute(w http.ResponseWriter) {
 						idx.Closed = false
 						actionsRun = append(actionsRun, fmt.Sprintf("%s:open", name))
 					case "delete":
-						delete(s.Indices, name)
+						s.removeIndexLocked(name)
 						delete(s.IsmManaged, name)
 						deleted = true
 						actionsRun = append(actionsRun, fmt.Sprintf("%s:delete", name))

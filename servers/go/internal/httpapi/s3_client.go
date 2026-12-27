@@ -139,7 +139,7 @@ func (c *s3RepoConfig) signAndDo(method, key, rawQuery string, body []byte) (*ht
 		if canonicalURI == "" {
 			canonicalURI = "/"
 		}
-		canonicalQuery := req.URL.Query().Encode()
+		canonicalQuery := strings.ReplaceAll(req.URL.Query().Encode(), "+", "%20")
 		canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
 			req.URL.Host, payloadHash, amzDate)
 		signedHeaders := "host;x-amz-content-sha256;x-amz-date"
@@ -216,35 +216,46 @@ func (c *s3RepoConfig) deleteObject(key string) error {
 }
 
 type s3ListResult struct {
-	Contents []struct {
+	IsTruncated           bool   `xml:"IsTruncated"`
+	NextContinuationToken string `xml:"NextContinuationToken"`
+	Contents              []struct {
 		Key string `xml:"Key"`
 	} `xml:"Contents"`
 }
 
 func (c *s3RepoConfig) listKeys(prefix string) ([]string, error) {
-	q := url.Values{}
-	q.Set("list-type", "2")
-	q.Set("prefix", prefix)
-	resp, err := c.signAndDo(http.MethodGet, "", q.Encode(), nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("s3 LIST returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	var parsed s3ListResult
-	if err := xml.Unmarshal(raw, &parsed); err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(parsed.Contents))
-	for _, item := range parsed.Contents {
-		keys = append(keys, item.Key)
+	var keys []string
+	token := ""
+	for {
+		q := url.Values{}
+		q.Set("list-type", "2")
+		q.Set("prefix", prefix)
+		if token != "" {
+			q.Set("continuation-token", token)
+		}
+		resp, err := c.signAndDo(http.MethodGet, "", q.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("s3 LIST returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		var parsed s3ListResult
+		if err := xml.Unmarshal(raw, &parsed); err != nil {
+			return nil, err
+		}
+		for _, item := range parsed.Contents {
+			keys = append(keys, item.Key)
+		}
+		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+			break
+		}
+		token = parsed.NextContinuationToken
 	}
 	return keys, nil
 }

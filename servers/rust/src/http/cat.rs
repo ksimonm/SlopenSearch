@@ -867,7 +867,7 @@ fn cat_indices(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow
         } else {
             values.insert(
                 "docs.count".into(),
-                json!(idx.docs.len().saturating_add(nested_object_count(idx)).to_string()),
+                json!(idx.live_doc_count().saturating_add(nested_object_count(idx)).to_string()),
             );
             values.insert("docs.deleted".into(), json!("0"));
             values.insert(
@@ -980,7 +980,7 @@ fn cat_count(store: &Store, spec: &str) -> (Vec<CatCol>, Vec<CatRow>, Option<Api
     }
     let mut count = 0usize;
     for idx in &indices {
-        count += idx.docs.len();
+        count += idx.live_doc_count();
     }
     if !spec.is_empty() && !spec.contains('*') && !spec.contains('?') {
         for idx in &indices {

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -759,6 +760,9 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 	if !existing {
 		idx.AppendOrder(id)
 	}
+	if idx.Segments != nil {
+		idx.Segments.KillID(id)
+	}
 	idx.SetDoc(id, body)
 	s.markWalDoc(idx, id)
 	if mapping.KnnDeriveSource(idx, body) {
@@ -817,12 +821,16 @@ func randUint64() uint64 {
 }
 
 func randomID20(s *Server) string {
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-	b := make([]byte, 20)
-	for i := range b {
-		b[i] = alphabet[int(randUint64()%uint64(len(alphabet)))]
+	var raw [15]byte
+	if _, err := crand.Read(raw[:]); err != nil {
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		b := make([]byte, 20)
+		for i := range b {
+			b[i] = alphabet[int(randUint64()%uint64(len(alphabet)))]
+		}
+		return string(b)
 	}
-	return string(b)
+	return base64.RawURLEncoding.EncodeToString(raw[:])
 }
 
 func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id string) {
@@ -867,6 +875,10 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 			apiErr.Fields = map[string]any{"index": name, "resource.type": "index_expression", "resource.id": name, "index_uuid": "_na_"}
 		}
 		writeError(w, apiErr)
+		return
+	}
+	if access := scopedIndexAccess(r); access != nil && !access.allowed(documentReadAction, idx.Name) {
+		writeError(w, access.denied(documentReadAction))
 		return
 	}
 	if idx.Closed {
@@ -1014,6 +1026,10 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, apiErr)
 		return
 	}
+	if access := scopedIndexAccess(r); access != nil && !access.allowed(documentReadAction, idx.Name) {
+		writeError(w, access.denied(documentReadAction))
+		return
+	}
 	if idx.Closed {
 		writeError(w, errIndexClosed(idx))
 		return
@@ -1125,11 +1141,14 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, verr)
 		return
 	}
-	_, exists := idx.Docs[id]
+	exists := idx.HasLiveDoc(id)
 	if exists && !idx.RoutingMatches(id, routing) {
 		exists = false
 	}
 	if exists {
+		if idx.Segments != nil {
+			idx.Segments.KillID(id)
+		}
 		idx.NoteWrite(id)
 		if rv == "true" {
 			defer idx.Refresh()

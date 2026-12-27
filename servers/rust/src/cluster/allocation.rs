@@ -722,10 +722,10 @@ pub fn select_shard_copies(
     started.sort_by(|a, b| a.node_id.cmp(&b.node_id));
 
     let pref = preference.trim();
-    if pref.is_empty() || pref.starts_with("_shards:") {
+    if pref.is_empty() {
         return Ok(started);
     }
-    // Strip leading `_shards:...|` if chained.
+    // Strip leading `_shards:...|` if chained; bare `_shards:...` has no copy filter.
     let pref = if pref.starts_with("_shards:") {
         if let Some((_, rest)) = pref.split_once('|') {
             rest.trim()
@@ -1017,5 +1017,56 @@ mod tests {
             }
         }
         assert_eq!((started, unassigned), (2, 1));
+    }
+
+    #[test]
+    fn select_shard_copies_handles_chained_shards_preference() {
+        let snap = test_snapshot(vec![
+            test_node("n1", "node-1", "dc1"),
+            test_node("n2", "node-2", "dc2"),
+        ]);
+        let copies = vec![
+            ShardCopy {
+                index: "idx".into(),
+                shard: 0,
+                primary: true,
+                state: "STARTED".into(),
+                node_id: "n1".into(),
+                node_name: "node-1".into(),
+                relocating_node_id: String::new(),
+                unassigned_reason: String::new(),
+                unassigned_details: String::new(),
+            },
+            ShardCopy {
+                index: "idx".into(),
+                shard: 0,
+                primary: false,
+                state: "STARTED".into(),
+                node_id: "n2".into(),
+                node_name: "node-2".into(),
+                relocating_node_id: String::new(),
+                unassigned_reason: String::new(),
+                unassigned_details: String::new(),
+            },
+        ];
+        let prim = select_shard_copies(&snap, &copies, "_shards:0|_primary").unwrap();
+        assert_eq!(prim.len(), 1);
+        assert!(prim[0].primary);
+        let rep = select_shard_copies(&snap, &copies, "_shards:0|_replica").unwrap();
+        assert_eq!(rep.len(), 1);
+        assert!(!rep[0].primary);
+        let both = select_shard_copies(&snap, &copies, "_shards:0").unwrap();
+        assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn node_passes_filters_enforces_require_include_exclude() {
+        let n_hot = test_node("n1", "hot-1", "hot");
+        let n_cold = test_node("n2", "cold-1", "cold");
+        let mut flat = HashMap::new();
+        flat.insert("index.routing.allocation.require.zone".into(), "hot".into());
+        let cfg = parse_allocation_filter(&flat, "all");
+        assert!(node_passes_filters(&n_hot, &cfg).is_ok());
+        assert!(node_passes_filters(&n_cold, &cfg).is_err());
     }
 }

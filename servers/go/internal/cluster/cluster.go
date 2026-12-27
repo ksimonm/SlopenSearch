@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"slopensearch/internal/model"
@@ -189,17 +190,18 @@ func SelectNodes(nodes []NodeInfo, localID, managerID, selector string) []NodeIn
 
 // Config configures a node's cluster membership and transport.
 type Config struct {
-	DataDir             string
-	InMemory            bool
-	ClusterName         string
-	NodeName            string
-	Roles               []string
-	Attrs               map[string]string
-	HTTPAddr            string
-	TransportAddr       string
-	TransportToken      string
-	SeedHosts           []string
-	InitialManagerNodes []string
+	DataDir              string
+	InMemory             bool
+	ClusterName          string
+	NodeName             string
+	Roles                []string
+	Attrs                map[string]string
+	HTTPAddr             string
+	TransportAddr        string
+	TransportPublishAddr string
+	TransportToken       string
+	SeedHosts            []string
+	InitialManagerNodes  []string
 }
 
 // ConfigFromEnv loads cluster settings from environment variables.
@@ -235,9 +237,30 @@ func ConfigFromEnv(httpAddr, dataDir string, inMemory bool) Config {
 	if transportHost == "" {
 		transportHost = "127.0.0.1"
 	}
+	transportPublishHost := strings.TrimSpace(os.Getenv("SLOP_TRANSPORT_PUBLISH_HOST"))
 	transportAddr := ""
+	transportPublishAddr := ""
 	if transportPort != "" {
 		transportAddr = net.JoinHostPort(transportHost, transportPort)
+		if transportPublishHost != "" {
+			if strings.Contains(transportPublishHost, ":") && !strings.HasPrefix(transportPublishHost, "[") {
+				transportPublishAddr = transportPublishHost
+			} else {
+				transportPublishAddr = net.JoinHostPort(transportPublishHost, transportPort)
+			}
+		} else {
+			transportPublishAddr = transportAddr
+		}
+	}
+	effectiveHTTPAddr := httpAddr
+	if transportPublishHost != "" {
+		if h, p, err := net.SplitHostPort(httpAddr); err == nil && (h == "0.0.0.0" || h == "::" || h == "") {
+			pubHostOnly := transportPublishHost
+			if ph, _, err := net.SplitHostPort(transportPublishHost); err == nil {
+				pubHostOnly = ph
+			}
+			effectiveHTTPAddr = net.JoinHostPort(pubHostOnly, p)
+		}
 	}
 	var seeds []string
 	if raw := strings.TrimSpace(os.Getenv("SLOP_SEED_HOSTS")); raw != "" {
@@ -264,8 +287,9 @@ func ConfigFromEnv(httpAddr, dataDir string, inMemory bool) Config {
 		NodeName:            nodeName,
 		Roles:               roles,
 		Attrs:               attrs,
-		HTTPAddr:            httpAddr,
-		TransportAddr:       transportAddr,
+		HTTPAddr:             effectiveHTTPAddr,
+		TransportAddr:        transportAddr,
+		TransportPublishAddr: transportPublishAddr,
 		TransportToken:      os.Getenv("SLOP_TRANSPORT_TOKEN"),
 		SeedHosts:           seeds,
 		InitialManagerNodes: initial,
@@ -368,13 +392,17 @@ func New(cfg Config) (*Manager, error) {
 	if !multi && meta.Term == 0 {
 		meta.Term = 1
 	}
+	pubTransport := cfg.TransportPublishAddr
+	if pubTransport == "" {
+		pubTransport = cfg.TransportAddr
+	}
 	local := NodeInfo{
 		ID:            meta.NodeID,
 		Name:          cfg.NodeName,
 		Roles:         append([]string{}, cfg.Roles...),
 		Attrs:         mapsClone(cfg.Attrs),
 		HTTPAddr:      cfg.HTTPAddr,
-		TransportAddr: cfg.TransportAddr,
+		TransportAddr: pubTransport,
 		ClusterName:   cfg.ClusterName,
 	}
 	delayMs := envInt64("SLOP_CROSS_DC_DELAY_MS", 0)
@@ -625,6 +653,7 @@ type voteReq struct {
 	CandidateID   string `json:"candidate_id"`
 	CandidateName string `json:"candidate_name"`
 	ClusterName   string `json:"cluster_name"`
+	OpSeq         int64  `json:"op_seq"`
 }
 
 type voteResp struct {
@@ -653,7 +682,7 @@ func (m *Manager) handleVote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	granted := false
-	if req.Term == m.term && (m.votedFor == "" || m.votedFor == req.CandidateID) {
+	if req.Term == m.term && req.OpSeq >= m.opSeq && (m.votedFor == "" || m.votedFor == req.CandidateID) {
 		m.votedFor = req.CandidateID
 		m.lastLeaderPing = time.Now()
 		granted = true
@@ -1126,30 +1155,40 @@ func (m *Manager) runElection() {
 		CandidateID:   m.local.ID,
 		CandidateName: m.local.Name,
 		ClusterName:   m.cfg.ClusterName,
+		OpSeq:         m.opSeq,
 	}
 	needed := m.quorumNeededLocked()
 	m.mu.Unlock()
 
-	votes := 1 // self
+	var votes atomic.Int64
+	votes.Store(1) // self
+	var higherTerm atomic.Bool
+	var wg sync.WaitGroup
 	for _, p := range targets {
-		var resp voteResp
-		if m.doRPC(http.MethodPost, p.TransportAddr, "/_transport/vote", req, &resp) {
-			if resp.Term > term {
-				m.mu.Lock()
-				if resp.Term > m.term {
-					m.term = resp.Term
-					m.votedFor = ""
-					_ = m.saveMetaLocked()
+		wg.Add(1)
+		go func(addr string) {
+			defer wg.Done()
+			var resp voteResp
+			if m.doRPC(http.MethodPost, addr, "/_transport/vote", req, &resp) {
+				if resp.Term > term {
+					m.mu.Lock()
+					if resp.Term > m.term {
+						m.term = resp.Term
+						m.votedFor = ""
+						_ = m.saveMetaLocked()
+					}
+					m.mu.Unlock()
+					higherTerm.Store(true)
+					return
 				}
-				m.mu.Unlock()
-				return
+				if resp.VoteGranted {
+					votes.Add(1)
+				}
 			}
-			if resp.VoteGranted {
-				votes++
-			}
-		}
+		}(p.TransportAddr)
 	}
-	if votes < needed {
+	wg.Wait()
+	if higherTerm.Load() || int(votes.Load()) < needed {
 		return
 	}
 	m.mu.Lock()
@@ -1355,20 +1394,44 @@ func (m *Manager) execLocal(f forwardedReq) forwardedResp {
 	}
 }
 
-func (m *Manager) handleOpLog(w http.ResponseWriter, r *http.Request) {
-	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-	m.mu.Lock()
+func (m *Manager) opLogSliceOrGapLocked(since int64) ([]replicatedOp, int64, int64, bool) {
+	if since < m.opSeq {
+		oldest := m.opSeq + 1
+		if len(m.opLog) > 0 {
+			oldest = m.opLog[0].Seq
+		}
+		if since+1 < oldest {
+			return nil, oldest, m.opSeq, true
+		}
+	}
 	var out []replicatedOp
 	for _, op := range m.opLog {
 		if op.Seq > since {
 			out = append(out, op)
 		}
 	}
-	m.mu.Unlock()
 	if out == nil {
 		out = []replicatedOp{}
 	}
+	return out, 0, m.opSeq, false
+}
+
+func (m *Manager) handleOpLog(w http.ResponseWriter, r *http.Request) {
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	m.mu.Lock()
+	out, oldest, leaderSeq, gap := m.opLogSliceOrGapLocked(since)
+	m.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	if gap {
+		w.WriteHeader(http.StatusGone)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":           "oplog_gap",
+			"since":           since,
+			"oldest_retained": oldest,
+			"leader_op_seq":   leaderSeq,
+		})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(out)
 }
 
@@ -1389,7 +1452,21 @@ func (m *Manager) catchUpOpLog(leaderAddr string) {
 	for _, op := range ops {
 		req := op.Req
 		req.Seq = op.Seq
-		m.applyReplicatedOp(req)
+		resp := m.applyReplicatedOp(req)
+		if resp.Status >= 500 {
+			break
+		}
+	}
+}
+
+func (m *Manager) recordAppliedSeqLocked(seq int64) {
+	if seq <= m.baseOpSeq {
+		return
+	}
+	m.appliedSeqs[seq] = true
+	for m.appliedSeqs[m.baseOpSeq+1] {
+		delete(m.appliedSeqs, m.baseOpSeq+1)
+		m.baseOpSeq++
 	}
 }
 
@@ -1405,9 +1482,9 @@ func (m *Manager) applyReplicatedOp(f forwardedReq) forwardedResp {
 		}
 	}
 	resp := m.execLocal(f)
-	if f.Seq > 0 {
+	if f.Seq > 0 && resp.Status < 500 {
 		m.mu.Lock()
-		m.appliedSeqs[f.Seq] = true
+		m.recordAppliedSeqLocked(f.Seq)
 		if f.Seq > m.opSeq {
 			m.opSeq = f.Seq
 		}
@@ -1485,7 +1562,7 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 		m.mu.Lock()
 		m.opSeq++
 		f.Seq = m.opSeq
-		m.appliedSeqs[f.Seq] = true
+		m.recordAppliedSeqLocked(f.Seq)
 		m.appendOpLogLocked(replicatedOp{Seq: f.Seq, Req: f})
 		_ = m.saveMetaLocked()
 		m.mu.Unlock()

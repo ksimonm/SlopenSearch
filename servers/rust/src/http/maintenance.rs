@@ -72,6 +72,9 @@ pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Res
                 crate::model::visibility::refresh(idx);
                 if let Some(ref root) = seg_root {
                     if !idx.segments.is_empty() && !idx.docs.is_empty() {
+                        let _mguard = crate::model::segments::SEG_MERGE_MU
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if crate::search::seg_search::flush_memtable(idx, root).unwrap_or(false) {
                             flushed_any = true;
                         }
@@ -81,6 +84,9 @@ pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Res
             "flush" => {
                 if let Some(ref root) = seg_root {
                     if !idx.docs.is_empty() && idx.pending.is_empty() {
+                        let _mguard = crate::model::segments::SEG_MERGE_MU
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if crate::search::seg_search::flush_memtable(idx, root).unwrap_or(false) {
                             flushed_any = true;
                         }
@@ -201,7 +207,7 @@ pub(crate) fn index_metrics(idx: &crate::model::Index, requested: Option<&Vec<St
         let mut m = empty_metric(name);
         match *name {
             "docs" => {
-                m["count"] = json!(idx.docs.len());
+                m["count"] = json!(idx.live_doc_count());
                 m["deleted"] = json!(idx.delete_total);
             }
             "store" => {
@@ -212,7 +218,8 @@ pub(crate) fn index_metrics(idx: &crate::model::Index, requested: Option<&Vec<St
                 m["delete_total"] = json!(idx.delete_total);
             }
             "segments" => {
-                m["count"] = json!(1);
+                let seg_count = idx.segments.segments.len() + if idx.docs.is_empty() && !idx.segments.is_empty() { 0 } else { 1 };
+                m["count"] = json!(seg_count.max(1));
                 m["memory_in_bytes"] = json!(0);
             }
             _ => {}
@@ -434,24 +441,63 @@ pub fn handle_segments_api(store: &mut Store, req: &Req, spec: &str) -> Response
         shards += idx.num_shards();
         let mut shard_map = Map::new();
         for i in 0..idx.num_shards() {
-            let num_docs = if i == 0 { idx.docs.len() } else { 0 };
-            let segments = json!({
-                "_0": {
-                    "generation": 0,
-                    "num_docs": num_docs,
-                    "deleted_docs": 0,
-                    "size_in_bytes": idx.store_bytes() / (idx.num_shards() + 1),
-                    "committed": true,
-                    "search": true,
-                    "compound": false,
-                    "version": "8.11.1",
+            let mut seg_map = Map::new();
+            if i == 0 && !idx.segments.is_empty() {
+                for (si, seg) in idx.segments.segments.iter().enumerate() {
+                    let live = seg.live_count() as usize;
+                    let deleted = (seg.num_docs() as usize).saturating_sub(live);
+                    let visible = si < idx.segments.visible_len;
+                    seg_map.insert(
+                        format!("_{}", seg.header.id),
+                        json!({
+                            "generation": seg.header.id,
+                            "num_docs": live,
+                            "deleted_docs": deleted,
+                            "size_in_bytes": seg.disk_bytes(),
+                            "committed": true,
+                            "search": visible,
+                            "compound": false,
+                            "version": crate::model::LUCENE_VERSION,
+                        }),
+                    );
                 }
-            });
+                if !idx.docs.is_empty() {
+                    seg_map.insert(
+                        "_mem".to_string(),
+                        json!({
+                            "generation": idx.segments.next_seg_id,
+                            "num_docs": idx.docs.len(),
+                            "deleted_docs": 0,
+                            "size_in_bytes": idx.docs.len() * 64,
+                            "committed": false,
+                            "search": idx.pending.len() < idx.docs.len(),
+                            "compound": false,
+                            "version": crate::model::LUCENE_VERSION,
+                        }),
+                    );
+                }
+            } else {
+                let num_docs = if i == 0 { idx.live_doc_count() } else { 0 };
+                seg_map.insert(
+                    "_0".to_string(),
+                    json!({
+                        "generation": 0,
+                        "num_docs": num_docs,
+                        "deleted_docs": 0,
+                        "size_in_bytes": idx.store_bytes() / (idx.num_shards() + 1),
+                        "committed": true,
+                        "search": true,
+                        "compound": false,
+                        "version": crate::model::LUCENE_VERSION,
+                    }),
+                );
+            }
+            let n_segs = seg_map.len();
             let entry = json!({
                 "routing": {"state": "STARTED", "primary": true, "node": NODE_ID},
-                "num_committed_segments": 1,
-                "num_search_segments": 1,
-                "segments": segments,
+                "num_committed_segments": n_segs,
+                "num_search_segments": n_segs,
+                "segments": Value::Object(seg_map),
             });
             shard_map.insert(i.to_string(), json!([entry]));
         }

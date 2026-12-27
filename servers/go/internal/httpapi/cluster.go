@@ -211,23 +211,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 		writeError(w, err)
 		return
 	}
-	if ensureNodeWeighedIn {
-		if !isLocal {
-			writeError(w, &apierr.Error{
-				Type:   "action_request_validation_exception",
-				Status: 400,
-				Reason: "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
-			})
-			return
-		}
-		if s.isLocalNodeWeighedAway() {
-			writeError(w, &apierr.Error{
-				Type:   "node_weighed_away_exception",
-				Status: 421,
-				Reason: "local node is weighed away",
-			})
-			return
-		}
+	if ensureNodeWeighedIn && !isLocal {
+		writeError(w, &apierr.Error{
+			Type:   "action_request_validation_exception",
+			Status: 400,
+			Reason: "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
+		})
+		return
 	}
 	nodeCondition, apiErr := parseHealthNodeCondition(q.Get("wait_for_nodes"))
 	if apiErr != nil {
@@ -235,9 +225,44 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 		return
 	}
 
+	// Wait for cluster manager discovery and wait_for_nodes BEFORE acquiring any
+	// store/index lock so health waits never stall writers or node-join callbacks.
+	snap := s.clusterSnapshot()
+	if snap.MultiNode {
+		if (!isLocal && snap.ManagerID == "") || !nodeCondition.satisfied(len(snap.Nodes)) {
+			deadline := time.Now().Add(waitDuration)
+			for time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+				snap = s.clusterSnapshot()
+				if (isLocal || snap.ManagerID != "") && nodeCondition.satisfied(len(snap.Nodes)) {
+					break
+				}
+			}
+		}
+		if !isLocal && snap.ManagerID == "" {
+			writeJSON(w, 503, map[string]any{
+				"error": map[string]any{
+					"root_cause": []any{map[string]any{"type": "cluster_manager_not_discovered_exception", "reason": nil}},
+					"type":       "cluster_manager_not_discovered_exception",
+					"reason":     nil,
+				},
+				"status": 503,
+			})
+			return
+		}
+	}
+
 	level := q.Get("level")
 	includeIndices := level == "indices" || level == "shards"
 	defer s.lockAllIndicesRead()()
+	if ensureNodeWeighedIn && s.isLocalNodeWeighedAway() {
+		writeError(w, &apierr.Error{
+			Type:   "node_weighed_away_exception",
+			Status: 421,
+			Reason: "local node is weighed away",
+		})
+		return
+	}
 	// Health waits for named indices to exist, while unmatched wildcards
 	// contribute no indices regardless of the request's availability flags.
 	options.ignoreUnavailable = false
@@ -278,32 +303,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 			}
 		}
 	}
-	snap := s.clusterSnapshot()
-	if snap.MultiNode {
-		if (!isLocal && snap.ManagerID == "") || !nodeCondition.satisfied(len(snap.Nodes)) {
-			deadline := time.Now().Add(waitDuration)
-			for time.Now().Before(deadline) {
-				time.Sleep(100 * time.Millisecond)
-				snap = s.clusterSnapshot()
-				if (isLocal || snap.ManagerID != "") && nodeCondition.satisfied(len(snap.Nodes)) {
-					break
-				}
-			}
-		}
-		if !isLocal && snap.ManagerID == "" {
-			writeJSON(w, 503, map[string]any{
-				"error": map[string]any{
-					"root_cause": []any{map[string]any{"type": "cluster_manager_not_discovered_exception", "reason": nil}},
-					"type":       "cluster_manager_not_discovered_exception",
-					"reason":     nil,
-				},
-				"status": 503,
-			})
-			return
-		}
-		if isLocal && snap.ManagerID == "" {
-			status = "red"
-		}
+	if snap.MultiNode && isLocal && snap.ManagerID == "" {
+		status = "red"
 	}
 	timedOut = timedOut || !nodeCondition.satisfied(len(snap.Nodes))
 
@@ -808,31 +809,49 @@ func (s *Server) handleClusterStats(w http.ResponseWriter, r *http.Request, node
 		writeError(w, err)
 		return
 	}
-	defer s.lockAllIndicesRead()()
-	defer s.lockAllIndicesRead()()
+	// Take exclusive lock once because mapping.EnsureFieldTypes may populate idx.FieldTypes.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := s.clusterSnapshot()
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	open := 0
 	fieldTypes := map[string][2]int{}
 	docCount := 0
+	var storeBytes int64
+	segCount := 0
+	totalPrimaries := 0
+	totalShards := 0
+	status := "green"
 	var createdAt int64 = nowMillis()
 	for _, idx := range indices {
 		if idx.Closed {
 			continue
 		}
 		open++
-		docCount += len(idx.Docs)
+		docCount += idx.LiveDocCount()
+		storeBytes += idx.StoreBytes()
+		if idx.Segments != nil {
+			segCount += idx.Segments.Len()
+		}
+		if len(idx.Docs) > 0 {
+			segCount++
+		}
 		mapping.EnsureFieldTypes(idx)
 		for _, ft := range idx.FieldTypes {
 			entry := fieldTypes[ft]
 			entry[0]++
 			fieldTypes[ft] = entry
 		}
-		for _, v := range idx.Mappings {
-			_ = v
-		}
+		h := s.computeIndexHealthAlloc(idx)
+		status = worstStatus(status, h.Status)
+		totalPrimaries += h.ActivePrimary
+		totalShards += h.Active
 		if idx.CreationDate > 0 && idx.CreationDate < createdAt {
 			createdAt = idx.CreationDate
 		}
+	}
+	if !snap.HasQuorum {
+		status = "red"
 	}
 	var ftList []any
 	for name, counts := range fieldTypes {
@@ -841,36 +860,52 @@ func (s *Server) handleClusterStats(w http.ResponseWriter, r *http.Request, node
 		})
 	}
 	sortAnyByKey(ftList, "name")
-	status := "green"
-	if open == 0 {
-		status = "green"
-	}
 	_ = createdAt
+	nodeTotal := len(snap.Nodes)
+	if nodeTotal < 1 {
+		nodeTotal = 1
+	}
+	dataNodes, mgrNodes, ingestNodes := 0, 0, 0
+	for _, n := range snap.Nodes {
+		if n.HasRole("data") {
+			dataNodes++
+		}
+		if n.HasRole("cluster_manager") {
+			mgrNodes++
+		}
+		if n.HasRole("ingest") {
+			ingestNodes++
+		}
+	}
+	replication := 0.0
+	if totalPrimaries > 0 && totalShards > totalPrimaries {
+		replication = float64(totalShards-totalPrimaries) / float64(totalPrimaries)
+	}
 	body := map[string]any{
-		"_nodes":       map[string]any{"total": 1, "successful": 1, "failed": 0},
-		"cluster_name": model.ClusterName,
-		"cluster_uuid": model.ClusterUUID,
+		"_nodes":       map[string]any{"total": nodeTotal, "successful": nodeTotal, "failed": 0},
+		"cluster_name": snap.ClusterName,
+		"cluster_uuid": snap.ClusterUUID,
 		"timestamp":    nowMillis(),
 		"status":       status,
 		"indices": map[string]any{
 			"count": open,
 			"shards": map[string]any{
-				"total":       open,
-				"primaries":   open,
-				"replication": 0.0,
+				"total":       totalShards,
+				"primaries":   totalPrimaries,
+				"replication": replication,
 				"index":       map[string]any{"shards": map[string]any{"min": open, "max": open, "avg": float64Ptr(open)}},
 			},
 			"docs":        map[string]any{"count": docCount, "deleted": 0},
-			"store":       map[string]any{"size_in_bytes": 0, "reserved_in_bytes": 0},
+			"store":       map[string]any{"size_in_bytes": storeBytes, "reserved_in_bytes": 0},
 			"fielddata":   map[string]any{"memory_size_in_bytes": 0, "evictions": 0},
 			"query_cache": map[string]any{"memory_size_in_bytes": 0, "total_count": 0, "hit_count": 0, "miss_count": 0, "cache_size": 0, "cache_count": 0, "evictions": 0},
 			"completion":  map[string]any{"size_in_bytes": 0},
-			"segments":    map[string]any{"count": open, "memory_in_bytes": 0, "terms_memory_in_bytes": 0, "stored_fields_memory_in_bytes": 0, "term_vectors_memory_in_bytes": 0, "norms_memory_in_bytes": 0, "points_memory_in_bytes": 0, "doc_values_memory_in_bytes": 0, "index_writer_memory_in_bytes": 0, "version_map_memory_in_bytes": 0, "fixed_bit_set_memory_in_bytes": 0},
+			"segments":    map[string]any{"count": segCount, "memory_in_bytes": 0, "terms_memory_in_bytes": 0, "stored_fields_memory_in_bytes": 0, "term_vectors_memory_in_bytes": 0, "norms_memory_in_bytes": 0, "points_memory_in_bytes": 0, "doc_values_memory_in_bytes": 0, "index_writer_memory_in_bytes": 0, "version_map_memory_in_bytes": 0, "fixed_bit_set_memory_in_bytes": 0},
 			"mappings":    map[string]any{"field_types": ftList},
 			"analysis":    map[string]any{"char_filter_types": []any{}, "tokenizer_types": []any{}, "filter_types": []any{}, "analyzer_types": []any{}, "built_in_char_filters": []any{}, "built_in_tokenizers": []any{}, "built_in_filters": []any{}, "built_in_analyzers": []any{}},
 		},
 		"nodes": map[string]any{
-			"count":    map[string]any{"total": 1, "data": 1, "cluster_manager": 1, "ingest": 1},
+			"count":    map[string]any{"total": nodeTotal, "data": dataNodes, "cluster_manager": mgrNodes, "ingest": ingestNodes},
 			"versions": []any{model.NodeVersion},
 			"os":       map[string]any{"available_processors": int64(8), "allocated_processors": int64(8), "names": []any{}, "pretty_names": []any{}, "mem": map[string]any{"total_in_bytes": int64(1)}},
 			"process":  map[string]any{"cpu": map[string]any{"percent": 0}, "open_file_descriptors": map[string]any{"min": 0, "max": 0, "avg": 0.0}},
@@ -1366,7 +1401,7 @@ func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request)
 					map[string]any{
 						"decider":     "same_shard",
 						"decision":    "NO",
-						"explanation": "a copy of this shard is already allocated to this node [[%s][%d], node[%s], [P], s[STARTED]]",
+						"explanation": fmt.Sprintf("a copy of this shard is already allocated to this node [[%s][%d], node[%s], [P], s[STARTED]]", idx.Name, shardNum, model.NodeName),
 					},
 				},
 			},

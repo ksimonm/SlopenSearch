@@ -186,6 +186,7 @@ pub struct Config {
     pub attrs: BTreeMap<String, String>,
     pub http_addr: String,
     pub transport_addr: String,
+    pub transport_publish_addr: String,
     pub transport_token: String,
     pub seed_hosts: Vec<String>,
     pub initial_manager_nodes: Vec<String>,
@@ -244,10 +245,42 @@ impl Config {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let transport_publish_host = std::env::var("SLOP_TRANSPORT_PUBLISH_HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let transport_addr = if transport_port.trim().is_empty() {
             String::new()
         } else {
             format!("{}:{}", transport_host.trim(), transport_port.trim())
+        };
+        let transport_publish_addr = if transport_port.trim().is_empty() {
+            String::new()
+        } else if let Some(ref pub_host) = transport_publish_host {
+            if pub_host.contains(':') && !pub_host.starts_with('[') {
+                pub_host.clone()
+            } else {
+                format!("{}:{}", pub_host, transport_port.trim())
+            }
+        } else {
+            transport_addr.clone()
+        };
+        // When binding HTTP on wildcard 0.0.0.0/[::] alongside an explicit publish host,
+        // advertise the publish host for remote HTTP probes (CCS/CCR) rather than 0.0.0.0.
+        let effective_http_addr = if let Some(ref pub_host) = transport_publish_host {
+            if let Some((_, http_port)) = http_addr.rsplit_once(':') {
+                let h = http_addr.trim();
+                if h.starts_with("0.0.0.0:") || h.starts_with("[::]:") || h.starts_with("::") {
+                    let host_only = pub_host.split(':').next().unwrap_or(pub_host);
+                    format!("{host_only}:{http_port}")
+                } else {
+                    http_addr.to_string()
+                }
+            } else {
+                http_addr.to_string()
+            }
+        } else {
+            http_addr.to_string()
         };
         let seed_hosts = std::env::var("SLOP_SEED_HOSTS")
             .unwrap_or_default()
@@ -267,8 +300,9 @@ impl Config {
             node_name,
             roles,
             attrs,
-            http_addr: http_addr.to_string(),
+            http_addr: effective_http_addr,
             transport_addr,
+            transport_publish_addr,
             transport_token: std::env::var("SLOP_TRANSPORT_TOKEN").unwrap_or_default(),
             seed_hosts,
             initial_manager_nodes,
@@ -289,7 +323,7 @@ struct PersistedMeta {
     op_seq: i64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReplicatedOp {
     seq: i64,
     req: ForwardedReq,
@@ -388,7 +422,11 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
         roles: cfg.roles.clone(),
         attrs: cfg.attrs.clone(),
         http_addr: cfg.http_addr.clone(),
-        transport_addr: cfg.transport_addr.clone(),
+        transport_addr: if cfg.transport_publish_addr.is_empty() {
+            cfg.transport_addr.clone()
+        } else {
+            cfg.transport_publish_addr.clone()
+        },
         cluster_name: cfg.cluster_name.clone(),
     };
     let mut peers = HashMap::new();
@@ -578,11 +616,11 @@ impl ClusterManager {
             .unwrap_or("");
         let a = got.as_bytes();
         let b = self.cfg.transport_token.as_bytes();
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
+        let max_len = a.len().max(b.len());
+        let mut diff = if a.len() == b.len() { 0u8 } else { 1u8 };
+        for i in 0..max_len {
+            let x = a.get(i).copied().unwrap_or(0);
+            let y = b.get(i).copied().unwrap_or(0);
             diff |= x ^ y;
         }
         diff == 0
@@ -656,15 +694,18 @@ impl ClusterManager {
         }
     }
 
-    fn do_rpc<T: for<'de> Deserialize<'de>>(
+    fn do_rpc_raw(
         &self,
         method: &str,
         addr: &str,
         path: &str,
         body: Option<&[u8]>,
-    ) -> Option<T> {
+    ) -> Option<(u16, Vec<u8>)> {
+        if has_http_ctl(addr) || has_http_ctl(method) || has_http_ctl(path) {
+            return None;
+        }
         self.maybe_cross_dc_delay(addr);
-        let sa: SocketAddr = addr.parse().ok()?;
+        let sa = resolve_socket_addr(addr)?;
         let tmo = Duration::from_millis(self.rpc_timeout_ms);
         let mut stream = TcpStream::connect_timeout(&sa, tmo).ok()?;
         let _ = stream.set_read_timeout(Some(tmo));
@@ -689,10 +730,22 @@ impl ClusterManager {
         stream.read_to_end(&mut resp).ok()?;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
         let head = std::str::from_utf8(&resp[..split]).ok()?;
-        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        let status: u16 = head.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+        Some((status, resp[split + 4..].to_vec()))
+    }
+
+    fn do_rpc<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        addr: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Option<T> {
+        let (status, payload) = self.do_rpc_raw(method, addr, path, body)?;
+        if status != 200 {
             return None;
         }
-        serde_json::from_slice(&resp[split + 4..]).ok()
+        serde_json::from_slice(&payload).ok()
     }
 
     fn discover_peers(&self) {
@@ -958,29 +1011,46 @@ impl ClusterManager {
                 candidate_id: g.local.id.clone(),
                 candidate_name: g.local.name.clone(),
                 cluster_name: self.cfg.cluster_name.clone(),
+                op_seq: g.op_seq,
             };
             let needed = self.quorum_needed_locked(&g);
             (term, serde_json::to_vec(&req).unwrap_or_default(), targets, needed)
         };
 
-        let mut votes = 1usize;
-        for p in targets {
-            if let Some(resp) = self.do_rpc::<VoteResp>("POST", &p.transport_addr, "/_transport/vote", Some(&req_bytes)) {
-                if resp.term > term {
-                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if resp.term > g.term {
-                        g.term = resp.term;
-                        g.voted_for.clear();
-                        self.save_meta_locked(&g);
+        let votes = std::sync::atomic::AtomicUsize::new(1);
+        let higher_term = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for p in &targets {
+                let req_bytes = &req_bytes;
+                let votes_ref = &votes;
+                let higher_ref = &higher_term;
+                s.spawn(move || {
+                    if let Some(resp) = self.do_rpc::<VoteResp>(
+                        "POST",
+                        &p.transport_addr,
+                        "/_transport/vote",
+                        Some(req_bytes),
+                    ) {
+                        if resp.term > term {
+                            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if resp.term > g.term {
+                                g.term = resp.term;
+                                g.voted_for.clear();
+                                self.save_meta_locked(&g);
+                            }
+                            higher_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        if resp.vote_granted {
+                            votes_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
-                    return;
-                }
-                if resp.vote_granted {
-                    votes += 1;
-                }
+                });
             }
-        }
-        if votes < needed {
+        });
+        if higher_term.load(std::sync::atomic::Ordering::Relaxed)
+            || votes.load(std::sync::atomic::Ordering::Relaxed) < needed
+        {
             return;
         }
         {
@@ -1151,6 +1221,8 @@ struct VoteReq {
     candidate_id: String,
     candidate_name: String,
     cluster_name: String,
+    #[serde(default)]
+    op_seq: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1208,13 +1280,28 @@ pub fn probe_remote(transport_addr: &str) -> Option<(String, usize)> {
     Some((resp.node.http_addr, nc))
 }
 
+pub fn resolve_socket_addr(addr: &str) -> Option<SocketAddr> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Some(sa);
+    }
+    use std::net::ToSocketAddrs;
+    addr.to_socket_addrs().ok()?.next()
+}
+
+fn has_http_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 pub fn remote_http_request(
     http_addr: &str,
     method: &str,
     path_and_query: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
-    let sa: SocketAddr = http_addr.parse().ok()?;
+    if has_http_ctl(http_addr) || has_http_ctl(method) || has_http_ctl(path_and_query) {
+        return None;
+    }
+    let sa = resolve_socket_addr(http_addr)?;
     let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(800)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -1287,7 +1374,10 @@ async fn handle_vote(
         }
     }
     let mut granted = false;
-    if req.term == g.term && (g.voted_for.is_empty() || g.voted_for == req.candidate_id) {
+    if req.term == g.term
+        && req.op_seq >= g.op_seq
+        && (g.voted_for.is_empty() || g.voted_for == req.candidate_id)
+    {
         g.voted_for = req.candidate_id;
         g.last_leader_ping = Instant::now();
         granted = true;
@@ -1421,7 +1511,7 @@ pub fn is_mutating_request(method: &str, path: &str) -> bool {
     true
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ForwardedReq {
     #[serde(default)]
     seq: i64,
@@ -1459,9 +1549,20 @@ impl ClusterManager {
         if !f.content_type.is_empty() {
             builder = builder.header("content-type", f.content_type.as_str());
         }
-        let req = builder
-            .body(axum::body::Body::from(f.body))
-            .unwrap();
+        let req = match builder.body(axum::body::Body::from(f.body)) {
+            Ok(req) => req,
+            Err(e) => {
+                return ForwardedResp {
+                    status: 400,
+                    content_type: "application/json; charset=UTF-8".into(),
+                    body: format!(
+                        "{{\"error\":{{\"type\":\"illegal_argument_exception\",\"reason\":\"invalid forwarded request: {}\"}},\"status\":400}}",
+                        e.to_string().replace('"', "\\\"")
+                    )
+                    .into_bytes(),
+                };
+            }
+        };
         let resp = crate::http::handle_plain(store, req).await;
         let status = resp.status().as_u16();
         let content_type = resp
@@ -1521,7 +1622,7 @@ impl ClusterManager {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 g.op_seq += 1;
                 f.seq = g.op_seq;
-                g.applied_seqs.insert(f.seq);
+                record_applied_seq_locked(&mut g, f.seq);
                 push_op_log_locked(
                     &mut g,
                     ReplicatedOp {
@@ -1561,18 +1662,36 @@ impl ClusterManager {
         };
         let me = self.clone();
         let path = format!("/_transport/oplog?since={since}");
-        let ops = tokio::task::spawn_blocking(move || {
-            me.do_rpc::<Vec<ReplicatedOp>>("GET", &leader_addr, &path, None)
+        let raw_res = tokio::task::spawn_blocking(move || {
+            me.do_rpc_raw("GET", &leader_addr, &path, None)
         })
         .await
         .ok()
         .flatten();
-        if let Some(ops) = ops {
-            for op in ops {
-                let mut req = op.req;
-                req.seq = op.seq;
-                let _ = self.apply_replicated_op(req).await;
+        match raw_res {
+            Some((410, payload)) => {
+                eprintln!(
+                    "[cluster] WARNING: oplog gap detected while catching up from seq {since}: {}",
+                    String::from_utf8_lossy(&payload)
+                );
             }
+            Some((200, payload)) => {
+                if let Ok(ops) = serde_json::from_slice::<Vec<ReplicatedOp>>(&payload) {
+                    for op in ops {
+                        let mut req = op.req;
+                        req.seq = op.seq;
+                        let resp = self.apply_replicated_op(req).await;
+                        if resp.status >= 500 {
+                            eprintln!(
+                                "[cluster] WARNING: halting oplog catch-up at seq {} due to local HTTP {}",
+                                op.seq, resp.status
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.syncing_op_log = false;
@@ -1592,9 +1711,9 @@ impl ClusterManager {
             }
         }
         let resp = self.exec_local(req.clone()).await;
-        if seq > 0 {
+        if seq > 0 && resp.status < 500 {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.applied_seqs.insert(seq);
+            record_applied_seq_locked(&mut g, seq);
             if seq > g.op_seq {
                 g.op_seq = seq;
             }
@@ -1602,6 +1721,18 @@ impl ClusterManager {
             self.save_meta_locked(&g);
         }
         resp
+    }
+}
+
+/// Records `seq` as applied and advances the contiguous watermark `base_op_seq`
+/// so `applied_seqs` stays O(1) during normal sequential replication.
+fn record_applied_seq_locked(g: &mut Inner, seq: i64) {
+    if seq <= g.base_op_seq {
+        return;
+    }
+    g.applied_seqs.insert(seq);
+    while g.applied_seqs.remove(&(g.base_op_seq + 1)) {
+        g.base_op_seq += 1;
     }
 }
 
@@ -1616,6 +1747,16 @@ fn push_op_log_locked(g: &mut Inner, op: ReplicatedOp) {
             g.op_log_bytes = g.op_log_bytes.saturating_sub(osz);
         }
     }
+}
+
+fn oplog_slice_or_gap(g: &Inner, since: i64) -> Result<Vec<ReplicatedOp>, (i64, i64)> {
+    if since < g.op_seq {
+        let oldest = g.op_log.front().map(|op| op.seq).unwrap_or(g.op_seq + 1);
+        if since + 1 < oldest {
+            return Err((oldest, g.op_seq));
+        }
+    }
+    Ok(g.op_log.iter().filter(|op| op.seq > since).cloned().collect())
 }
 
 async fn handle_oplog(
@@ -1633,11 +1774,23 @@ async fn handle_oplog(
         .find_map(|p| p.strip_prefix("since="))
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let ops: Vec<ReplicatedOp> = {
+    let result = {
         let g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.op_log.iter().filter(|op| op.seq > since).cloned().collect()
+        oplog_slice_or_gap(&g, since)
     };
-    Json(ops).into_response()
+    match result {
+        Ok(ops) => Json(ops).into_response(),
+        Err((oldest_retained, leader_op_seq)) => (
+            StatusCode::GONE,
+            Json(serde_json::json!({
+                "error": "oplog_gap",
+                "since": since,
+                "oldest_retained": oldest_retained,
+                "leader_op_seq": leader_op_seq,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_apply(
@@ -1755,5 +1908,172 @@ mod tests {
         assert!(g.op_log_bytes <= 2 * 1024 * 1024);
         assert_eq!(g.op_log.back().unwrap().seq, 10);
         assert!(g.op_log.front().unwrap().seq > 1);
+    }
+
+    fn make_test_inner() -> Inner {
+        let local = NodeInfo {
+            id: "n1".into(),
+            name: "n1".into(),
+            roles: vec!["cluster_manager".into(), "data".into()],
+            attrs: BTreeMap::new(),
+            http_addr: "127.0.0.1:9200".into(),
+            transport_addr: "127.0.0.1:9300".into(),
+            cluster_name: "c".into(),
+        };
+        Inner {
+            local,
+            cluster_uuid: "u".into(),
+            term: 1,
+            voted_for: String::new(),
+            manager_id: String::new(),
+            has_quorum: true,
+            peers: HashMap::new(),
+            peer_seen: HashMap::new(),
+            last_leader_ping: Instant::now(),
+            election_timeout: Duration::from_millis(500),
+            committed_config: vec![],
+            accepted_config: vec![],
+            voting_exclusions: vec![],
+            op_seq: 0,
+            base_op_seq: 0,
+            applied_seqs: HashSet::new(),
+            op_log: std::collections::VecDeque::new(),
+            op_log_bytes: 0,
+            op_log_max_bytes: 2 * 1024 * 1024,
+            syncing_op_log: false,
+            decom_attr: String::new(),
+            decom_value: String::new(),
+            detached: false,
+        }
+    }
+
+    #[test]
+    fn oplog_slice_or_gap_detects_eviction_and_restart_gap() {
+        let mut g = make_test_inner();
+        // Empty log at seq 0 -> since=0 is up to date.
+        assert!(oplog_slice_or_gap(&g, 0).unwrap().is_empty());
+
+        // Simulated restart with persisted op_seq=5 but empty in-memory oplog.
+        g.op_seq = 5;
+        assert!(oplog_slice_or_gap(&g, 5).unwrap().is_empty());
+        assert_eq!(oplog_slice_or_gap(&g, 2).unwrap_err(), (6, 5));
+
+        // Add contiguous seqs 6..=8.
+        for s in 6..=8 {
+            g.op_seq = s;
+            push_op_log_locked(
+                &mut g,
+                ReplicatedOp {
+                    seq: s,
+                    req: ForwardedReq {
+                        seq: s,
+                        forwarded: false,
+                        method: "PUT".into(),
+                        request_uri: format!("/idx/_doc/{s}"),
+                        content_type: "application/json".into(),
+                        body: b"{}".to_vec(),
+                    },
+                },
+            );
+        }
+        assert_eq!(oplog_slice_or_gap(&g, 5).unwrap().len(), 3);
+        assert_eq!(oplog_slice_or_gap(&g, 7).unwrap().len(), 1);
+        assert_eq!(oplog_slice_or_gap(&g, 4).unwrap_err(), (6, 8));
+    }
+
+    #[test]
+    fn record_applied_seq_advances_contiguous_watermark_and_bounds_set() {
+        let mut g = make_test_inner();
+        for s in 1..=5000i64 {
+            record_applied_seq_locked(&mut g, s);
+        }
+        assert_eq!(g.base_op_seq, 5000);
+        assert!(g.applied_seqs.is_empty());
+
+        // Out-of-order delivery buffers only the gap then drains completely.
+        record_applied_seq_locked(&mut g, 5002);
+        record_applied_seq_locked(&mut g, 5003);
+        assert_eq!(g.base_op_seq, 5000);
+        assert_eq!(g.applied_seqs.len(), 2);
+        record_applied_seq_locked(&mut g, 5001);
+        assert_eq!(g.base_op_seq, 5003);
+        assert!(g.applied_seqs.is_empty());
+    }
+
+    #[test]
+    fn resolve_socket_addr_supports_ip_and_localhost_dns() {
+        assert_eq!(
+            resolve_socket_addr("127.0.0.1:9300").unwrap().port(),
+            9300
+        );
+        let resolved = resolve_socket_addr("localhost:9300").unwrap();
+        assert_eq!(resolved.port(), 9300);
+        assert!(resolved.ip().is_loopback());
+        assert!(resolve_socket_addr("no-port-here").is_none());
+    }
+
+    #[test]
+    fn check_token_constant_time_accepts_exact_and_rejects_mismatched_lengths() {
+        let cfg = Config {
+            data_dir: None,
+            cluster_name: "c".into(),
+            node_name: "n1".into(),
+            roles: vec!["cluster_manager".into()],
+            attrs: BTreeMap::new(),
+            http_addr: "127.0.0.1:9200".into(),
+            transport_addr: "127.0.0.1:9300".into(),
+            transport_publish_addr: "127.0.0.1:9300".into(),
+            transport_token: "secret-token-123".into(),
+            seed_hosts: vec![],
+            initial_manager_nodes: vec![],
+        };
+        let mgr = ClusterManager {
+            cfg,
+            meta_path: None,
+            inner: Mutex::new(make_test_inner()),
+            apply_mu: tokio::sync::Mutex::new(()),
+            store: OnceLock::new(),
+            cross_dc_zone_attr: "zone".into(),
+            cross_dc_delay_ms: 0,
+            cross_dc_jitter_ms: 0,
+            rpc_timeout_ms: 1000,
+            election_base_ms: 250,
+            leader_ping_timeout: Duration::from_secs(2),
+        };
+        let mut h_ok = HeaderMap::new();
+        h_ok.insert("x-slop-transport-token", "secret-token-123".parse().unwrap());
+        assert!(mgr.check_token(&h_ok));
+
+        let mut h_short = HeaderMap::new();
+        h_short.insert("x-slop-transport-token", "secret".parse().unwrap());
+        assert!(!mgr.check_token(&h_short));
+
+        let mut h_long = HeaderMap::new();
+        h_long.insert("x-slop-transport-token", "secret-token-123-extra".parse().unwrap());
+        assert!(!mgr.check_token(&h_long));
+
+        assert!(!mgr.check_token(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn vote_req_deserializes_default_op_seq_and_blocks_crlf() {
+        let v: VoteReq = serde_json::from_str(
+            r#"{"term":2,"candidate_id":"n2","candidate_name":"node-2","cluster_name":"c"}"#,
+        )
+        .unwrap();
+        assert_eq!(v.op_seq, 0);
+        let v2: VoteReq = serde_json::from_str(
+            r#"{"term":3,"candidate_id":"n2","candidate_name":"node-2","cluster_name":"c","op_seq":42}"#,
+        )
+        .unwrap();
+        assert_eq!(v2.op_seq, 42);
+        assert!(has_http_ctl("127.0.0.1:9200\r\nX-Inject: 1"));
+        assert!(!has_http_ctl("slop-0.headless:9300"));
+    }
+
+    #[test]
+    fn remote_http_request_rejects_crlf_injection() {
+        assert!(remote_http_request("127.0.0.1:9200", "GET", "/_search\r\nHost: evil", b"").is_none());
+        assert!(remote_http_request("127.0.0.1:9200\n", "GET", "/", b"").is_none());
     }
 }

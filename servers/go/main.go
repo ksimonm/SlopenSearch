@@ -151,19 +151,28 @@ func main() {
 		logger.Error("failed to open persistence", "dir", cfg.dataDir, "err", err)
 		os.Exit(1)
 	}
-	cm, err := cluster.New(cluster.ConfigFromEnv(addr, cfg.dataDir, cfg.inMemory))
+	cmCfg := cluster.ConfigFromEnv(addr, cfg.dataDir, cfg.inMemory)
+	if security != nil && cmCfg.TransportAddr != "" && strings.TrimSpace(cmCfg.TransportToken) == "" {
+		logger.Error("SLOP_TRANSPORT_TOKEN is required when authentication and cluster transport are both enabled")
+		os.Exit(1)
+	}
+	cm, err := cluster.New(cmCfg)
 	if err != nil {
 		logger.Error("failed to initialize cluster", "err", err)
 		os.Exit(1)
 	}
 	cm.SetLocalHandler(server)
+	// Wire server <-> cluster callbacks before cm.Start() spawns background goroutines.
+	server.SetCluster(cm)
 	if err := cm.Start(); err != nil {
 		logger.Error("failed to start cluster transport", "err", err)
 		os.Exit(1)
 	}
 	defer cm.Stop()
-	server.SetCluster(cm)
 	if cfg.pprofAddr != "" {
+		if !strings.HasPrefix(cfg.pprofAddr, "127.0.0.1:") && !strings.HasPrefix(cfg.pprofAddr, "localhost:") && !strings.HasPrefix(cfg.pprofAddr, "[::1]:") {
+			logger.Warn("pprof server listening on non-loopback address without authentication", "addr", cfg.pprofAddr)
+		}
 		go func() {
 			logger.Info("pprof listening", "addr", cfg.pprofAddr)
 			if err := http.ListenAndServe(cfg.pprofAddr, nil); err != nil {
@@ -171,9 +180,18 @@ func main() {
 			}
 		}()
 	}
+	outerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Never trust internal cluster headers supplied by external HTTP clients.
+		r.Header.Del("X-Slop-Internal")
+		r.Header.Del("X-Slop-Forwarded")
+		if httpapi.HandleExternalCORS(w, r) {
+			return
+		}
+		security.wrap(server).ServeHTTP(w, r)
+	})
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           security.wrap(server),
+		Handler:           outerHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		TLSConfig:         tlsConfig,

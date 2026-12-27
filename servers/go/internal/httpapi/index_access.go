@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
+	"strings"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/model"
@@ -88,6 +91,76 @@ func (s *Server) authorizeWriteTarget(access *indexAccess, name, action string, 
 			return errIndexNotFoundNamed(name)
 		}
 		return access.denied("indices:admin/create")
+	}
+	return nil
+}
+
+// authorizeForwardedWrite checks IndexAccess for mutating requests BEFORE
+// multi-node transport forwarding (which strips user identity via X-Slop-Internal).
+// Caller holds s.mu.RLock().
+func (s *Server) authorizeForwardedWrite(access *indexAccess, r *http.Request) *apierr.Error {
+	if access == nil {
+		return nil
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return nil
+	}
+	if parts[len(parts)-1] == "_bulk" {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		defaultIdx := ""
+		if len(parts) == 2 && !strings.HasPrefix(parts[0], "_") {
+			defaultIdx = parts[0]
+		}
+		lines := bytes.Split(body, []byte("\n"))
+		for i := 0; i < len(lines); i++ {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 {
+				continue
+			}
+			var meta map[string]map[string]any
+			if err := json.Unmarshal(line, &meta); err != nil || len(meta) != 1 {
+				continue
+			}
+			for op, spec := range meta {
+				target := defaultIdx
+				if spec != nil {
+					if idxName, ok := spec["_index"].(string); ok && idxName != "" {
+						target = idxName
+					}
+				}
+				if target != "" {
+					if err := s.authorizeWriteTarget(access, target, bulkDocumentAction(op), true); err != nil {
+						return err
+					}
+				}
+				if op != "delete" {
+					i++ // skip source/payload line
+				}
+			}
+		}
+		return nil
+	}
+	if len(parts) >= 2 && !strings.HasPrefix(parts[0], "_") {
+		target := parts[0]
+		switch parts[1] {
+		case "_doc", "_create":
+			act := documentIndexAction
+			if r.Method == http.MethodDelete {
+				act = documentDeleteAction
+			}
+			return s.authorizeWriteTarget(access, target, act, false)
+		case "_update":
+			return s.authorizeWriteTarget(access, target, documentUpdateAction, false)
+		case "_delete_by_query":
+			return s.authorizeWriteTarget(access, target, "indices:data/write/delete/byquery", false)
+		case "_update_by_query":
+			return s.authorizeWriteTarget(access, target, "indices:data/write/update/byquery", false)
+		}
 	}
 	return nil
 }

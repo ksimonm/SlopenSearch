@@ -271,6 +271,12 @@ pub fn run_search_with_phase(
         .and_then(|n| n.parse::<i64>().ok());
 
     let is_top_hybrid = query.len() == 1 && query.contains_key("hybrid");
+    // Enforce index read blocks before any segment fast path.
+    for n in names {
+        if let Some(e) = shared::read_block_error(&store.indices[n]) {
+            return Err(e);
+        }
+    }
     // Fast disk-backed segment search path when all docs of the single target index
     // live in immutable segments.
     if names.len() == 1
@@ -292,7 +298,7 @@ pub fn run_search_with_phase(
                 _ => Some(10_000usize),
             };
             let source_enabled = req.param("_source").map(|v| v != "false").unwrap_or(true);
-            if let Some(resp) = crate::search::seg_search::try_search_segments(
+            if let Some(mut resp) = crate::search::seg_search::try_search_segments(
                 idx,
                 query,
                 &bodym,
@@ -301,6 +307,13 @@ pub fn run_search_with_phase(
                 tth_cap,
                 source_enabled,
             ) {
+                if req.bool_param("rest_total_hits_as_int") {
+                    if let Some(hits_obj) = resp.get_mut("hits").and_then(Value::as_object_mut) {
+                        if let Some(val) = hits_obj.get("total").and_then(|t| t.get("value")).cloned() {
+                            hits_obj.insert("total".into(), val);
+                        }
+                    }
+                }
                 return Ok(resp);
             }
             if !bodym.contains_key("aggs")
@@ -334,12 +347,17 @@ pub fn run_search_with_phase(
                         }
                         hits_json.push(Value::Object(obj));
                     }
+                    let total_val = if req.bool_param("rest_total_hits_as_int") {
+                        json!(total)
+                    } else {
+                        json!({"value": total, "relation": "eq"})
+                    };
                     return Ok(json!({
                         "took": 1,
                         "timed_out": false,
                         "_shards": {"total": idx.num_shards(), "successful": idx.num_shards(), "skipped": 0, "failed": 0},
                         "hits": {
-                            "total": {"value": total, "relation": "eq"},
+                            "total": total_val,
                             "max_score": max_score,
                             "hits": hits_json
                         }
@@ -347,6 +365,27 @@ pub fn run_search_with_phase(
                 }
             }
         }
+    }
+    // Fallback for any query/agg/sort/highlight/scroll/PIT/filtered-kNN/hybrid/mixed-state
+    // that could not run directly on disk segments: hydrate visible segment docs into a
+    // temporary Store view so disk-backed indices never silently return 0 hits.
+    if names.iter().any(|n| {
+        store
+            .indices
+            .get(n)
+            .is_some_and(|idx| idx.segments.visible_live_count() > 0)
+    }) {
+        let budget = crate::http::memory_breaker::budget_bytes();
+        let mut replacements = HashMap::new();
+        for n in names {
+            let idx = &store.indices[n];
+            if idx.segments.visible_live_count() > 0 {
+                let hydrated = crate::search::seg_search::hydrate_visible_segments(idx, budget)?;
+                replacements.insert(n.clone(), hydrated);
+            }
+        }
+        let temp_store = store.clone_for_search(replacements);
+        return run_search_with_phase(&temp_store, url_name, names, body, req, phase_processors);
     }
     let snap = crate::cluster::snapshot();
     if snap.multi_node {
@@ -703,6 +742,18 @@ pub fn run_search_with_phase(
         }
         let needs_scores = track_scores || sort_topk_specs.is_none() || named_queries || req.param("scroll").is_some()
             || crate::search::index::verify();
+        if topk_body && req.param("scroll").is_none() && !named_queries && extra.is_empty() && routing_tokens.is_none() && pref_shard.is_none() {
+            let want = (from.max(0) + size.max(0)) as usize;
+            if let Some((count, best)) = crate::search::index::direct_single_term_topk(idx, qm, want) {
+                for (score, i) in best {
+                    let id = &idx.order[i];
+                    let Some(doc) = idx.docs.get(id) else { continue };
+                    matched.push(MultiHit { idx_name: n, id, doc, score, pos: i as i64, named: Vec::new() });
+                }
+                total_matches = Some(count);
+                continue;
+            }
+        }
         let cands = crate::search::index::search_candidates(idx, qm, !extra.is_empty(), needs_scores);
         crate::search::index::trace("candidates");
         let verify = cands.is_some() && crate::search::index::verify();
@@ -3070,7 +3121,9 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
             if let Some((count, bytes)) = linear.page_bytes(idx, &id, state.pos, state.page) {
                 state.pos += count;
                 store.scrolls.insert(id, state);
-                return crate::http::scroll_pages::raw_response(bytes);
+                let mut resp = crate::http::scroll_pages::raw_response(bytes);
+                resp.headers_mut().insert("x-skip-java-exponents", "1".parse().unwrap());
+                return resp;
             }
         }
     }

@@ -825,7 +825,7 @@ impl Filter {
                     .into_iter()
                     .enumerate()
                     .filter(|(i, t)| {
-                        if !set.contains(&t.term) || t.keyword && false {
+                        if !set.contains(&t.term) {
                             return true;
                         }
                         // SuggestStopFilter keeps a trailing stop word with no separator after it.

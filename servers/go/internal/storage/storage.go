@@ -511,6 +511,9 @@ func encodeDocPut(buf *pbuf, idx *model.Index, name, id string) {
 	if raw, ok := idx.RawDocs[id]; ok && len(raw) > 0 {
 		buf.byte(2)
 		buf.bytes(raw)
+	} else if compact, ok := idx.CompactDocs[id]; ok && len(compact) > 0 {
+		buf.byte(2)
+		buf.bytes(compact)
 	} else {
 		buf.byte(0)
 		doc, _ := idx.DocSource(id)
@@ -892,8 +895,16 @@ func (p *Store) appendFrame(body []byte) error {
 		if size < end {
 			size = end + journalChunk
 		}
-		if _, err := p.journal.WriteAt(make([]byte, size-p.jalloc), p.jalloc); err != nil {
-			return err
+		var zeroChunk [64 << 10]byte
+		for off := p.jalloc; off < size; {
+			n := size - off
+			if n > int64(len(zeroChunk)) {
+				n = int64(len(zeroChunk))
+			}
+			if _, err := p.journal.WriteAt(zeroChunk[:n], off); err != nil {
+				return err
+			}
+			off += n
 		}
 		p.syncMu.Lock()
 		err := p.journal.Sync() // the new file size is metadata
@@ -987,14 +998,7 @@ func writeFileSync(path string, data []byte) error {
 	return f.Close()
 }
 
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
+// syncDir is implemented per-platform in syncdir_unix.go / syncdir_other.go.
 
 // ---- binary encoding ----
 

@@ -215,7 +215,98 @@ pub(super) fn simple_terms(
     let mut first_tid: Vec<u32> = vec![u32::MAX; ng];
     let mut sums: Vec<f64> = if sum_col.is_some() { vec![0.0; ng] } else { Vec::new() };
 
-    if let Some(sc) = &sum_col {
+    if nums.len() >= 16_384 && ng <= 65_536 {
+        use rayon::prelude::*;
+        if let Some(sc) = &sum_col {
+            use crate::painless::fast::CV;
+            let parts: Vec<(Vec<u32>, Vec<u32>, Vec<f64>)> = nums
+                .par_chunks(8_192)
+                .map(|chunk| {
+                    let mut lc = vec![0u32; ng];
+                    let mut lt = vec![u32::MAX; ng];
+                    let mut ls = vec![0.0f64; ng];
+                    for &n_u32 in chunk {
+                        let n = n_u32 as usize;
+                        let Some(&lo_u) = col.offsets.get(n) else { continue };
+                        let Some(&hi_u) = col.offsets.get(n + 1) else { continue };
+                        let (lo, hi) = (lo_u as usize, hi_u as usize);
+                        if lo == hi {
+                            continue;
+                        }
+                        let svals = sc.vals(n);
+                        let doc_sum = if svals.len() == 1 {
+                            match svals[0] {
+                                CV::L(v) => v as f64,
+                                CV::D(v) => v,
+                                _ => 0.0,
+                            }
+                        } else {
+                            let mut acc = 0.0;
+                            for &cv in svals {
+                                match cv {
+                                    CV::L(v) => acc += v as f64,
+                                    CV::D(v) => acc += v,
+                                    _ => {}
+                                }
+                            }
+                            acc
+                        };
+                        for &tid in &col.tids[lo..hi] {
+                            let g = col.group[tid as usize] as usize;
+                            if lt[g] == u32::MAX {
+                                lt[g] = tid;
+                            }
+                            lc[g] += 1;
+                            ls[g] += doc_sum;
+                        }
+                    }
+                    (lc, lt, ls)
+                })
+                .collect();
+            for (lc, lt, ls) in parts {
+                for g in 0..ng {
+                    if lc[g] > 0 {
+                        counts[g] += lc[g];
+                        sums[g] += ls[g];
+                        if first_tid[g] == u32::MAX {
+                            first_tid[g] = lt[g];
+                        }
+                    }
+                }
+            }
+        } else {
+            let parts: Vec<(Vec<u32>, Vec<u32>)> = nums
+                .par_chunks(8_192)
+                .map(|chunk| {
+                    let mut lc = vec![0u32; ng];
+                    let mut lt = vec![u32::MAX; ng];
+                    for &n_u32 in chunk {
+                        let n = n_u32 as usize;
+                        let Some(&lo_u) = col.offsets.get(n) else { continue };
+                        let Some(&hi_u) = col.offsets.get(n + 1) else { continue };
+                        for &tid in &col.tids[lo_u as usize..hi_u as usize] {
+                            let g = col.group[tid as usize] as usize;
+                            if lt[g] == u32::MAX {
+                                lt[g] = tid;
+                            }
+                            lc[g] += 1;
+                        }
+                    }
+                    (lc, lt)
+                })
+                .collect();
+            for (lc, lt) in parts {
+                for g in 0..ng {
+                    if lc[g] > 0 {
+                        counts[g] += lc[g];
+                        if first_tid[g] == u32::MAX {
+                            first_tid[g] = lt[g];
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(sc) = &sum_col {
         use crate::painless::fast::CV;
         for &n_u32 in nums.iter() {
             let n = n_u32 as usize;
@@ -308,4 +399,42 @@ pub(super) fn simple_terms(
         buckets.push((col.raw[tid].clone(), c as usize, sum_val));
     }
     Some(FastSimpleTerms { buckets, sum_other })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn simple_terms_parallel_matches_exact_counts_over_20k_docs() {
+        let mut idx = Index::skeleton("agg-par");
+        idx.uuid = "agg-par-uuid".to_string();
+        let n = 20_000usize;
+        for i in 0..n {
+            let id = i.to_string();
+            let cat = format!("cat-{}", i % 17);
+            let mut m = json!({"cat": cat, "val": (i % 5) as i64}).as_object().unwrap().clone();
+            crate::mapping::fields::compute_doc_values(&mut idx, &id, &mut m).unwrap();
+            idx.docs.insert(id.clone(), Value::Object(m));
+            idx.order.push(id);
+        }
+        let docs: Vec<&Value> = idx.order.iter().filter_map(|id| idx.docs.get(id)).collect();
+        let cands = crate::search::index::search_candidates(
+            &idx,
+            json!({"match_all": {}}).as_object().unwrap(),
+            false,
+            false,
+        )
+        .unwrap();
+        super::super::set_root_docs(Some((&docs, cands.version, cands.docs)));
+        let res = simple_terms(&idx, &docs, "cat.keyword", false, Some("val"), 5, 1).unwrap();
+        super::super::set_root_docs(None);
+        assert_eq!(res.buckets.len(), 5);
+        let top_sum: usize = res.buckets.iter().map(|b| b.1).sum();
+        assert_eq!(top_sum + res.sum_other, n);
+        // cat-0..cat-7 appear ceil(20000/17) = 1177 times, cat-8..cat-16 appear 1176 times
+        assert_eq!(res.buckets[0].1, 1177);
+        assert!(res.buckets[0].2.unwrap() > 0.0);
+    }
 }

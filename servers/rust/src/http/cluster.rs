@@ -8,7 +8,7 @@ use crate::http::shared::{
     resolve_spec2, settings_to_nested, sorted_index_names, ResolveOpts2,
 };
 use crate::jsonv::to_f64;
-use crate::model::{CLUSTER_NAME, CLUSTER_UUID, Index, LUCENE_VERSION, NODE_ID, NODE_NAME, NODE_VERSION, Store, VERSION_CREATED, now_millis};
+use crate::model::{CLUSTER_NAME, Index, LUCENE_VERSION, NODE_ID, NODE_NAME, NODE_VERSION, Store, VERSION_CREATED, now_millis};
 use crate::settings::settings_value_string;
 use crate::http::Req;
 use axum::response::Response;
@@ -372,7 +372,20 @@ fn one_decimal(v: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
+pub fn handle_health_shared(store: &crate::http::Shared, req: &Req, index_spec: &str) -> Response {
+    handle_health_impl(None, Some(store), req, index_spec)
+}
+
 pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response {
+    handle_health_impl(Some(store), None, req, index_spec)
+}
+
+fn handle_health_impl(
+    direct_store: Option<&Store>,
+    shared_store: Option<&crate::http::Shared>,
+    req: &Req,
+    index_spec: &str,
+) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }
@@ -490,7 +503,15 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
                 400,
             ));
         }
-        if crate::http::weighted_api::is_local_node_weighed_away(store) {
+        let weighed_away = if let Some(s) = direct_store {
+            crate::http::weighted_api::is_local_node_weighed_away(s)
+        } else if let Some(sh) = shared_store {
+            let guard = sh.read().unwrap_or_else(|e| e.into_inner());
+            crate::http::weighted_api::is_local_node_weighed_away(&guard)
+        } else {
+            false
+        };
+        if weighed_away {
             return err_response(ApiError::new(
                 "node_weighed_away_exception",
                 "local node is weighed away",
@@ -505,6 +526,43 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     };
     let level = req.param("level").unwrap_or("").to_string();
     let include_indices = level == "indices" || level == "shards";
+    // Wait for cluster discovery/nodes BEFORE acquiring any Store lock so
+    // node-join callbacks and concurrent writers are never stalled.
+    let mut snap = crate::cluster::snapshot();
+    if snap.multi_node {
+        if (!is_local && snap.manager_id.is_empty()) || !node_condition.satisfied(snap.nodes.len()) {
+            let deadline = std::time::Instant::now() + wait_duration;
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                snap = crate::cluster::snapshot();
+                if (is_local || !snap.manager_id.is_empty())
+                    && node_condition.satisfied(snap.nodes.len())
+                {
+                    break;
+                }
+            }
+        }
+        if !is_local && snap.manager_id.is_empty() {
+            return json_response(
+                503,
+                json!({
+                    "error": {
+                        "root_cause": [{"type": "cluster_manager_not_discovered_exception", "reason": Value::Null}],
+                        "type": "cluster_manager_not_discovered_exception",
+                        "reason": Value::Null,
+                    },
+                    "status": 503,
+                }),
+            );
+        }
+    }
+
+    let read_guard = shared_store.map(|sh| sh.read().unwrap_or_else(|e| e.into_inner()));
+    let store: &Store = match (direct_store, read_guard.as_deref()) {
+        (Some(s), _) => s,
+        (None, Some(s)) => s,
+        (None, None) => unreachable!(),
+    };
     // Health waits for named indices to exist. Unmatched wildcards contribute no indices.
     options.ignore_unavailable = false;
     options.allow_no_indices = None;
@@ -559,36 +617,8 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
             }
         }
     }
-    let mut snap = crate::cluster::snapshot();
-    if snap.multi_node {
-        if (!is_local && snap.manager_id.is_empty()) || !node_condition.satisfied(snap.nodes.len()) {
-            let deadline = std::time::Instant::now() + wait_duration;
-            while std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                snap = crate::cluster::snapshot();
-                if (is_local || !snap.manager_id.is_empty())
-                    && node_condition.satisfied(snap.nodes.len())
-                {
-                    break;
-                }
-            }
-        }
-        if !is_local && snap.manager_id.is_empty() {
-            return json_response(
-                503,
-                json!({
-                    "error": {
-                        "root_cause": [{"type": "cluster_manager_not_discovered_exception", "reason": Value::Null}],
-                        "type": "cluster_manager_not_discovered_exception",
-                        "reason": Value::Null,
-                    },
-                    "status": 503,
-                }),
-            );
-        }
-        if is_local && snap.manager_id.is_empty() {
-            status = "red".to_string();
-        }
+    if snap.multi_node && is_local && snap.manager_id.is_empty() {
+        status = "red".to_string();
     }
     timed_out = timed_out || !node_condition.satisfied(snap.nodes.len());
 
@@ -1059,9 +1089,15 @@ pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> R
     let names: Vec<String> = resolve_indices(store, "*", false, true, false)
         .map(|v| v.iter().map(|i| i.name.clone()).collect())
         .unwrap_or_default();
+    let snap = crate::cluster::snapshot();
     let mut open: i64 = 0;
     let mut field_types: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     let mut doc_count: i64 = 0;
+    let mut store_bytes: i64 = 0;
+    let mut segment_count: i64 = 0;
+    let mut total_primaries: i64 = 0;
+    let mut total_shards: i64 = 0;
+    let mut status = "green";
     for name in &names {
         let idx = match store.indices.get_mut(name) {
             Some(i) => i,
@@ -1071,11 +1107,40 @@ pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> R
             continue;
         }
         open += 1;
-        doc_count += idx.docs.len() as i64;
+        doc_count += idx.live_doc_count() as i64;
+        store_bytes += idx.store_bytes();
+        segment_count += idx.segments.segments.len() as i64 + i64::from(!idx.docs.is_empty());
         idx.ensure_field_types();
         for ft in idx.field_types.values() {
             *field_types.entry(ft.clone()).or_insert(0) += 1;
         }
+    }
+    for name in &names {
+        let Some(idx) = store.indices.get(name) else {
+            continue;
+        };
+        if idx.closed {
+            continue;
+        }
+        let alloc = crate::http::allocation_api::index_allocation(store, idx);
+        for copies in &alloc.shards {
+            for c in copies {
+                if c.primary {
+                    total_primaries += 1;
+                    if c.state != "STARTED" {
+                        status = "red";
+                    }
+                } else if c.state != "STARTED" && status != "red" {
+                    status = "yellow";
+                }
+                if c.state == "STARTED" {
+                    total_shards += 1;
+                }
+            }
+        }
+    }
+    if !snap.has_quorum {
+        status = "red";
     }
     let mut ft_list: Vec<Value> = vec![];
     for (name, count) in &field_types {
@@ -1087,22 +1152,31 @@ pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> R
             .cmp(&b.get("name").and_then(|v| v.as_str()))
     });
 
+    let node_total = snap.nodes.len().max(1);
+    let data_nodes = snap.nodes.iter().filter(|n| n.has_role("data")).count();
+    let mgr_nodes = snap.nodes.iter().filter(|n| n.has_role("cluster_manager")).count();
+    let ingest_nodes = snap.nodes.iter().filter(|n| n.has_role("ingest")).count();
+    let replication = if total_primaries > 0 {
+        ((total_shards - total_primaries).max(0)) as f64 / total_primaries as f64
+    } else {
+        0.0
+    };
     let body = json!({
-        "_nodes": {"total": 1, "successful": 1, "failed": 0},
-        "cluster_name": CLUSTER_NAME,
-        "cluster_uuid": CLUSTER_UUID,
+        "_nodes": {"total": node_total, "successful": node_total, "failed": 0},
+        "cluster_name": snap.cluster_name,
+        "cluster_uuid": snap.cluster_uuid,
         "timestamp": now_millis(),
-        "status": "green",
+        "status": status,
         "indices": {
             "count": open,
             "shards": {
-                "total": open,
-                "primaries": open,
-                "replication": 0,
+                "total": total_shards,
+                "primaries": total_primaries,
+                "replication": replication,
                 "index": {"shards": {"min": open, "max": open, "avg": open}},
             },
             "docs": {"count": doc_count, "deleted": 0},
-            "store": {"size_in_bytes": 0, "reserved_in_bytes": 0},
+            "store": {"size_in_bytes": store_bytes, "reserved_in_bytes": 0},
             "fielddata": {"memory_size_in_bytes": 0, "evictions": 0},
             "query_cache": {
                 "memory_size_in_bytes": 0, "total_count": 0, "hit_count": 0,
@@ -1110,7 +1184,7 @@ pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> R
             },
             "completion": {"size_in_bytes": 0},
             "segments": {
-                "count": open, "memory_in_bytes": 0, "terms_memory_in_bytes": 0,
+                "count": segment_count, "memory_in_bytes": 0, "terms_memory_in_bytes": 0,
                 "stored_fields_memory_in_bytes": 0, "term_vectors_memory_in_bytes": 0,
                 "norms_memory_in_bytes": 0, "points_memory_in_bytes": 0,
                 "doc_values_memory_in_bytes": 0, "index_writer_memory_in_bytes": 0,
@@ -1124,7 +1198,12 @@ pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> R
             },
         },
         "nodes": {
-            "count": {"total": 1, "data": 1, "cluster_manager": 1, "ingest": 1},
+            "count": {
+                "total": node_total,
+                "data": data_nodes,
+                "cluster_manager": mgr_nodes,
+                "ingest": ingest_nodes,
+            },
             "versions": [NODE_VERSION],
             "os": {
                 "available_processors": 8, "allocated_processors": 8,
@@ -1725,7 +1804,10 @@ pub fn handle_allocation_explain(store: &mut Store, req: &Req) -> Response {
                 "deciders": [{
                     "decider": "same_shard",
                     "decision": "NO",
-                    "explanation": "a copy of this shard is already allocated to this node [[%s][%d], node[%s], [P], s[STARTED]]",
+                    "explanation": format!(
+                        "a copy of this shard is already allocated to this node [[{}][{}], node[{}], [P], s[STARTED]]",
+                        idx.name, shard_num, NODE_ID
+                    ),
                 }],
             }],
         }),
@@ -1910,4 +1992,64 @@ pub fn handle_remote_info(store: &mut Store, req: &Req) -> Response {
 #[allow(dead_code)]
 pub fn snapshot_state(_store: &mut Store) -> Value {
     Value::Object(Map::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn handle_health_shared_reads_without_write_lock() {
+        let store: crate::http::Shared = Arc::new(RwLock::new(Store::new()));
+        // Hold a concurrent read lock to prove handle_health_shared never takes write().
+        let _reader = store.read().unwrap();
+        let req = Req {
+            method: "GET".into(),
+            path: "/_cluster/health".into(),
+            query: vec![],
+            headers: Default::default(),
+            body: vec![],
+            cancel: Default::default(),
+            index_access: None,
+        };
+        let resp = handle_health_shared(&store, &req, "");
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn cluster_stats_reports_live_docs_and_cluster_identity() {
+        let mut store = Store::new();
+        let mut idx = Index::skeleton("stats-idx");
+        idx.docs.insert("1".into(), json!({"a": 1}));
+        idx.order.push("1".into());
+        store.indices.insert("stats-idx".into(), idx);
+        let req = Req {
+            method: "GET".into(),
+            path: "/_cluster/stats".into(),
+            query: vec![],
+            headers: Default::default(),
+            body: vec![],
+            cancel: Default::default(),
+            index_access: None,
+        };
+        let resp = handle_cluster_stats(&mut store, &req, "");
+        assert_eq!(resp.status().as_u16(), 200);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bytes = rt
+            .block_on(axum::body::to_bytes(resp.into_body(), 1 << 20))
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["indices"]["docs"]["count"], 1);
+        assert_eq!(v["nodes"]["count"]["total"], 1);
+        assert_eq!(v["status"], "yellow");
+
+        store.indices.get_mut("stats-idx").unwrap().settings.insert("number_of_replicas".into(), json!("0"));
+        let resp2 = handle_cluster_stats(&mut store, &req, "");
+        let bytes2 = rt
+            .block_on(axum::body::to_bytes(resp2.into_body(), 1 << 20))
+            .unwrap();
+        let v2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(v2["status"], "green");
+    }
 }

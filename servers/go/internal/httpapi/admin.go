@@ -1357,7 +1357,7 @@ func (s *Server) deleteIndices(w http.ResponseWriter, r *http.Request, spec stri
 		}
 	}
 	for _, idx := range indices {
-		delete(s.Indices, idx.Name)
+		s.removeIndexLocked(idx.Name)
 	}
 	s.bumpState()
 	writeJSON(w, 200, map[string]any{"acknowledged": true})

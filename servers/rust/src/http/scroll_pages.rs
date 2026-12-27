@@ -97,7 +97,7 @@ impl LinearScroll {
         use std::io::Write;
         let end = (pos + size).min(idx.order.len());
         let count = end.saturating_sub(pos);
-        let mut buf = Vec::with_capacity(count.saturating_mul(256) + 256);
+        let mut buf = Vec::with_capacity(count.saturating_mul(512) + 256);
         let _ = write!(buf, "{{\"_scroll_id\":");
         serde_json::to_writer(&mut buf, scroll_id).ok()?;
         let _ = write!(buf, ",\"took\":1,\"timed_out\":false,\"_shards\":");

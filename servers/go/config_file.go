@@ -5,122 +5,80 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/goccy/go-yaml"
 )
 
-// parseFlatYAML parses a subset of YAML sufficient for OpenSearch's opensearch.yml:
-// flat dotted keys, nested indented maps, inline [a, b] arrays, "- item" lists,
-// single/double-quoted values, and "#" comments.
+func flattenYAMLValue(prefix string, v any, out map[string]string) {
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			next := k
+			if prefix != "" {
+				next = prefix + "." + k
+			}
+			flattenYAMLValue(next, val, out)
+		}
+	case map[any]any:
+		for k, val := range tv {
+			ks := fmt.Sprint(k)
+			next := ks
+			if prefix != "" {
+				next = prefix + "." + ks
+			}
+			flattenYAMLValue(next, val, out)
+		}
+	case []any:
+		if prefix == "" {
+			return
+		}
+		items := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if item == nil {
+				continue
+			}
+			items = append(items, yamlScalarString(item))
+		}
+		out[prefix] = strings.Join(items, ",")
+	case nil:
+		// ignore null
+	default:
+		if prefix != "" {
+			out[prefix] = yamlScalarString(tv)
+		}
+	}
+}
+
+func yamlScalarString(v any) string {
+	switch tv := v.(type) {
+	case string:
+		return tv
+	case bool:
+		return strconv.FormatBool(tv)
+	case int:
+		return strconv.Itoa(tv)
+	case int64:
+		return strconv.FormatInt(tv, 10)
+	case uint64:
+		return strconv.FormatUint(tv, 10)
+	case float64:
+		return strconv.FormatFloat(tv, 'f', -1, 64)
+	default:
+		return fmt.Sprint(tv)
+	}
+}
+
+// parseFlatYAML parses OpenSearch's opensearch.yml using goccy/go-yaml and
+// flattens nested maps into dotted keys and lists into comma-separated strings.
 func parseFlatYAML(src string) map[string]string {
 	out := map[string]string{}
-	type frame struct {
-		indent int
-		key    string
+	var root any
+	if err := yaml.Unmarshal([]byte(src), &root); err != nil {
+		return out
 	}
-	var stack []frame
-	var listKey string
-	var listVals []string
-
-	flushList := func() {
-		if listKey != "" {
-			out[listKey] = strings.Join(listVals, ",")
-			listKey = ""
-			listVals = nil
-		}
-	}
-
-	stripComment := func(s string) string {
-		inSingle, inDouble := false, false
-		for i := 0; i < len(s); i++ {
-			switch s[i] {
-			case '\'':
-				if !inDouble {
-					inSingle = !inSingle
-				}
-			case '"':
-				if !inSingle {
-					inDouble = !inDouble
-				}
-			case '#':
-				if !inSingle && !inDouble && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
-					return strings.TrimSpace(s[:i])
-				}
-			}
-		}
-		return strings.TrimSpace(s)
-	}
-
-	unquote := func(s string) string {
-		s = strings.TrimSpace(s)
-		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-			return s[1 : len(s)-1]
-		}
-		return s
-	}
-
-	for _, rawLine := range strings.Split(src, "\n") {
-		rawLine = strings.TrimRight(rawLine, "\r")
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "---" || trimmed == "..." {
-			continue
-		}
-		indent := 0
-		for indent < len(rawLine) && (rawLine[indent] == ' ' || rawLine[indent] == '\t') {
-			indent++
-		}
-		line := stripComment(rawLine[indent:])
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "- ") {
-			if listKey != "" {
-				listVals = append(listVals, unquote(strings.TrimSpace(line[2:])))
-			}
-			continue
-		}
-		flushList()
-		colon := strings.IndexByte(line, ':')
-		if colon <= 0 {
-			continue
-		}
-		k := unquote(strings.TrimSpace(line[:colon]))
-		v := strings.TrimSpace(line[colon+1:])
-
-		for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
-			stack = stack[:len(stack)-1]
-		}
-		fullKey := k
-		if len(stack) > 0 {
-			parts := make([]string, 0, len(stack)+1)
-			for _, f := range stack {
-				parts = append(parts, f.key)
-			}
-			parts = append(parts, k)
-			fullKey = strings.Join(parts, ".")
-		}
-
-		if v == "" {
-			stack = append(stack, frame{indent: indent, key: k})
-			listKey = fullKey
-			listVals = nil
-			continue
-		}
-		if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
-			inner := strings.TrimSpace(v[1 : len(v)-1])
-			var items []string
-			if inner != "" {
-				for _, part := range strings.Split(inner, ",") {
-					if p := unquote(part); p != "" {
-						items = append(items, p)
-					}
-				}
-			}
-			out[fullKey] = strings.Join(items, ",")
-		} else {
-			out[fullKey] = unquote(v)
-		}
-	}
-	flushList()
+	flattenYAMLValue("", root, out)
 	return out
 }
 
@@ -156,14 +114,22 @@ func mapOpenSearchSetting(key, val string, attrs map[string]string) (envKey, env
 		return "PORT", val, true
 	case "path.data":
 		return "SLOP_DATA_DIR", val, true
+	case "path.repo":
+		return "SLOP_PATH_REPO", val, true
 	case "cluster.name":
 		return "SLOP_CLUSTER_NAME", val, true
 	case "node.name":
 		return "SLOP_NODE_NAME", val, true
 	case "node.roles":
 		return "SLOP_NODE_ROLES", val, true
+	case "transport.host":
+		return "SLOP_TRANSPORT_HOST", val, true
+	case "transport.publish_host":
+		return "SLOP_TRANSPORT_PUBLISH_HOST", val, true
 	case "transport.port":
 		return "SLOP_TRANSPORT_PORT", val, true
+	case "slop.transport_token":
+		return "SLOP_TRANSPORT_TOKEN", val, true
 	case "discovery.seed_hosts":
 		return "SLOP_SEED_HOSTS", val, true
 	case "cluster.initial_cluster_manager_nodes":

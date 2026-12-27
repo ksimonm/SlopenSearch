@@ -582,7 +582,7 @@ fn execute(store: &mut Store) -> Response {
                             actions_run.push(format!("{}:open", name));
                         }
                         "delete" => {
-                            store.indices.remove(&name);
+                            store.remove_index(&name);
                             store.ism_managed.remove(&name);
                             deleted = true;
                             actions_run.push(format!("{}:delete", name));

@@ -37,6 +37,7 @@ pub struct DetachedMemtable {
     pub idx_name: String,
     pub seg_dir: std::path::PathBuf,
     pub seg_id: u64,
+    pub batch: Arc<crate::model::FlushingBatch>,
     pub ids: Vec<String>,
     pub sources: Vec<Vec<u8>>,
     pub doc_values: crate::model::inverted::TrackedMap<Map<String, Value>>,
@@ -100,6 +101,7 @@ pub fn detach_pending_memtable(idx: &mut Index, seg_root: &Path) -> Option<Detac
     if idx.docs.is_empty()
         || idx.docs.len() != idx.pending.len()
         || idx.searcher.has_stale_documents()
+        || !idx.flushing.is_empty()
     {
         return None;
     }
@@ -176,6 +178,28 @@ pub fn detach_pending_memtable(idx: &mut Index, seg_root: &Path) -> Option<Detac
     let routing = std::mem::take(&mut idx.routing);
     let settings = idx.settings.clone();
 
+    let mut id_index = HashMap::with_capacity(ids.len());
+    for (pos, id) in ids.iter().enumerate() {
+        id_index.insert(id.clone(), pos);
+    }
+    let mut seq_map = HashMap::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(&s) = seq_nos.get(id) {
+            seq_map.insert(id.clone(), s);
+        }
+    }
+    let batch = Arc::new(crate::model::FlushingBatch {
+        seg_id,
+        ids: ids.clone(),
+        id_index,
+        sources: sources.clone(),
+        versions: (*versions).clone(),
+        seq_nos: seq_map,
+        routing: (*routing).clone(),
+        killed: std::sync::RwLock::new(std::collections::HashSet::new()),
+    });
+    idx.flushing.push(batch.clone());
+
     idx.docs = Default::default();
     idx.order = Vec::new().into();
     idx.raw_sources = HashMap::new().into();
@@ -188,6 +212,7 @@ pub fn detach_pending_memtable(idx: &mut Index, seg_root: &Path) -> Option<Detac
         idx_name: idx.name.clone(),
         seg_dir,
         seg_id,
+        batch,
         ids,
         sources,
         doc_values,
@@ -251,6 +276,10 @@ impl DetachedMemtable {
                         let fin = &mut inv_kw[fi];
                         for v in vals {
                             if let Some(s) = value_scalar_string(v) {
+                                // Lucene ByteBlockPool::MAX_TERM_LENGTH = 32766 bytes.
+                                if s.len() > 32_766 {
+                                    continue;
+                                }
                                 doc_terms.push(s.clone());
                                 match fin.postings.get_mut(&s) {
                                     Some(list) => {
@@ -417,11 +446,6 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
     }
     drop(seen);
 
-    // Mark any overwritten IDs dead in older segments.
-    for id in &ids {
-        idx.segments.kill_id(id);
-    }
-
     let n = ids.len();
     let mut sources = Vec::with_capacity(n);
     let mut seq_nos = Vec::with_capacity(n);
@@ -507,6 +531,10 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
                     let fin = &mut inv_kw[fi];
                     for v in vals {
                         if let Some(s) = value_scalar_string(v) {
+                            // Lucene ByteBlockPool::MAX_TERM_LENGTH = 32766 bytes.
+                            if s.len() > 32_766 {
+                                continue;
+                            }
                             doc_terms.push(s.clone());
                             match fin.postings.get_mut(&s) {
                                 Some(list) => {
@@ -621,6 +649,7 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
     let seg_id = idx.segments.next_seg_id.max(1);
     idx.segments.next_seg_id = seg_id + 1;
     let seg_dir = idx.segments.dir.clone().unwrap();
+    let ids_for_kill = ids.clone();
     let input = SegmentBuildInput {
         ids,
         sources,
@@ -633,6 +662,8 @@ pub fn flush_memtable(idx: &mut Index, seg_root: &Path) -> io::Result<bool> {
         inv_fields,
     };
     let seg = write_segment(&seg_dir, seg_id, 0, input)?;
+    // Kill overwritten IDs in older segments only AFTER the new segment is durably on disk.
+    idx.segments.kill_ids(&ids_for_kill);
     idx.segments.add_and_maybe_merge(seg, visible)?;
 
     // Release all memtable memory cleanly.
@@ -777,10 +808,26 @@ fn parse_seg_query(idx: &Index, q: &Map<String, Value>) -> Option<SegQuery> {
                 return None;
             }
             let m = val.as_object()?;
-            let gte = m.get("gte").and_then(to_f64);
-            let gt = m.get("gt").and_then(to_f64);
-            let lte = m.get("lte").and_then(to_f64);
-            let lt = m.get("lt").and_then(to_f64);
+            let mut gte = None;
+            let mut gt = None;
+            let mut lte = None;
+            let mut lt = None;
+            for (rk, rv) in m {
+                if !matches!(rk.as_str(), "gte" | "gt" | "lte" | "lt") {
+                    return None;
+                }
+                if rv.is_null() {
+                    continue;
+                }
+                let parsed = to_f64(rv)?;
+                match rk.as_str() {
+                    "gte" => gte = Some(parsed),
+                    "gt" => gt = Some(parsed),
+                    "lte" => lte = Some(parsed),
+                    "lt" => lt = Some(parsed),
+                    _ => return None,
+                }
+            }
             Some(SegQuery::RangeNum { field: resolved, gte, gt, lte, lt })
         }
         "bool" => {
@@ -1015,6 +1062,28 @@ fn eval_seg_query(
             if lists.is_empty() {
                 return Vec::new();
             }
+            const LENS_CHUNK: u32 = 8192;
+            let seg_n = seg.num_docs();
+            let mut lens_buf: Vec<u8> = Vec::new();
+            let mut lens_win: (u32, u32) = (0, 0);
+            let mut read_dl = |d: u32| -> f64 {
+                if d < lens_win.0 || d >= lens_win.1 {
+                    let ws = (d / LENS_CHUNK) * LENS_CHUNK;
+                    let we = (ws + LENS_CHUNK).min(seg_n);
+                    if seg.read_doc_lens_chunk(&fkey, ws, (we - ws) as usize, &mut lens_buf) {
+                        lens_win = (ws, we);
+                    } else {
+                        lens_buf.clear();
+                        lens_win = (ws, we);
+                    }
+                }
+                let off = ((d - lens_win.0) as usize) * 4;
+                if off + 4 <= lens_buf.len() {
+                    u32::from_le_bytes(lens_buf[off..off + 4].try_into().unwrap()) as f64
+                } else {
+                    0.0
+                }
+            };
             if lists.len() == 1 {
                 let (term, mult, p) = &lists[0];
                 if !need_score {
@@ -1024,7 +1093,7 @@ fn eval_seg_query(
                 return p
                     .iter()
                     .map(|&(d, tf)| {
-                        let dl = seg.read_doc_len(&fkey, d) as f64;
+                        let dl = read_dl(d);
                         let tf_f = tf as f64;
                         let s = idf * (tf_f / (tf_f + 1.2 * (0.25 + 0.75 * dl / avgdl))) * (*mult as f64) * (*boost);
                         (d, s)
@@ -1038,7 +1107,7 @@ fn eval_seg_query(
                 let &(idf, avgdl, _) = bm25_stats.get(&(field.clone(), (*term).to_string())).unwrap_or(&(0.0, 1.0, 1.0));
                 for &(d, tf) in p {
                     let s = if need_score {
-                        let dl = seg.read_doc_len(&fkey, d) as f64;
+                        let dl = read_dl(d);
                         let tf_f = tf as f64;
                         idf * (tf_f / (tf_f + 1.2 * (0.25 + 0.75 * dl / avgdl))) * (*mult as f64) * (*boost)
                     } else {
@@ -1250,6 +1319,12 @@ pub fn try_search_segments(
     let aggs = parse_aggs(idx, bodym)?;
 
     let vis_segs = idx.segments.visible_segments();
+    let mut seg_doc_offsets: Vec<u64> = Vec::with_capacity(vis_segs.len());
+    let mut acc_off = 0u64;
+    for s in vis_segs {
+        seg_doc_offsets.push(acc_off);
+        acc_off += s.num_docs() as u64;
+    }
     let has_explicit_sort = !sorts.is_empty();
     let track_scores = bodym.get("track_scores").and_then(Value::as_bool).unwrap_or(false);
     if !has_explicit_sort {
@@ -1410,7 +1485,7 @@ pub fn try_search_segments(
                     if spec.field == "_score" {
                         score
                     } else if spec.field == "_doc" {
-                        doc_id as f64
+                        (seg_doc_offsets[seg_idx] + doc_id as u64) as f64
                     } else {
                         let (ws, we) = col_win[si];
                         if doc_id < ws || doc_id >= we {
@@ -1676,4 +1751,68 @@ pub fn try_search_segments(
 
     let _ = mapping_field_def; // keep import clean if extended later
     Some(Value::Object(resp))
+}
+
+/// Hydrates visible live documents from `idx.segments` into a cloned temporary [`Index`]
+/// so the general search/agg/sort/highlight/k-NN evaluator can answer queries unsupported
+/// by [`try_search_segments`] (or mixed memtable+segment states) without silently returning 0 hits.
+///
+/// Enforces a conservative memory guard against `budget_bytes` (returning `429 circuit_breaking_exception`
+/// if hydrating the disk corpus would risk OOMing a tight cgroup cap).
+pub fn hydrate_visible_segments(idx: &Index, budget_bytes: u64) -> Result<Index, crate::errors::ApiError> {
+    let vis_live = idx.segments.visible_live_count();
+    if vis_live == 0 {
+        return Ok(idx.clone());
+    }
+    if budget_bytes > 0 {
+        let est_bytes = (vis_live as u64)
+            .saturating_mul(1024)
+            .saturating_add(idx.segments.disk_bytes().saturating_mul(2));
+        let limit = budget_bytes.saturating_mul(3) / 4;
+        if est_bytes > limit {
+            return Err(crate::errors::ApiError::new(
+                "circuit_breaking_exception",
+                &format!(
+                    "[parent] Data too large for disk-segment fallback query: estimated {} bytes exceeds safe hydration budget {} bytes",
+                    est_bytes, limit
+                ),
+                429,
+            ));
+        }
+    }
+    let mut tmp = idx.clone();
+    tmp.segments = Default::default();
+    tmp.flushing = Vec::new();
+    tmp.inverted = Default::default();
+    tmp.knn_index = Default::default();
+
+    let mut seen: hashbrown::HashSet<String> = tmp.docs.keys().cloned().collect();
+    for seg in idx.segments.visible_segments() {
+        let live_bits = seg.live.snapshot();
+        for d in 0..seg.num_docs() {
+            let w = live_bits.get((d / 64) as usize).copied().unwrap_or(0);
+            if (w & (1u64 << (d % 64))) == 0 {
+                continue;
+            }
+            let Ok(id) = seg.read_id(d) else { continue };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Ok(raw) = seg.read_source_bytes(d) else { continue };
+            let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&raw) else { continue };
+            let _ = crate::mapping::fields::compute_doc_values(&mut tmp, &id, &mut obj);
+            tmp.versions.insert(id.clone(), seg.version(d));
+            if let Ok(seq) = seg.read_seq_no(d) {
+                tmp.seq_nos.insert(id.clone(), seq);
+            }
+            if let Some(r) = seg.routing(d) {
+                if !r.is_empty() {
+                    tmp.routing.insert(id.clone(), r.to_string());
+                }
+            }
+            tmp.order.push(id.clone());
+            tmp.docs.insert(id, Value::Object(obj));
+        }
+    }
+    Ok(tmp)
 }

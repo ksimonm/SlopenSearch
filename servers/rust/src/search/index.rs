@@ -1341,7 +1341,7 @@ fn run_and(inv: &InvertedIndex, plans: &[Plan]) -> Vec<u32> {
             Conjunct::Docs(docs) => intersect(&mut out, &docs, |&doc| doc),
             Conjunct::Postings(postings) => intersect(&mut out, postings, |&(doc, _)| doc),
             Conjunct::Range { column, lo, hi, entries } => {
-                if entries.len() / 4 >= out.len()
+                if entries.len() >= out.len()
                     && (column.single_numbers.get().is_some() || entries.len() >= column.nums.len() / 16)
                     && out.iter().all(|&doc| column.len_of(doc) <= 1)
                 {
@@ -1758,6 +1758,107 @@ fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item
     prepare_match(inv, dm).scores(docs).collect()
 }
 
+/// Zero-allocation single-pass top-k scorer for a single-term `match` query.
+/// Scans the cached posting list directly into a bounded `want`-sized heap without
+/// allocating intermediate `frequencies`, `positions`, `docs`, or `results` vectors.
+pub fn direct_single_term_topk(
+    idx: &Index,
+    q: &Map<String, Value>,
+    want: usize,
+) -> Option<(usize, Vec<(f64, usize)>)> {
+    if disabled() || verify() || idx.uuid.is_empty() || !idx.pending.is_empty() || idx.docs.len() != idx.doc_values.len() {
+        return None;
+    }
+    let ctx = QueryCtx::new(idx, "", &NULL);
+    PLANS.with(|m| *m.borrow_mut() = Some(Vec::new()));
+    let planned = plan(&ctx, q).and_then(|p| direct_match(&ctx, q, &p));
+    PLANS.with(|m| *m.borrow_mut() = None);
+    let dm = planned?;
+    if dm.qtokens.len() != 1 || dm.required != 1 {
+        return None;
+    }
+    let term = &dm.qtokens[0];
+    with_index(idx, std::slice::from_ref(&dm.key), |inv| {
+        if !inv.missing.is_empty() {
+            return None;
+        }
+        let field = inv.fields.get(&dm.key)?;
+        if field.non_numeric {
+            return None;
+        }
+        let order = order_docs(idx, inv);
+        if order.dups || order.docs.len() > u32::MAX as usize {
+            return None;
+        }
+        let Some(postings) = field.postings.get(term) else {
+            return Some((0, Vec::new()));
+        };
+        let df = cached_df(inv, &dm.key, term, postings);
+        if df == 0 {
+            return Some((0, Vec::new()));
+        }
+        let idf = match_idf(field.docs_with, df);
+        let scorer = MatchScorer::new(
+            &dm.def,
+            "text",
+            dm.required,
+            dm.boost,
+            field.docs_with,
+            field.sum_len as usize,
+        );
+        let positions = order.positions.get_or_init(|| {
+            let mut pos_map = vec![u32::MAX; inv.ids.len()];
+            for (pos, &doc) in order.docs.iter().enumerate() {
+                if doc != NO_DOC {
+                    pos_map[doc as usize] = pos as u32;
+                }
+            }
+            pos_map
+        });
+        let mut heap: std::collections::BinaryHeap<crate::search::topk::Worse> =
+            std::collections::BinaryHeap::with_capacity(want.min(1 << 16) + 1);
+        let mut count = 0usize;
+        let mut nan = false;
+        for &(doc, freq) in postings {
+            let pos = *positions.get(doc as usize).unwrap_or(&u32::MAX);
+            if pos == u32::MAX {
+                continue;
+            }
+            let pos = pos as usize;
+            let (ok, raw_score) = scorer.score(
+                field.len_of(doc) as usize,
+                std::iter::once(freq as usize),
+                |_| idf,
+            );
+            if !ok {
+                continue;
+            }
+            let score = raw_score as f32 as f64;
+            nan |= score.is_nan();
+            count += 1;
+            if want == 0 {
+                continue;
+            }
+            let cand = crate::search::topk::Worse(score, pos);
+            if heap.len() < want {
+                heap.push(cand);
+            } else if heap.peek().is_some_and(|worst| cand < *worst) {
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+        if nan {
+            return None;
+        }
+        let best = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|w| (crate::mapping::knn::f32r(w.0), w.1))
+            .collect();
+        Some((count, best))
+    })
+}
+
 fn frequent_match_candidates(idx: &Index, inv: &InvertedIndex, dm: &DirectMatch) -> Option<Candidates> {
     match dm.qtokens.as_ref() {
         [term] => dense_match_candidates(idx, inv, dm, [term]),
@@ -1920,6 +2021,15 @@ impl Direct {
             | Self::Exists { boost, .. } => Some(*boost),
             Self::Range(range) => range.candidate_boost,
             Self::ConstantScore { filter, boost } => filter.candidate_score().map(|_| *boost),
+            Self::Bool(b)
+                if b.must.is_empty()
+                    && b.should.is_empty()
+                    && b.must_not.is_empty()
+                    && !b.filter.is_empty()
+                    && b.filter.iter().all(|c| c.candidate_score().is_some()) =>
+            {
+                Some(0.0)
+            }
             _ => None,
         }
     }
@@ -2304,21 +2414,20 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
             }
         }
         Prepared::Bool { b, must, filter, should, must_not } => {
-            // `eval_bool`, clause by clause and in the same order
+            // `eval_bool`, clause by clause in exact order without double-evaluating filter clauses.
             let mut score = 0.0;
-            for c in must.iter().chain(filter.iter()) {
+            for c in must {
                 let (m, sc) = direct_result(idx, inv, ctx, preps, c, doc)?;
                 if !m {
                     return Some((false, 0.0));
                 }
                 score += sc;
             }
-            if !filter.is_empty() {
-                let mut fscore = 0.0;
-                for c in filter {
-                    fscore += direct_result(idx, inv, ctx, preps, c, doc)?.1;
+            for c in filter {
+                let (m, _) = direct_result(idx, inv, ctx, preps, c, doc)?;
+                if !m {
+                    return Some((false, 0.0));
                 }
-                score -= fscore;
             }
             let mut should_matched = 0usize;
             for c in should {
@@ -2648,5 +2757,105 @@ fn query_list(v: Option<&Value>) -> &[Value] {
         Some(Value::Array(a)) => a,
         Some(obj @ Value::Object(_)) => std::slice::from_ref(obj),
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_index() -> Index {
+        let mut idx = Index::skeleton("bench-idx");
+        idx.uuid = "bench-idx-uuid".to_string();
+        let docs = [
+            ("1", json!({"title": "rust search engine fast", "cat": "a", "num": 10})),
+            ("2", json!({"title": "rust rust fast", "cat": "a", "num": 20})),
+            ("3", json!({"title": "go search engine", "cat": "b", "num": 30})),
+            ("4", json!({"title": "rust database storage", "cat": "a", "num": 40})),
+            ("5", json!({"title": "rust", "cat": "b", "num": 50})),
+        ];
+        for (id, val) in docs {
+            let mut m = val.as_object().unwrap().clone();
+            crate::mapping::fields::compute_doc_values(&mut idx, id, &mut m).unwrap();
+            idx.docs.insert(id.to_string(), Value::Object(m));
+            idx.order.push(id.to_string());
+        }
+        idx
+    }
+
+    #[test]
+    fn direct_single_term_topk_matches_full_search_scores_and_order() {
+        let idx = sample_index();
+        let q = json!({"match": {"title": "rust"}});
+        let qm = q.as_object().unwrap();
+
+        let (count, best) = direct_single_term_topk(&idx, qm, 3).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(best.len(), 3);
+
+        let cands = search_candidates(&idx, qm, false, true).unwrap();
+        let results = cands.results.unwrap();
+        let mut expected: Vec<(f64, usize)> = cands
+            .positions
+            .into_iter()
+            .zip(results)
+            .filter(|(_, (ok, _))| *ok)
+            .map(|(pos, (_, sc))| (crate::mapping::knn::f32r(sc as f32 as f64), pos))
+            .collect();
+        expected.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        assert_eq!(expected.len(), count);
+        assert_eq!(best, &expected[..3]);
+
+        // want == 0 returns exact count and empty hits
+        let (c0, b0) = direct_single_term_topk(&idx, qm, 0).unwrap();
+        assert_eq!(c0, 4);
+        assert!(b0.is_empty());
+    }
+
+    #[test]
+    fn direct_bool_pure_filter_has_zero_candidate_score() {
+        let idx = sample_index();
+        let q = json!({
+            "bool": {
+                "filter": [
+                    {"term": {"cat.keyword": "a"}},
+                    {"range": {"num": {"gte": 15, "lte": 45}}}
+                ]
+            }
+        });
+        let qm = q.as_object().unwrap();
+        let cands = search_candidates(&idx, qm, false, true).unwrap();
+        let results = cands.results.unwrap();
+        let matched: Vec<(&str, f64)> = cands
+            .positions
+            .iter()
+            .zip(results.iter())
+            .filter(|(_, (ok, _))| *ok)
+            .map(|(&pos, &(_, sc))| (idx.order[pos].as_str(), sc))
+            .collect();
+        assert_eq!(matched, vec![("2", 0.0), ("4", 0.0)]);
+    }
+
+    #[test]
+    fn direct_bool_with_filter_and_must_scores_only_must() {
+        let idx = sample_index();
+        let q = json!({
+            "bool": {
+                "must": [{"match": {"title": "rust"}}],
+                "filter": [{"range": {"num": {"gte": 20}}}]
+            }
+        });
+        let qm = q.as_object().unwrap();
+        let cands = search_candidates(&idx, qm, false, true).unwrap();
+        let results = cands.results.unwrap();
+        let matched_ids: Vec<&str> = cands
+            .positions
+            .iter()
+            .zip(results.iter())
+            .filter(|(_, (ok, sc))| *ok && *sc > 0.0)
+            .map(|(&pos, _)| idx.order[pos].as_str())
+            .collect();
+        assert_eq!(matched_ids, vec!["2", "4", "5"]);
     }
 }

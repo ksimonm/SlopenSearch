@@ -795,13 +795,28 @@ func mergeCCSAggs(aggSpec map[string]any, inputs []struct {
 				}
 				return arr[i].k < arr[j].k
 			})
+			maxSize := 10
+			if rawDef, ok := aggSpec[name].(map[string]any); ok {
+				if specMap, ok := rawDef["terms"].(map[string]any); ok {
+					if sz, ok := jsonv.ToFloat(specMap["size"]); ok && int(sz) >= 0 {
+						maxSize = int(sz)
+					}
+				}
+			}
+			var sumOther int64
+			if len(arr) > maxSize {
+				for _, e := range arr[maxSize:] {
+					sumOther += e.c
+				}
+				arr = arr[:maxSize]
+			}
 			buckets := make([]any, 0, len(arr))
 			for _, e := range arr {
 				buckets = append(buckets, map[string]any{"key": e.k, "doc_count": e.c})
 			}
 			out[name] = map[string]any{
 				"doc_count_error_upper_bound": 0,
-				"sum_other_doc_count":         0,
+				"sum_other_doc_count":         sumOther,
 				"buckets":                     buckets,
 			}
 		default:

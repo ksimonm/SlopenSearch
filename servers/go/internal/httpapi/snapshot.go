@@ -150,6 +150,14 @@ func (s *Server) putSnapshotRepo(w http.ResponseWriter, r *http.Request, repo st
 			})
 			return
 		}
+		if err := checkPathRepoAllowed(loc); err != nil {
+			writeError(w, &apierr.Error{
+				Type:   "repository_exception",
+				Status: 400,
+				Reason: fmt.Sprintf("[%s] %v", repo, err),
+			})
+			return
+		}
 		if err := os.MkdirAll(loc, 0o755); err != nil {
 			writeError(w, &apierr.Error{
 				Type:   "repository_verification_exception",
@@ -197,13 +205,62 @@ func (s *Server) putSnapshotRepo(w http.ResponseWriter, r *http.Request, repo st
 	}
 }
 
+func checkPathRepoAllowed(loc string) error {
+	raw := strings.TrimSpace(os.Getenv("SLOP_PATH_REPO"))
+	if raw == "" {
+		return nil
+	}
+	return checkPathRepoAllowedWith(loc, raw)
+}
+
+func checkPathRepoAllowedWith(loc, raw string) error {
+	for _, seg := range strings.Split(filepath.ToSlash(loc), "/") {
+		if seg == ".." {
+			return fmt.Errorf("location [%s] must not contain parent traversal [..]", loc)
+		}
+	}
+	absCand, err := filepath.Abs(loc)
+	if err != nil {
+		return err
+	}
+	if realCand, err := filepath.EvalSymlinks(absCand); err == nil {
+		absCand = realCand
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		absBase, err := filepath.Abs(entry)
+		if err != nil {
+			continue
+		}
+		if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+			absBase = realBase
+		}
+		rel, err := filepath.Rel(absBase, absCand)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("location [%s] doesn't match any of the locations specified by path.repo", loc)
+}
+
+func sanitizeSnapshotRepo(v map[string]any) map[string]any {
+	cp := deepCopyMap(v)
+	if settings, ok := cp["settings"].(map[string]any); ok {
+		delete(settings, "secret_key")
+	}
+	return cp
+}
+
 func (s *Server) getSnapshotRepos(w http.ResponseWriter, spec string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if spec == "" || spec == "_all" || spec == "*" {
 		out := map[string]any{}
 		for k, v := range s.SnapshotRepos {
-			out[k] = v
+			out[k] = sanitizeSnapshotRepo(v)
 		}
 		writeJSON(w, 200, out)
 		return
@@ -217,7 +274,7 @@ func (s *Server) getSnapshotRepos(w http.ResponseWriter, spec string) {
 		if strings.ContainsAny(name, "*?") {
 			for k, v := range s.SnapshotRepos {
 				if wildcard.Match(name, k) {
-					out[k] = v
+					out[k] = sanitizeSnapshotRepo(v)
 				}
 			}
 			continue
@@ -231,7 +288,7 @@ func (s *Server) getSnapshotRepos(w http.ResponseWriter, spec string) {
 			})
 			return
 		}
-		out[name] = v
+		out[name] = sanitizeSnapshotRepo(v)
 	}
 	writeJSON(w, 200, out)
 }

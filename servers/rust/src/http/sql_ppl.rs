@@ -293,13 +293,20 @@ fn tokenize_expr(s: &str) -> Vec<ExprTok> {
             let q = c;
             i += 1;
             let mut sb = String::new();
+            let mut seg_start = i;
             while i < n && bytes[i] != q {
                 if bytes[i] == b'\\' && i + 1 < n {
+                    sb.push_str(&s[seg_start..i]);
                     i += 1;
+                    seg_start = i;
+                    // Advance past the escaped UTF-8 character safely.
+                    let ch_len = s[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+                    i += ch_len;
+                    continue;
                 }
-                sb.push(bytes[i] as char);
                 i += 1;
             }
+            sb.push_str(&s[seg_start..i]);
             if i < n {
                 i += 1;
             }
@@ -733,13 +740,19 @@ fn eval_agg_group(
 fn find_top_level_keyword(s: &str, kw: &str) -> Option<usize> {
     let upper = s.to_ascii_uppercase();
     let kw_u = kw.to_ascii_uppercase();
+    let upper_bytes = upper.as_bytes();
+    let kw_bytes = kw_u.as_bytes();
     let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut in_quote = 0u8;
     let mut i = 0;
-    while i + kw_u.len() <= bytes.len() {
+    while i + kw_bytes.len() <= bytes.len() {
         let c = bytes[i];
         if in_quote != 0 {
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
             if c == in_quote {
                 in_quote = 0;
             }
@@ -761,10 +774,10 @@ fn find_top_level_keyword(s: &str, kw: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if depth == 0 && &upper[i..i + kw_u.len()] == kw_u.as_str() {
+        if depth == 0 && &upper_bytes[i..i + kw_bytes.len()] == kw_bytes && s.is_char_boundary(i) {
             let left_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b')');
-            let right_ok = i + kw_u.len() == bytes.len()
-                || matches!(bytes[i + kw_u.len()], b' ' | b'\t' | b'\r' | b'\n' | b'(');
+            let right_ok = i + kw_bytes.len() == bytes.len()
+                || matches!(bytes[i + kw_bytes.len()], b' ' | b'\t' | b'\r' | b'\n' | b'(');
             if left_ok && right_ok {
                 return Some(i);
             }
@@ -1321,4 +1334,40 @@ fn exec_ppl(store: &Store, q: &str) -> Result<SqlTable, ApiError> {
     };
 
     Ok(SqlTable { schema, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Index, Store};
+
+    #[test]
+    fn sql_and_ppl_handle_multibyte_utf8_without_panic() {
+        let mut store = Store::new();
+        let mut idx = Index::skeleton("cities");
+        idx.docs.insert(
+            "1".into(),
+            json!({"city": "Київ", "note": "Привіт 🚀", "pop": 3000000}),
+        );
+        idx.order.push("1".into());
+        idx.docs.insert(
+            "2".into(),
+            json!({"city": "Львів", "note": "Кава", "pop": 720000}),
+        );
+        idx.order.push("2".into());
+        store.indices.insert("cities".into(), idx);
+
+        let q1 = "SELECT Київ FROM cities WHERE city = 'Київ'";
+        assert_eq!(find_top_level_keyword(q1, "WHERE"), q1.find("WHERE"));
+        let q2 = "SELECT city FROM cities WHERE city = '🚀 FROM Київ'";
+        assert_eq!(find_top_level_keyword(q2, "FROM"), q2.find("FROM"));
+
+        let tbl = exec_sql(&store, "SELECT city, pop FROM cities WHERE city = 'Київ' ORDER BY pop DESC").unwrap();
+        assert_eq!(tbl.rows.len(), 1);
+        assert_eq!(tbl.rows[0][0], Value::String("Київ".into()));
+
+        let ppl = exec_ppl(&store, "source=cities | where note = 'Привіт 🚀' | fields city").unwrap();
+        assert_eq!(ppl.rows.len(), 1);
+        assert_eq!(ppl.rows[0][0], Value::String("Київ".into()));
+    }
 }

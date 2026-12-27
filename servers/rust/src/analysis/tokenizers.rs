@@ -551,7 +551,7 @@ fn url_len(c: &[char], i: usize) -> Option<usize> {
                 if j == s {
                     return None;
                 }
-                j - s - (j - s)
+                0
             }
         }
     } else {

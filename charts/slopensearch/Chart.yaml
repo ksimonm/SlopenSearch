@@ -2,8 +2,8 @@ apiVersion: v2
 name: slopensearch
 description: OpenSearch 3.10-compatible search server in Go or Rust (no JVM)
 type: application
-version: 0.4.0
-appVersion: "0.4.0"
+version: 0.6.0
+appVersion: "0.6.0"
 keywords:
   - opensearch
   - search

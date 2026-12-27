@@ -2030,6 +2030,14 @@ type SegmentSet struct {
 }
 
 func OpenSegmentSet(dir string) (*SegmentSet, error) {
+	// Clean up any orphaned temporary segment directories from interrupted writes/merges.
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "seg_") && strings.HasSuffix(e.Name(), ".tmp") {
+				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
 	mp := filepath.Join(dir, "manifest.json")
 	data, err := os.ReadFile(mp)
 	if err != nil {
@@ -2048,6 +2056,9 @@ func OpenSegmentSet(dir string) (*SegmentSet, error) {
 		if _, err := os.Stat(sdir); err == nil {
 			seg, err := OpenDiskSegment(sdir)
 			if err != nil {
+				for _, prev := range segs {
+					prev.Close()
+				}
 				return nil, err
 			}
 			segs = append(segs, seg)
@@ -2061,6 +2072,30 @@ func OpenSegmentSet(dir string) (*SegmentSet, error) {
 }
 
 func (ss *SegmentSet) IsEmpty() bool { return ss == nil || len(ss.Segments) == 0 }
+
+func (ss *SegmentSet) Len() int {
+	if ss == nil {
+		return 0
+	}
+	return len(ss.Segments)
+}
+
+func (ss *SegmentSet) DiskBytes() int64 {
+	if ss == nil {
+		return 0
+	}
+	var total int64
+	for _, seg := range ss.Segments {
+		if entries, err := os.ReadDir(seg.Dir); err == nil {
+			for _, e := range entries {
+				if info, err := e.Info(); err == nil {
+					total += info.Size()
+				}
+			}
+		}
+	}
+	return total
+}
 
 func (ss *SegmentSet) VisibleSegments() []*DiskSegment {
 	if ss == nil {
@@ -2126,6 +2161,47 @@ func (ss *SegmentSet) KillID(id string) bool {
 	return killed
 }
 
+// KillIDs marks all matching document IDs dead across segments and persists
+// each dirty live.bits file at most once.
+func (ss *SegmentSet) KillIDs(ids []string) int {
+	if ss == nil || len(ids) == 0 || len(ss.Segments) == 0 {
+		return 0
+	}
+	dirty := make([]bool, len(ss.Segments))
+	total := 0
+	for _, id := range ids {
+		for i := len(ss.Segments) - 1; i >= 0; i-- {
+			if d, ok := ss.Segments[i].FindLiveID(id); ok {
+				if ss.Segments[i].Live.Kill(d) {
+					dirty[i] = true
+					total++
+				}
+			}
+		}
+	}
+	for i, d := range dirty {
+		if d {
+			_ = ss.Segments[i].Live.Persist()
+		}
+	}
+	return total
+}
+
+// DeleteFromDisk closes all open segment handles and removes the segment directory.
+func (ss *SegmentSet) DeleteFromDisk() {
+	if ss == nil {
+		return
+	}
+	for _, seg := range ss.Segments {
+		seg.Close()
+	}
+	ss.Segments = nil
+	ss.VisibleLen = 0
+	if ss.Dir != "" {
+		_ = os.RemoveAll(ss.Dir)
+	}
+}
+
 func (ss *SegmentSet) SaveManifest() error {
 	if ss == nil || ss.Dir == "" {
 		return nil
@@ -2171,12 +2247,13 @@ func (ss *SegmentSet) AddSegmentOnly(seg *DiskSegment, visible bool) error {
 
 // MergePlan holds an immutable snapshot of segments selected for lock-free merging.
 type MergePlan struct {
-	Dir        string
-	NewID      uint64
-	NewTier    uint8
-	FoundVis   bool
-	Sources    []*DiskSegment
-	SourceIDs  map[uint64]bool
+	Dir             string
+	NewID           uint64
+	NewTier         uint8
+	FoundVis        bool
+	Sources         []*DiskSegment
+	SourceIDs       map[uint64]bool
+	SourceLiveSnaps [][]uint64
 }
 
 // PlanMerge selects a tier with >= segMergeFanout segments and reserves NewID.
@@ -2219,25 +2296,78 @@ func (ss *SegmentSet) PlanMerge() *MergePlan {
 	}
 	sources := make([]*DiskSegment, len(foundIdxs))
 	srcIDs := make(map[uint64]bool, len(foundIdxs))
+	srcSnaps := make([][]uint64, len(foundIdxs))
 	for i, idx := range foundIdxs {
 		sources[i] = ss.Segments[idx]
 		srcIDs[ss.Segments[idx].Header.ID] = true
+		srcSnaps[i] = ss.Segments[idx].Live.Snapshot()
 	}
 	newID := ss.NextSegID
 	ss.NextSegID++
 	return &MergePlan{
-		Dir:       ss.Dir,
-		NewID:     newID,
-		NewTier:   foundTier + 1,
-		FoundVis:  foundVis,
-		Sources:   sources,
-		SourceIDs: srcIDs,
+		Dir:             ss.Dir,
+		NewID:           newID,
+		NewTier:         foundTier + 1,
+		FoundVis:        foundVis,
+		Sources:         sources,
+		SourceIDs:       srcIDs,
+		SourceLiveSnaps: srcSnaps,
 	}
 }
 
-// CommitMerge atomically swaps the merged segment in place of plan.Sources.
+// CommitMerge atomically swaps the merged segment in place of plan.Sources,
+// replaying any concurrent deletes that landed while the merge ran off-lock.
 // Must be called under the index/server write lock.
 func (ss *SegmentSet) CommitMerge(plan *MergePlan, merged *DiskSegment) error {
+	// Verify all source segments are still present; otherwise abort stale merge
+	// instead of duplicating documents.
+	present := 0
+	for _, s := range ss.Segments {
+		if plan.SourceIDs[s.Header.ID] {
+			present++
+		}
+	}
+	if present != len(plan.Sources) {
+		dir := merged.Dir
+		merged.Close()
+		_ = os.RemoveAll(dir)
+		return nil
+	}
+	// Replay any deletes that occurred on source segments after PlanMerge.
+	if len(plan.SourceLiveSnaps) == len(plan.Sources) {
+		var killedIDs []string
+		for si, src := range plan.Sources {
+			oldWords := plan.SourceLiveSnaps[si]
+			curWords := src.Live.Snapshot()
+			for wi := 0; wi < len(oldWords) && wi < len(curWords); wi++ {
+				diff := oldWords[wi] &^ curWords[wi]
+				for diff != 0 {
+					bit := uint32(0)
+					for (diff & (1 << bit)) == 0 {
+						bit++
+					}
+					docID := uint32(wi*64) + bit
+					if id, err := src.ReadID(docID); err == nil && id != "" {
+						killedIDs = append(killedIDs, id)
+					}
+					diff &^= 1 << bit
+				}
+			}
+		}
+		if len(killedIDs) > 0 {
+			dirty := false
+			for _, id := range killedIDs {
+				if d, ok := merged.FindLiveID(id); ok {
+					if merged.Live.Kill(d) {
+						dirty = true
+					}
+				}
+			}
+			if dirty {
+				_ = merged.Live.Persist()
+			}
+		}
+	}
 	replaced := false
 	removedVis := 0
 	newList := make([]*DiskSegment, 0, len(ss.Segments)-len(plan.Sources)+1)

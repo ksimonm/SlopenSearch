@@ -233,14 +233,65 @@ fn reparse_body(body: &[u8]) -> Option<Value> {
     Some(v)
 }
 
+fn cors_allow_origin() -> Option<&'static str> {
+    static CORS_ORIGIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CORS_ORIGIN
+        .get_or_init(|| {
+            std::env::var("SLOP_CORS_ALLOW_ORIGIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: &str) {
+    if let Ok(v) = origin.parse() {
+        headers.insert("access-control-allow-origin", v);
+    }
+    headers.insert(
+        "access-control-allow-methods",
+        "GET, POST, PUT, DELETE, HEAD, OPTIONS".parse().unwrap(),
+    );
+    headers.insert(
+        "access-control-allow-headers",
+        "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant"
+            .parse()
+            .unwrap(),
+    );
+    // Fetch/CORS spec forbids Access-Control-Allow-Credentials: true with wildcard '*'.
+    if origin != "*" {
+        headers.insert("access-control-allow-credentials", "true".parse().unwrap());
+    }
+}
+
 async fn handle(
     State(state): State<RestState>,
     ConnectInfo(peer): ConnectInfo<net_io::Peer>,
     mut request: axum::extract::Request,
 ) -> axum::response::Response {
     metrics::record_request(request.method().as_str(), request.uri().path());
+    // Never trust internal cluster routing headers supplied by external HTTP clients.
+    request.headers_mut().remove("x-slop-internal");
+    request.headers_mut().remove("x-slop-forwarded");
+
+    let cors = cors_allow_origin();
+    if let Some(origin) = cors {
+        if request.method() == axum::http::Method::OPTIONS && request.headers().get("origin").is_some() {
+            let mut resp = axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            apply_cors_headers(resp.headers_mut(), origin);
+            return resp;
+        }
+    }
+
     if let Some(security) = &state.security {
-        if let Some(response) = security.authorize(&mut request, peer).await {
+        if let Some(mut response) = security.authorize(&mut request, peer).await {
+            if let Some(origin) = cors {
+                apply_cors_headers(response.headers_mut(), origin);
+            }
             return response;
         }
     }
@@ -251,7 +302,10 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let resp = handle_plain(state.store, request).await;
+    let mut resp = handle_plain(state.store, request).await;
+    if let Some(origin) = cors {
+        apply_cors_headers(resp.headers_mut(), origin);
+    }
     if head {
         return resp;
     }
@@ -299,12 +353,40 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
             None
         }
     };
-    let body = match axum::body::to_bytes(request.into_body(), MAX_CONTENT_LENGTH).await {
+    let raw_body = match axum::body::to_bytes(request.into_body(), MAX_CONTENT_LENGTH).await {
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
+    let mut headers = headers;
+    let body = match compression::decode_request_body(&headers, Vec::from(raw_body), MAX_CONTENT_LENGTH) {
+        Ok(b) => b,
+        Err(e) => {
+            let mut resp = errors::err_response(e);
+            resp.headers_mut()
+                .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
+            return resp;
+        }
+    };
+    headers.remove("content-encoding");
+    if body.len() > MAX_CONTENT_LENGTH {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    if !body.is_empty() {
+        if let Some(resp) = memory_breaker::check(method.as_str(), uri.path(), body.len() as u64) {
+            return resp;
+        }
+    }
     let is_internal = headers.get("x-slop-internal").and_then(|v| v.to_str().ok()) == Some("1");
-    if !is_internal && crate::cluster::is_mutating_request(method.as_str(), uri.path()) {
+    if !is_internal
+        && crate::cluster::snapshot().multi_node
+        && crate::cluster::is_mutating_request(method.as_str(), uri.path())
+    {
+        if let Some(ref access) = index_access {
+            let guard = store.read().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = access.authorize_forwarded_write(&guard, method.as_str(), uri.path(), &body) {
+                return errors::err_response(e);
+            }
+        }
         let ct = headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
@@ -313,7 +395,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or_else(|| uri.path());
-        if let Some(resp) = crate::cluster::coordinate_write(method.as_str(), req_uri, ct, body.to_vec()).await {
+        if let Some(resp) = crate::cluster::coordinate_write(method.as_str(), req_uri, ct, body.clone()).await {
             return resp;
         }
     }
@@ -326,33 +408,13 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         }
         return resp;
     }
-    let cors_origin = std::env::var("SLOP_CORS_ALLOW_ORIGIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(ref origin) = cors_origin {
-        if method == axum::http::Method::OPTIONS && headers.get("origin").is_some() {
-            let mut resp = axum::response::Response::builder()
-                .status(StatusCode::OK)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let h = resp.headers_mut();
-            if let Ok(v) = origin.parse() {
-                h.insert("access-control-allow-origin", v);
-            }
-            h.insert("access-control-allow-methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS".parse().unwrap());
-            h.insert("access-control-allow-headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant".parse().unwrap());
-            h.insert("access-control-allow-credentials", "true".parse().unwrap());
-            return resp;
-        }
-    }
     let cancel = Arc::new(AtomicBool::new(false));
     let mut req = Req {
         method: method.as_str().to_string(),
         path: uri.path().to_string(),
         query: parse_query(&uri),
         headers,
-        body: Vec::from(body),
+        body,
         cancel: cancel.clone(),
         index_access,
     };
@@ -406,24 +468,6 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         }
     }
 
-    match compression::decode_request_body(&req.headers, std::mem::take(&mut req.body), MAX_CONTENT_LENGTH) {
-        Ok(b) => req.body = b,
-        Err(e) => {
-            let mut resp = errors::err_response(e);
-            resp.headers_mut()
-                .insert("x-opensearch-version", "OpenSearch/3.10.1 (opensearch)".parse().unwrap());
-            return resp;
-        }
-    }
-    if req.body.len() > MAX_CONTENT_LENGTH {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    }
-    if !req.body.is_empty() {
-        if let Some(resp) = memory_breaker::check(&req.method, &req.path, req.body.len() as u64) {
-            return resp;
-        }
-    }
-
     xcontent::transcode_request(&mut req);
 
     for flag in ["pretty", "human", "error_trace"] {
@@ -448,9 +492,33 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         let resp = {
             crate::search::eval::new_request_epoch();
             crate::search::index::trace("start");
-            // Plain searches run in parallel under the shared lock when they
-            // would change nothing; everything else takes the store exclusively.
+            // Plain searches and network-I/O endpoints run without holding the
+            // global store write lock during blocking waits or outbound calls.
+            if let Some(spec) = cluster_health_target(&req) {
+                return (cluster::handle_health_shared(&store, &req, &spec), req);
+            }
+            if !has_bad_escape(&req.path) {
+                if (req.method == "GET" || req.method == "HEAD")
+                    && req.path.trim_matches('/') == "_remote/info"
+                {
+                    return (ccs_api::handle_remote_info_shared(&store, &req), req);
+                }
+                if let Some(resp) = alerting::try_handle_shared(&store, &req) {
+                    return (resp, req);
+                }
+                if let Some(resp) = snapshot::try_handle_shared(&store, &req) {
+                    return (resp, req);
+                }
+                if let Some(resp) = ccr::try_handle_shared(&store, &req) {
+                    return (resp, req);
+                }
+            }
             if let Some(name) = plain_search_target(&req) {
+                if name.contains(':') {
+                    if let Some(resp) = ccs_api::try_handle_ccs_search_shared(&store, &req, &name) {
+                        return (resp, req);
+                    }
+                }
                 let guard = store.read().unwrap_or_else(|e| e.into_inner());
                 if search::read_only_search(&guard, &req, &name) {
                     crate::search::index::trace("read-locked");
@@ -468,8 +536,9 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
             let (resp, sync_tok) = {
                 let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
                 crate::search::index::trace("locked");
-                let is_scroll_read = req.path.ends_with("/_search/scroll")
-                    || req.path == "/_search/scroll"
+                let is_scroll_cont =
+                    req.path.ends_with("/_search/scroll") || req.path == "/_search/scroll";
+                let is_scroll_read = is_scroll_cont
                     || ((req.method == "GET" || req.method == "POST")
                         && (req.path.ends_with("/_search") || req.path == "/_search"));
                 if !guard.scrolls.is_empty() && !is_scroll_read {
@@ -477,10 +546,14 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
                 }
                 // Runtime threads have a large stack (main.rs): scripts and nested
                 // queries recurse.
-                crate::model::visibility::scheduled_refresh(&mut guard);
+                if !is_scroll_cont {
+                    crate::model::visibility::scheduled_refresh(&mut guard);
+                }
                 crate::search::index::trace("refreshed");
                 let (resp, tok) = dispatch_persisted_deferred(&mut guard, &req);
-                crate::model::visibility::scheduled_refresh(&mut guard);
+                if !is_scroll_cont {
+                    crate::model::visibility::scheduled_refresh(&mut guard);
+                }
                 crate::search::index::trace("after request");
                 (resp, tok)
             };
@@ -521,6 +594,7 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
             .insert("content-type", ctype.parse().unwrap());
     }
     let ordered = resp.headers_mut().remove("x-lite-ordered").is_some();
+    let skip_java_exp = resp.headers_mut().remove("x-skip-java-exponents").is_some();
     // offset of a raw `_source` written as the last top-level field
     let raw_source_at: Option<usize> = resp
         .headers_mut()
@@ -529,7 +603,10 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
     let fp = req.param("filter_path").unwrap_or("").to_string();
     let pretty = req.has_param("pretty") && req.param("pretty") != Some("false");
     let error_trace = req.bool_param("error_trace");
-    if ctype.starts_with("application/json") {
+    let resp_fmt = xcontent::response_format(&req);
+    let fast_passthrough =
+        skip_java_exp && fp.is_empty() && !pretty && status < 400 && resp_fmt == "json";
+    if ctype.starts_with("application/json") && !fast_passthrough {
         let (mut parts, resp_body) = resp.into_parts();
         let body_bytes = axum::body::to_bytes(resp_body, usize::MAX)
             .await
@@ -614,15 +691,6 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
         }
         resp = axum::response::Response::from_parts(parts, axum::body::Body::empty());
     }
-    if let Some(origin) = cors_origin {
-        let h = resp.headers_mut();
-        if let Ok(v) = origin.parse() {
-            h.insert("access-control-allow-origin", v);
-        }
-        h.insert("access-control-allow-methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS".parse().unwrap());
-        h.insert("access-control-allow-headers", "Authorization, Content-Type, X-Requested-With, kbn-version, osd-version, osd-xsrf, securitytenant".parse().unwrap());
-        h.insert("access-control-allow-credentials", "true".parse().unwrap());
-    }
     resp
 }
 
@@ -637,6 +705,22 @@ fn has_bad_escape(path: &str) -> bool {
 
 /// The index expression of a `GET|POST [/<index>]/_search` request that
 /// `dispatch` would hand to `search::handle_search` (None for anything else).
+fn cluster_health_target(req: &Req) -> Option<String> {
+    if req.method != "GET" && req.method != "HEAD" {
+        return None;
+    }
+    if has_bad_escape(&req.path) {
+        return None;
+    }
+    let path = req.path.trim_matches('/');
+    let segs: Vec<String> = path.split('/').map(path_decode).collect();
+    match segs.as_slice() {
+        [a, b] if a == "_cluster" && b == "health" => Some(String::new()),
+        [a, b, spec] if a == "_cluster" && b == "health" => Some(spec.clone()),
+        _ => None,
+    }
+}
+
 fn plain_search_target(req: &Req) -> Option<String> {
     if req.method != "GET" && req.method != "POST" {
         return None;
@@ -1220,5 +1304,20 @@ mod tests {
             guard.disarm();
         }
         assert!(!flag2.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cors_wildcard_omits_credentials_header() {
+        let mut h_wild = HeaderMap::new();
+        apply_cors_headers(&mut h_wild, "*");
+        assert_eq!(h_wild.get("access-control-allow-origin").unwrap(), "*");
+        assert!(h_wild.get("access-control-allow-credentials").is_none());
+
+        let mut h_spec = HeaderMap::new();
+        apply_cors_headers(&mut h_spec, "https://dashboards.example.com");
+        assert_eq!(
+            h_spec.get("access-control-allow-credentials").unwrap(),
+            "true"
+        );
     }
 }

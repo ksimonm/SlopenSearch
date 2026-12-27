@@ -51,13 +51,8 @@ pub fn handle_metrics(store: &Store, req: &Req) -> Response {
     for n in names {
         let idx = &store.indices[n];
         let segs = idx.segments.segments.len();
-        let docs = idx.segments.live_count() + idx.docs.len();
-        let seg_bytes: u64 = idx
-            .segments
-            .segments
-            .iter()
-            .map(|s| (s.num_docs() as u64) * 128)
-            .sum();
+        let docs = idx.live_doc_count();
+        let seg_bytes: u64 = idx.segments.disk_bytes();
         if idx.num_replicas() > 0 && cluster_status == "green" {
             cluster_status = "yellow";
         }

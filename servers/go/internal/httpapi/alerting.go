@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +23,87 @@ func randomHexID() string {
 	var b [10]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+func isBlockedWebhookIP(ip net.IP, denyPrivate bool) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// Always block cloud metadata & link-local (169.254.0.0/16) and unspecified 0.0.0.0/8.
+		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		if ip4[0] == 0 {
+			return true
+		}
+		if denyPrivate && (ip4.IsPrivate() || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast()) {
+			return true
+		}
+		return false
+	}
+	// Always block IPv6 link-local (fe80::/10), unspecified (::), and AWS IMDSv2 (fd00:ec2::254).
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+		return true
+	}
+	if denyPrivate && (ip.IsPrivate() || ip.IsLoopback()) {
+		return true
+	}
+	return false
+}
+
+func validateWebhookURL(rawURL string) error {
+	if strings.ContainsAny(rawURL, "\r\n\x00") {
+		return fmt.Errorf("webhook URL contains invalid control characters")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid webhook URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported webhook URL scheme [%s]", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("webhook URL missing host")
+	}
+	denyPrivate := strings.EqualFold(strings.TrimSpace(os.Getenv("SLOP_WEBHOOK_DENY_PRIVATE")), "true")
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedWebhookIP(ip, denyPrivate) {
+			return fmt.Errorf("webhook target IP [%s] is blocked by SSRF policy", ip.String())
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("failed to resolve webhook host [%s]: %w", host, err)
+	}
+	for _, ip := range ips {
+		if isBlockedWebhookIP(ip, denyPrivate) {
+			return fmt.Errorf("webhook target IP [%s] is blocked by SSRF policy", ip.String())
+		}
+	}
+	return nil
+}
+
+func sendWebhookSafe(rawURL string, payload []byte) error {
+	if err := validateWebhookURL(rawURL); err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(rawURL, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func recInt64(m map[string]any, key string) int64 {
@@ -414,6 +498,7 @@ func (s *Server) alertExecuteMonitor(w http.ResponseWriter, r *http.Request, id 
 							actID = fmt.Sprintf("action-%d", ai)
 						}
 						actName, _ := act["name"].(string)
+						var actErr any
 						if wh, ok := act["webhook"].(map[string]any); ok {
 							if whURL, ok := wh["url"].(string); ok && whURL != "" {
 								payload, _ := json.Marshal(map[string]any{
@@ -424,10 +509,8 @@ func (s *Server) alertExecuteMonitor(w http.ResponseWriter, r *http.Request, id 
 									"severity":     severity,
 									"total_hits":   firstTotal,
 								})
-								client := &http.Client{Timeout: 3 * time.Second}
-								resp, err := client.Post(whURL, "application/json", bytes.NewReader(payload))
-								if err == nil && resp != nil {
-									_ = resp.Body.Close()
+								if err := sendWebhookSafe(whURL, payload); err != nil {
+									actErr = err.Error()
 								}
 							}
 						}
@@ -436,7 +519,7 @@ func (s *Server) alertExecuteMonitor(w http.ResponseWriter, r *http.Request, id 
 							"name":      actName,
 							"output":    map[string]any{"subject": trName, "message": fmt.Sprintf("Monitor %s triggered", monName)},
 							"throttled": false,
-							"error":     nil,
+							"error":     actErr,
 						}
 					}
 				}

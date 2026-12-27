@@ -8,10 +8,12 @@ RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/g
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /slopensearch .
 
 FROM alpine:3.22
+RUN apk add --no-cache ca-certificates \
+    && mkdir -p /data && chown nobody:nobody /data
 COPY --from=build /slopensearch /usr/local/bin/slopensearch
-# state lives in $SLOP_DATA_DIR (mount a volume there); SLOP_IN_MEMORY=true disables it
-RUN mkdir -p /data && chown nobody:nobody /data
 ENV HOST=0.0.0.0 PORT=9200 SLOP_DATA_DIR=/data
-EXPOSE 9200
+EXPOSE 9200 9300
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:${PORT:-9200}/_cluster/health || exit 1
 USER nobody
 ENTRYPOINT ["slopensearch"]

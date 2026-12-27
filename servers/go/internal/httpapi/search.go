@@ -426,47 +426,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 	}
 
-	// Fast disk-backed segment search path when all docs of the single target index
-	// live in immutable disk segments.
-	_, isTopHybrid := func() (map[string]any, bool) {
-		qm, _ := body["query"].(map[string]any)
-		_, ok := qm["hybrid"]
-		return qm, ok
-	}()
-	if len(indices) == 1 && pitCtx == nil && pipe == nil && !isTopHybrid &&
-		urlQuery.Get("routing") == "" && urlQuery.Get("preference") == "" &&
-		urlQuery.Get("scroll") == "" && urlQuery.Get("typed_keys") == "" &&
-		urlQuery.Get("q") == "" && urlQuery.Get("sort") == "" {
-		idx := indices[0]
-		if !idx.Segments.IsEmpty() && len(idx.Docs) == len(idx.Pending) && searchAliasFilter(idx, name) == nil {
-			fromVal, sizeVal := 0, 10
-			if f, ok := jsonv.ToFloat(body["from"]); ok {
-				fromVal = int(f)
-			}
-			if sz, ok := jsonv.ToFloat(body["size"]); ok {
-				sizeVal = int(sz)
-			}
-			tthCap := 10000
-			switch tv := body["track_total_hits"].(type) {
-			case bool:
-				if tv {
-					tthCap = -1
-				} else {
-					tthCap = 0
-				}
-			default:
-				if n, ok := jsonv.ToFloat(tv); ok {
-					tthCap = int(n)
-				}
-			}
-			srcEn := urlQuery.Get("_source") != "false"
-			if resp, ok := search.TrySearchSegments(idx, body, fromVal, sizeVal, tthCap, srcEn); ok {
-				writeJSON(w, 200, resp)
-				return
-			}
-		}
-	}
-
 	if st := urlQuery.Get("search_type"); st != "" {
 		switch st {
 		case "query_then_fetch", "dfs_query_then_fetch":
@@ -674,6 +633,55 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
 				Reason: reason, Phase: "query", RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
 			return
+		}
+	}
+
+	// Fast disk-backed segment search path AFTER all query, window, and read-block
+	// validations have succeeded.
+	_, isTopHybrid := query["hybrid"]
+	if len(indices) == 1 && pitCtx == nil && pipe == nil && !isTopHybrid &&
+		urlQuery.Get("routing") == "" && urlQuery.Get("preference") == "" &&
+		scrollParam == "" && urlQuery.Get("typed_keys") == "" &&
+		urlQuery.Get("sort") == "" {
+		idx := indices[0]
+		if err := readBlockError(idx); err != nil {
+			writeError(w, err)
+			return
+		}
+		if !idx.Segments.IsEmpty() && len(idx.Docs) == len(idx.Pending) && searchAliasFilter(idx, name) == nil {
+			segBody := body
+			if urlQuery.Has("q") {
+				segBody = make(map[string]any, len(body)+1)
+				for k, v := range body {
+					segBody[k] = v
+				}
+				segBody["query"] = query
+			}
+			tthCap := 10000
+			switch tv := body["track_total_hits"].(type) {
+			case bool:
+				if tv {
+					tthCap = -1
+				} else {
+					tthCap = 0
+				}
+			default:
+				if n, ok := jsonv.ToFloat(tv); ok {
+					tthCap = int(n)
+				}
+			}
+			srcEn := urlQuery.Get("_source") != "false"
+			if resp, ok := search.TrySearchSegments(idx, segBody, from, size, tthCap, srcEn); ok {
+				if restInt {
+					if hitsMap, ok := resp["hits"].(map[string]any); ok {
+						if totMap, ok := hitsMap["total"].(map[string]any); ok {
+							hitsMap["total"] = totMap["value"]
+						}
+					}
+				}
+				writeJSON(w, 200, resp)
+				return
+			}
 		}
 	}
 

@@ -96,10 +96,14 @@ fn map_opensearch_setting(
         "network.host" => Some(("HOST", val.to_string())),
         "http.port" => Some(("PORT", val.to_string())),
         "path.data" => Some(("SLOP_DATA_DIR", val.to_string())),
+        "path.repo" => Some(("SLOP_PATH_REPO", val.to_string())),
         "cluster.name" => Some(("SLOP_CLUSTER_NAME", val.to_string())),
         "node.name" => Some(("SLOP_NODE_NAME", val.to_string())),
         "node.roles" => Some(("SLOP_NODE_ROLES", val.to_string())),
+        "transport.host" => Some(("SLOP_TRANSPORT_HOST", val.to_string())),
+        "transport.publish_host" => Some(("SLOP_TRANSPORT_PUBLISH_HOST", val.to_string())),
         "transport.port" => Some(("SLOP_TRANSPORT_PORT", val.to_string())),
+        "slop.transport_token" => Some(("SLOP_TRANSPORT_TOKEN", val.to_string())),
         "discovery.seed_hosts" => Some(("SLOP_SEED_HOSTS", val.to_string())),
         "cluster.initial_cluster_manager_nodes" => {
             Some(("SLOP_INITIAL_CLUSTER_MANAGER_NODES", val.to_string()))

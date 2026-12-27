@@ -33,7 +33,7 @@ go-up: ## build and start the Go server on :9291
 rust-up: ## build and start the Rust server on :9292
 	$(COMPOSE) up -d --build --wait rust
 
-ref-up: ## start reference OpenSearch 3.9.0 on :9290
+ref-up: ## start reference OpenSearch 3.10.1 on :9290
 	$(COMPOSE) up -d --wait opensearch
 
 go-test: go-up ## run tests against the Go server (ARGS="-m aggs" / a file / -k expr)

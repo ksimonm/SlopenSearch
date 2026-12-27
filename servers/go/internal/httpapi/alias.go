@@ -667,7 +667,7 @@ func (s *Server) postAliases(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, idx := range removeIndexes {
-		delete(s.Indices, idx.Name)
+		s.removeIndexLocked(idx.Name)
 	}
 	s.bumpState()
 	writeJSON(w, 200, map[string]any{"acknowledged": true})

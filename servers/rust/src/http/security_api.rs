@@ -1,11 +1,47 @@
 //! `/_plugins/_security` RBAC REST API and OpenSearch Dashboards handshake endpoints.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use axum::response::Response;
-use ring::digest::{digest, SHA256};
+use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Map, Value};
+
+const API_PBKDF2_ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+
+pub(crate) fn hash_password(pw: &str) -> String {
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    let _ = rng.fill(&mut salt);
+    let mut key = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        API_PBKDF2_ROUNDS,
+        &salt,
+        pw.as_bytes(),
+        &mut key,
+    );
+    format!(
+        "$slop$pbkdf2${}${}${}",
+        API_PBKDF2_ROUNDS.get(),
+        hex_encode(&salt),
+        hex_encode(&key)
+    )
+}
+
+fn sanitize_record(kind: &str, rec: &Value) -> Value {
+    if kind != "internalusers" {
+        return rec.clone();
+    }
+    let mut cp = rec.clone();
+    if let Some(m) = cp.as_object_mut() {
+        if m.contains_key("hash") {
+            m.insert("hash".into(), Value::String("$slop$<redacted>".into()));
+        }
+    }
+    cp
+}
 
 use crate::errors::{err_response, json_response, ApiError};
 use crate::http::{method_not_allowed, Req};
@@ -175,7 +211,7 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
         let m = target_map(store, kind);
         let mut out = Map::new();
         for (k, v) in m.iter() {
-            out.insert(k.clone(), v.clone());
+            out.insert(k.clone(), sanitize_record(kind, v));
         }
         return json_response(200, Value::Object(out));
     }
@@ -183,7 +219,7 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
     match req.method.as_str() {
         "GET" => {
             let m = target_map(store, kind);
-            let Some(rec) = m.get(id).cloned() else {
+            let Some(rec) = m.get(id) else {
                 return err_response(ApiError::new(
                     "resource_not_found_exception",
                     &format!("'{}' not found.", id),
@@ -191,10 +227,17 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
                 ));
             };
             let mut out = Map::new();
-            out.insert(id.clone(), rec);
+            out.insert(id.clone(), sanitize_record(kind, rec));
             json_response(200, Value::Object(out))
         }
         "PUT" => {
+            if kind == "roles" && id == "all_access" {
+                return err_response(ApiError::new(
+                    "security_exception",
+                    "Resource 'all_access' is reserved.",
+                    403,
+                ));
+            }
             let mut body = match parse_body(req) {
                 Ok(b) => b,
                 Err(e) => return err_response(e),
@@ -202,21 +245,7 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
             if kind == "internalusers" {
                 if let Some(pw) = body.remove("password").and_then(|v| v.as_str().map(str::to_string)) {
                     if !pw.is_empty() {
-                        let rng = SystemRandom::new();
-                        let mut salt = [0u8; 16];
-                        let _ = rng.fill(&mut salt);
-                        let mut input = Vec::with_capacity(16 + pw.len());
-                        input.extend_from_slice(&salt);
-                        input.extend_from_slice(pw.as_bytes());
-                        let sum = digest(&SHA256, &input);
-                        body.insert(
-                            "hash".into(),
-                            Value::String(format!(
-                                "$slop${}${}",
-                                hex_encode(&salt),
-                                hex_encode(sum.as_ref())
-                            )),
-                        );
+                        body.insert("hash".into(), Value::String(hash_password(&pw)));
                     }
                 }
                 body.entry("backend_roles").or_insert_with(|| json!([]));
@@ -227,6 +256,7 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
             body.insert("hidden".into(), json!(false));
             let m = target_map(store, kind);
             let existed = m.insert(id.clone(), Value::Object(body)).is_some();
+            crate::http::security::sync_dynamic_rbac(store);
             let (code, status, verb) = if existed {
                 (200, "OK", "updated")
             } else {
@@ -241,6 +271,13 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
             )
         }
         "DELETE" => {
+            if kind == "roles" && id == "all_access" {
+                return err_response(ApiError::new(
+                    "security_exception",
+                    "Resource 'all_access' is reserved.",
+                    403,
+                ));
+            }
             let m = target_map(store, kind);
             if m.remove(id).is_none() {
                 return err_response(ApiError::new(
@@ -249,6 +286,7 @@ fn security_crud(store: &mut Store, req: &Req, segs: &[String], kind: &str) -> R
                     404,
                 ));
             }
+            crate::http::security::sync_dynamic_rbac(store);
             json_response(
                 200,
                 json!({

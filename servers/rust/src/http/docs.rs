@@ -384,7 +384,7 @@ fn check_if_seq(req: &Req, idx: &Index, id: &str) -> Option<ApiError> {
     }
     let want: i64 = seqp.parse().unwrap_or(-1);
     let want_term: i64 = termp.unwrap().parse().unwrap_or(0);
-    let cur = idx.seq_nos.get(id).copied().unwrap_or(-1);
+    let cur = idx.current_seq_no(id).unwrap_or(-1);
     if cur != want || want_term != 1 {
         return Some(ApiError::new(
             "version_conflict_engine_exception",
@@ -778,11 +778,11 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
             op_type
         )));
     }
-    let existing = idx.docs.contains_key(&doc_id);
+    let existing = idx.has_live_doc(&doc_id);
     if let Some(e) = check_if_seq(req, idx, &doc_id) {
         return err_response(e);
     }
-    let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
+    let old_ver = idx.current_version(&doc_id);
     let plan_current = if existing || idx.versions.contains_key(&doc_id) { old_ver } else { -1 };
     let planned_version = match version_plan(req, plan_current) {
         Ok(v) => v,
@@ -792,7 +792,7 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
         }
     };
     if op_type == "create" && existing {
-        let cur = idx.versions.get(&doc_id).copied().unwrap_or(1);
+        let cur = old_ver.max(1);
         return err_response(
             ApiError::new(
                 "version_conflict_engine_exception",
@@ -806,7 +806,10 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
             .field("shard", json!("0")),
         );
     }
-    if !existing {
+    if existing && !idx.docs.contains_key(&doc_id) {
+        idx.kill_disk_doc(&doc_id);
+    }
+    if !idx.docs.contains_key(&doc_id) {
         crate::model::visibility::push_order(idx, &doc_id);
     }
     let seq = idx.index_total;
@@ -1031,6 +1034,11 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
             return err_response(e);
         }
     };
+    if let Some(access) = &req.index_access {
+        if !access.allowed(security::GET, &target) {
+            return err_response(access.denied(security::GET));
+        }
+    }
     let idx = &store.indices[&target];
     if idx.closed {
         return err_response(crate::http::shared::err_index_closed(idx));
@@ -1065,48 +1073,21 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     }
     let missing = || json_response(404, json!({"_index": idx.name, "_id": id, "found": false}));
     // a get with another routing looks at the shard that routing names
-    if idx.num_shards() > 1 && idx.docs.contains_key(id) && idx.shard_for(id, get_routing) != idx.doc_shard(id) {
-        return missing();
+    if idx.num_shards() > 1 && idx.has_live_doc(id) {
+        let stored_routing = idx.current_routing(id);
+        let stored_shard = match stored_routing.as_deref() {
+            Some(r) => idx.shard_for(id, r),
+            None => idx.doc_shard(id),
+        };
+        if idx.shard_for(id, get_routing) != stored_shard {
+            return missing();
+        }
     }
     if !realtime && idx.pending.contains(id) {
         return missing();
     }
-    let seg_hit = if !idx.docs.contains_key(id) {
-        idx.segments.find_live(id).and_then(|(seg, d)| {
-            let src = seg.read_source(d).ok()?;
-            Some((src, seg.version(d), seg.read_seq_no(d).unwrap_or(0)))
-        })
-    } else {
-        None
-    };
-    if let Some((seg_doc, seg_ver, seg_seq)) = seg_hit {
-        if let Some(v) = req.param("version") {
-            let want: i64 = v.parse().unwrap_or(-1);
-            if want != seg_ver {
-                return err_response(ApiError::new(
-                    "version_conflict_engine_exception",
-                    &format!(
-                        "[{}]: version conflict, current version [{}] is different than the one provided [{}]",
-                        id, seg_ver, want
-                    ),
-                    409,
-                ));
-            }
-        }
-        let mut resp = Map::new();
-        resp.insert("_index".into(), json!(idx.name));
-        resp.insert("_id".into(), json!(id));
-        resp.insert("_version".into(), json!(seg_ver));
-        resp.insert("_seq_no".into(), json!(seg_seq));
-        resp.insert("_primary_term".into(), json!(1));
-        resp.insert("found".into(), json!(true));
-        if req.param("_source").map(|v| v != "false").unwrap_or(true) {
-            resp.insert("_source".into(), seg_doc);
-        }
-        return json_response(200, Value::Object(resp));
-    }
-    let Some(stored_doc) = idx.docs.get(id) else { return missing() };
-    let version = idx.versions.get(id).copied().unwrap_or(1);
+    let Some(live_doc) = idx.read_live_doc(id, realtime) else { return missing() };
+    let version = live_doc.version;
     if let Some(v) = req.param("version") {
         let want: i64 = v.parse().unwrap_or(-1);
         if want != version {
@@ -1125,12 +1106,12 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
         || req.param("_source_excludes").is_some()
         || crate::search::source::mapping_source_spec(idx).is_some();
     let stored_spec = req.param("stored_fields").unwrap_or("");
-    let has_routing = idx.routing.get(id).map(|r| !r.is_empty()).unwrap_or(false);
+    let has_routing = live_doc.routing.as_deref().map(|r| !r.is_empty()).unwrap_or(false);
     if !has_filter
         && !has_routing
         && stored_spec.is_empty()
         && source_enabled(idx)
-        && !idx.doc_ignored.contains_key(id)
+        && live_doc.ignored.is_none()
     {
         let doc_pt = store.doc_primary_term(&idx.name, id);
         let prefix = format!(
@@ -1138,22 +1119,22 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
             serde_json::to_string(&idx.name).unwrap_or_else(|_| "\"\"".to_string()),
             serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()),
             version,
-            idx.seq_nos.get(id).copied().unwrap_or(0),
+            live_doc.seq_no,
             doc_pt
         );
         let mut body = prefix.into_bytes();
         let raw_at = body.len();
-        if let Some(raw) = idx.raw_sources.get(id) {
-            body.extend_from_slice(raw);
+        if let Some(raw) = live_doc.raw {
+            body.extend_from_slice(&raw);
         } else {
-            serde_json::to_writer(&mut body, stored_doc).expect("serializing a stored JSON document to memory");
+            serde_json::to_writer(&mut body, &live_doc.doc).expect("serializing a stored JSON document to memory");
         }
         body.push(b'}');
         let mut resp = raw_json_response(200, body);
         resp.headers_mut().insert("x-raw-source-at", raw_at.into());
         return resp;
     }
-    let mut doc = stored_doc.clone();
+    let mut doc = live_doc.doc;
     if let Some(m) = doc.as_object_mut() {
         m.remove("_ignored");
     }
@@ -1161,11 +1142,10 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     resp.insert("_index".to_string(), json!(idx.name));
     resp.insert("_id".to_string(), json!(id));
     resp.insert("_version".to_string(), json!(version));
-    resp.insert("_seq_no".to_string(), json!(idx.seq_nos.get(id).copied().unwrap_or(0)));
+    resp.insert("_seq_no".to_string(), json!(live_doc.seq_no));
     resp.insert("_primary_term".to_string(), json!(store.doc_primary_term(&idx.name, id)));
     resp.insert("found".to_string(), json!(true));
-    if let Some(ign) = idx.doc_ignored.get(id) {
-        let mut sorted = ign.clone();
+    if let Some(mut sorted) = live_doc.ignored {
         sorted.sort();
         resp.insert(
             "_ignored".to_string(),
@@ -1198,7 +1178,7 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     } else if source_explicit {
         // no fields
     }
-    if let Some(r) = idx.routing.get(id) {
+    if let Some(r) = live_doc.routing {
         if !r.is_empty() {
             resp.insert("_routing".to_string(), json!(r));
         }
@@ -1225,6 +1205,11 @@ fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response
         Ok(t) => t.name.clone(),
         Err(e) => return err_response(e),
     };
+    if let Some(access) = &req.index_access {
+        if !access.allowed(security::GET, &target) {
+            return err_response(access.denied(security::GET));
+        }
+    }
     let idx = &store.indices[&target];
     if idx.closed {
         return err_response(crate::http::shared::err_index_closed(idx));
@@ -1250,21 +1235,20 @@ fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response
     if !source_enabled(idx) {
         return source_missing();
     }
-    match idx.docs.get(id) {
-        Some(d) => {
+    match idx.read_live_doc(id, realtime) {
+        Some(live) => {
             let explicit = req.param("_source").is_some()
                 || req.param("_source_includes").is_some()
                 || req.param("_source_excludes").is_some();
             if !explicit {
-                let raw = idx.raw_sources.get(id).map_or_else(
-                    || serde_json::to_vec(d).expect("serializing a stored JSON document to memory"),
-                    |bytes| bytes.to_vec(),
-                );
+                let raw = live.raw.unwrap_or_else(|| {
+                    serde_json::to_vec(&live.doc).expect("serializing a stored JSON document to memory")
+                });
                 return raw_json_response(200, raw);
             }
             match get_source_spec(req) {
                 Some(spec) => {
-                    let mut out = crate::search::source::filter_source(d, &spec);
+                    let mut out = crate::search::source::filter_source(&live.doc, &spec);
                     if explicit {
                         normalize_filtered_numbers(&mut out);
                     }
@@ -1272,7 +1256,7 @@ fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response
                 }
                 None => json_response(200, json!({})),
             }
-        },
+        }
         None => err_response(ApiError::new(
             "resource_not_found_exception",
             &format!("Document not found [{}]/[{}]", idx.name, id),
@@ -1328,11 +1312,11 @@ pub fn handle_delete_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
             400,
         ));
     }
-    let existed = idx.docs.contains_key(id);
+    let existed = idx.has_live_doc(id);
     if let Some(e) = check_if_seq(req, idx, id) {
         return err_response(e);
     }
-    let old_ver = idx.versions.get(id).copied().unwrap_or(0);
+    let old_ver = idx.current_version(id);
     let planned = match version_plan(req, old_ver) {
         Ok(v) => v,
         Err(mut e) => {
@@ -1342,6 +1326,7 @@ pub fn handle_delete_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     };
     crate::model::visibility::before_write(idx, id);
     idx.docs.remove(id);
+    idx.kill_disk_doc(id);
     idx.pending.remove(id);
     idx.routing.remove(id);
     crate::mapping::fields::remove_doc_values(idx, id);
@@ -1743,13 +1728,15 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     if let Some(e) = check_if_seq(req, idx, id) {
         return err_response(e);
     }
-    let existing_doc = idx.docs.get(id).and_then(|d| d.as_object()).cloned();
-    let old_version = idx.versions.get(id).copied().unwrap_or(1);
+    let existing_doc = idx
+        .read_live_doc(id, true)
+        .and_then(|l| l.doc.as_object().cloned());
+    let old_version = idx.current_version(id).max(1);
     let mut op = String::new();
     let mut result;
     let status;
     let mut new_version = old_version;
-    let mut new_seq = idx.seq_nos.get(id).copied().unwrap_or(0);
+    let mut new_seq = idx.current_seq_no(id).unwrap_or(0);
     let mut out_source: Option<Map<String, Value>> = None;
 
     if existing_doc.is_none() && body.get("upsert").is_none() && !body.get("doc_as_upsert").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1800,11 +1787,12 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
             }
         }
         if result == "deleted" {
-            crate::model::visibility::before_write(store.indices.get_mut(&target).unwrap(), id);
-            store.indices.get_mut(&target).unwrap().docs.remove(id);
-            store.indices.get_mut(&target).unwrap().raw_sources.remove(id);
-            crate::mapping::fields::remove_doc_values(store.indices.get_mut(&target).unwrap(), id);
             let idx = store.indices.get_mut(&target).unwrap();
+            crate::model::visibility::before_write(idx, id);
+            idx.docs.remove(id);
+            idx.kill_disk_doc(id);
+            idx.raw_sources.remove(id);
+            crate::mapping::fields::remove_doc_values(idx, id);
             new_version = old_version + 1;
             new_seq = idx.index_total;
             idx.versions.insert(id.to_string(), new_version);
@@ -1840,6 +1828,10 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
             crate::model::visibility::before_write(idx, id);
             if let Err(e) = crate::mapping::fields::compute_doc_values(idx, id, &mut cur) {
                 return err_response(e);
+            }
+            if !idx.docs.contains_key(id) {
+                idx.kill_disk_doc(id);
+                crate::model::visibility::push_order(idx, id);
             }
             new_version = old_version + 1;
             new_seq = idx.index_total;
@@ -2195,28 +2187,32 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                     "index": idx_name}}));
             continue;
         }
-        if idx.num_shards() > 1 && idx.docs.contains_key(id)
-            && idx.shard_for_explicit_routing(id, routing.unwrap_or(id)) != idx.doc_shard(id)
-        {
+        let realtime = req.param("realtime").map(|v| v != "false").unwrap_or(true);
+        if idx.num_shards() > 1 && idx.has_live_doc(id) {
+            let stored_shard = match idx.current_routing(id).as_deref() {
+                Some(r) => idx.shard_for(id, r),
+                None => idx.doc_shard(id),
+            };
+            if idx.shard_for_explicit_routing(id, routing.unwrap_or(id)) != stored_shard {
+                out.push(json!({"_index": idx_name, "_id": id, "found": false}));
+                continue;
+            }
+        }
+        if !realtime && idx.pending.contains(id) {
             out.push(json!({"_index": idx_name, "_id": id, "found": false}));
             continue;
         }
-        if !req.param("realtime").map(|v| v != "false").unwrap_or(true)
-            && idx.pending.contains(id)
-        {
-            out.push(json!({"_index": idx_name, "_id": id, "found": false}));
-            continue;
-        }
-        let Some(doc) = idx.docs.get(id) else {
+        let Some(live_doc) = idx.read_live_doc(id, realtime) else {
             out.push(json!({"_index": idx_name, "_id": id, "found": false}));
             continue;
         };
-        let version = idx.versions.get(id).copied().unwrap_or(1);
+        let doc = &live_doc.doc;
+        let version = live_doc.version;
         let mut m = Map::new();
         m.insert("_index".to_string(), json!(real_idx));
         m.insert("_id".to_string(), json!(id));
         m.insert("_version".to_string(), json!(version));
-        m.insert("_seq_no".to_string(), json!(idx.seq_nos.get(id).copied().unwrap_or(0)));
+        m.insert("_seq_no".to_string(), json!(live_doc.seq_no));
         m.insert("_primary_term".to_string(), json!(store.doc_primary_term(real_idx, id)));
         m.insert("found".to_string(), json!(true));
         let stored_spec = spec
@@ -2247,7 +2243,7 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 m.insert("fields".to_string(), Value::Object(fields));
             }
         }
-        if let Some(stored_routing) = idx.routing.get(id).filter(|value| !value.is_empty()) {
+        if let Some(stored_routing) = live_doc.routing.as_deref().filter(|value| !value.is_empty()) {
             m.insert("_routing".to_string(), json!(stored_routing));
         }
         out.push(Value::Object(m));
@@ -2591,11 +2587,13 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
         }
         let extra = precompute_doc_values(idx);
         let qm = q.as_object().cloned().unwrap_or_default();
+        let mut counted_ids = std::collections::HashSet::new();
         for id in &idx.order {
             let doc = match idx.docs.get(id) {
                 Some(d) => d,
                 None => continue,
             };
+            counted_ids.insert(id.clone());
             if idx.pending.contains(id) {
                 continue;
             }
@@ -2642,6 +2640,81 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
                     out.root_cause = Some(Box::new(cause.clone()));
                     out.caused_by = Some(Box::new(cause));
                     return err_response(out);
+                }
+            }
+        }
+        // Stream visible disk-segment documents for filtered _count without full-corpus RAM hydration.
+        if idx.segments.visible_live_count() > 0 {
+            let mut seg_scratch = idx.clone();
+            seg_scratch.segments = Default::default();
+            seg_scratch.flushing = Vec::new();
+            seg_scratch.docs = Default::default();
+            seg_scratch.doc_values = Default::default();
+            seg_scratch.order = Vec::new().into();
+            for seg in idx.segments.visible_segments() {
+                let live_bits = seg.live.snapshot();
+                for d in 0..seg.num_docs() {
+                    let w = live_bits.get((d / 64) as usize).copied().unwrap_or(0);
+                    if (w & (1u64 << (d % 64))) == 0 {
+                        continue;
+                    }
+                    let Ok(id) = seg.read_id(d) else { continue };
+                    if !counted_ids.insert(id.clone()) {
+                        continue;
+                    }
+                    let sh = match seg.routing(d).filter(|r| !r.is_empty()) {
+                        Some(r) => idx.shard_for(&id, r),
+                        None => idx.shard_for(&id, ""),
+                    };
+                    if let Some(ref active_set) = active_shard_set {
+                        if !active_set.contains(&sh) {
+                            continue;
+                        }
+                    }
+                    if let Some(ps) = &pref_shards {
+                        if !ps.contains(&sh) {
+                            continue;
+                        }
+                    }
+                    if let Some(tokens) = &routing_tokens {
+                        if !tokens.iter().any(|t| idx.routing_shards(t).contains(&sh)) {
+                            continue;
+                        }
+                    }
+                    let Ok(raw) = seg.read_source_bytes(d) else { continue };
+                    let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&raw) else { continue };
+                    let _ = crate::mapping::fields::compute_doc_values(&mut seg_scratch, &id, &mut obj);
+                    let doc_val = Value::Object(obj);
+                    match eval_doc(&seg_scratch, &id, &doc_val, &extra, &qm) {
+                        Ok((matched, _)) => {
+                            if matched {
+                                total += 1;
+                            }
+                        }
+                        Err(e) => {
+                            if e.typ == "parsing_exception" && e.reason.starts_with("unknown query") {
+                                return err_response(e);
+                            }
+                            let reason = if let (Some(a), Some(b)) =
+                                (e.reason.find('['), e.reason.find(']'))
+                            {
+                                let inner = &e.reason[a + 1..b];
+                                format!("failed to create query: For input string: \"{}\"", inner)
+                            } else {
+                                format!("failed to create query: {}", e.reason)
+                            };
+                            let mut out = ApiError::new(
+                                "search_phase_execution_exception",
+                                "all shards failed",
+                                400,
+                            );
+                            let cause = ApiError::new("query_shard_exception", &reason, 400);
+                            out.root_cause = Some(Box::new(cause.clone()));
+                            out.caused_by = Some(Box::new(cause));
+                            return err_response(out);
+                        }
+                    }
+                    seg_scratch.doc_values.remove(&id);
                 }
             }
         }
@@ -2699,7 +2772,7 @@ fn check_meta_seq(meta: &Option<Map<String, Value>>, idx: &Index, id: &str) -> O
     let Some(seqv) = m.get("if_seq_no") else { return None; };
     let want = seqv.as_i64().unwrap_or(-1);
     let want_term = m.get("if_primary_term").and_then(|v| v.as_i64()).unwrap_or(0);
-    let cur = idx.seq_nos.get(id).copied().unwrap_or(-1);
+    let cur = idx.current_seq_no(id).unwrap_or(-1);
     if cur != want || want_term != 1 {
         return Some(ApiError::new(
             "version_conflict_engine_exception",
@@ -3065,7 +3138,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 items.push(bulk_err_api("delete", &idx_name, &doc_id, &e));
                 continue;
             }
-            let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
+            let old_ver = idx.current_version(&doc_id);
             let planned = match version_plan_meta(&meta, old_ver) {
                 Ok(v) => v,
                 Err(e) => {
@@ -3075,7 +3148,9 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 }
             };
             crate::model::visibility::before_write(idx, &doc_id);
-            let existed = idx.docs.remove(&doc_id).is_some();
+            let existed_mem = idx.docs.remove(&doc_id).is_some();
+            let existed_disk = idx.kill_disk_doc(&doc_id);
+            let existed = existed_mem || existed_disk;
             idx.pending.remove(&doc_id);
             idx.routing.remove(&doc_id);
             crate::mapping::fields::remove_doc_values(idx, &doc_id);
@@ -3161,8 +3236,10 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 items.push(bulk_err_api("update", &idx_name, &doc_id, &e));
                 continue;
             }
-            let existing = idx.docs.get(&doc_id).and_then(|d| d.as_object()).cloned();
-            let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
+            let existing = idx
+                .read_live_doc(&doc_id, true)
+                .and_then(|l| l.doc.as_object().cloned());
+            let old_ver = idx.current_version(&doc_id);
             let has_upsert = wrapper.get("upsert").is_some();
             let doc_as_upsert = wrapper.get("doc_as_upsert").and_then(|v| v.as_bool()).unwrap_or(false);
             if existing.is_none() && !has_upsert && !doc_as_upsert {
@@ -3244,6 +3321,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             if deleted {
                 crate::model::visibility::before_write(idx, &doc_id);
                 idx.docs.remove(&doc_id);
+                idx.kill_disk_doc(&doc_id);
                 idx.raw_sources.remove(&doc_id);
                 crate::mapping::fields::remove_doc_values(idx, &doc_id);
                 seq = idx.index_total;
@@ -3261,7 +3339,8 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 }
                 seq = idx.index_total;
                 version = old_ver + 1;
-                if existing.is_none() {
+                if !idx.docs.contains_key(&doc_id) {
+                    idx.kill_disk_doc(&doc_id);
                     crate::model::visibility::push_order(idx, &doc_id);
                 }
                 idx.versions.insert(doc_id.clone(), version);
@@ -3565,8 +3644,8 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             items.push(bulk_err_api(&op, &idx.name, &doc_id, &e));
             continue;
         }
-        let exists = idx.docs.contains_key(&doc_id);
-        let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
+        let exists = idx.has_live_doc(&doc_id);
+        let old_ver = idx.current_version(&doc_id);
         let planned = match version_plan_meta(&meta, if exists || idx.versions.contains_key(&doc_id) { old_ver } else { -1 }) {
             Ok(v) => v,
             Err(e) => {
@@ -3577,7 +3656,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
         };
         if op == "create" && exists {
             has_errors = true;
-            let cur = idx.versions.get(&doc_id).copied().unwrap_or(1);
+            let cur = old_ver.max(1);
             items.push(bulk_err(
                 "create",
                 &idx_name,
@@ -3588,9 +3667,13 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             ));
             continue;
         }
-        if !exists {
+        if exists && !idx.docs.contains_key(&doc_id) {
+            idx.kill_disk_doc(&doc_id);
+        }
+        if !idx.docs.contains_key(&doc_id) {
             crate::model::visibility::push_order(idx, &doc_id);
         }
+        idx.memtable_bytes += doc_line.len();
         let seq = idx.index_total;
         idx.versions.insert(doc_id.clone(), planned);
         idx.seq_nos.insert(doc_id.clone(), seq);
@@ -3657,6 +3740,52 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
     }
     for name in written_indices {
         crate::model::visibility::refresh(store.indices.get_mut(&name).unwrap());
+    }
+    // Flush oversized memtables from general handle_bulk (multi-node, RBAC, pipelines, dynamic mappings).
+    let flush_docs = crate::model::segments::memtable_flush_docs(crate::http::memory_breaker::budget_bytes());
+    if flush_docs > 0 {
+        if let Some(seg_root) = crate::storage::segments_root() {
+            let flush_bytes = 32usize << 20;
+            let to_flush: Vec<String> = store
+                .indices
+                .iter()
+                .filter(|(_, idx)| idx.docs.len() >= flush_docs || idx.memtable_bytes >= flush_bytes)
+                .map(|(n, _)| n.clone())
+                .collect();
+            if !to_flush.is_empty() {
+                let mut flushed_any = false;
+                {
+                    let _mguard = crate::model::segments::SEG_MERGE_MU
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for n in to_flush {
+                        if let Some(idx) = store.indices.get_mut(&n) {
+                            match crate::search::seg_search::flush_memtable(idx, &seg_root) {
+                                Ok(true) => flushed_any = true,
+                                Ok(false) => {}
+                                Err(_) => {
+                                    return err_response(ApiError::new(
+                                        "io_exception",
+                                        "Failed to flush segment to disk",
+                                        503,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if flushed_any {
+                    if crate::storage::compact_after_segment_flush(store).is_err() {
+                        return err_response(ApiError::new(
+                            "io_exception",
+                            "Storage journal is unavailable",
+                            503,
+                        ));
+                    }
+                    crate::http::memory_breaker::trim_allocator();
+                }
+            }
+        }
     }
     let mut resp = Map::with_capacity(4);
     resp.insert("took".to_string(), json!(1));
@@ -4001,13 +4130,31 @@ pub(crate) fn try_fast_bulk(
                     if let Some(dm) = crate::search::seg_search::detach_pending_memtable(idx, &seg_root) {
                         detached_flush = Some(dm);
                     } else {
-                        flushed_seg = crate::search::seg_search::flush_memtable(idx, &seg_root).unwrap_or(false);
+                        let _mguard = crate::model::segments::SEG_MERGE_MU
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match crate::search::seg_search::flush_memtable(idx, &seg_root) {
+                            Ok(flushed) => flushed_seg = flushed,
+                            Err(_) => {
+                                return Some(err_response(ApiError::new(
+                                    "io_exception",
+                                    "Failed to flush segment to disk",
+                                    503,
+                                )));
+                            }
+                        }
                     }
                 }
             }
             if flushed_seg {
                 if persist {
-                    let _ = crate::storage::compact_after_segment_flush(&mut guard);
+                    if crate::storage::compact_after_segment_flush(&mut guard).is_err() {
+                        return Some(err_response(ApiError::new(
+                            "io_exception",
+                            "Storage journal is unavailable",
+                            503,
+                        )));
+                    }
                 }
                 crate::http::memory_breaker::trim_allocator();
             } else if detached_flush.is_none() && persist {
@@ -4027,41 +4174,113 @@ pub(crate) fn try_fast_bulk(
 
             // Lock-free segment build, disk write, and tiered merge outside store.write()!
             if let Some(dm) = detached_flush {
-                static SEG_MERGE_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
                 let idx_name = dm.idx_name.clone();
-                if let Ok((flushed_ids, seg)) = dm.write() {
-                    let _mguard = SEG_MERGE_MU.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut merge_plan = {
-                        let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
-                        if let Some(idx) = guard.indices.get_mut(&idx_name) {
-                            for id in &flushed_ids {
-                                idx.segments.kill_id(id);
+                let seg_id = dm.seg_id;
+                let batch = dm.batch.clone();
+                match dm.write() {
+                    Ok((flushed_ids, seg)) => {
+                        let _mguard = crate::model::segments::SEG_MERGE_MU
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        // Replay any deletes/overwrites that hit this in-flight batch while it wrote off-lock.
+                        let inflight_kills = batch.killed_ids();
+                        if !inflight_kills.is_empty() {
+                            let mut dirty = false;
+                            for kid in &inflight_kills {
+                                if let Some(d) = seg.find_live_id(kid) {
+                                    if seg.live.kill(d) {
+                                        dirty = true;
+                                    }
+                                }
                             }
-                            let _ = idx.segments.add_segment_only(seg, false);
-                            idx.segments.plan_merge()
-                        } else {
-                            None
-                        }
-                    };
-                    while let Some((dir, new_id, new_tier, sources)) = merge_plan {
-                        match crate::model::segments::merge_segments(&dir, new_id, new_tier, &sources) {
-                            Ok(merged) => {
-                                let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
-                                merge_plan = if let Some(idx) = guard.indices.get_mut(&idx_name) {
-                                    let _ = idx.segments.commit_merge(sources, merged);
-                                    idx.segments.plan_merge()
-                                } else {
-                                    None
-                                };
+                            if dirty && seg.live.persist().is_err() {
+                                return Some(err_response(ApiError::new(
+                                    "io_exception",
+                                    "Failed to persist segment delete bits",
+                                    503,
+                                )));
                             }
-                            Err(_) => break,
                         }
+                        let mut merge_plan = {
+                            let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(idx) = guard.indices.get_mut(&idx_name) {
+                                // Also kill any IDs newly written into idx.docs while we were writing off-lock.
+                                let mut mem_overwrites = false;
+                                for id in idx.docs.keys() {
+                                    if let Some(d) = seg.find_live_id(id) {
+                                        if seg.live.kill(d) {
+                                            mem_overwrites = true;
+                                        }
+                                    }
+                                }
+                                if mem_overwrites && seg.live.persist().is_err() {
+                                    return Some(err_response(ApiError::new(
+                                        "io_exception",
+                                        "Failed to persist segment delete bits",
+                                        503,
+                                    )));
+                                }
+                                idx.segments.kill_ids(&flushed_ids);
+                                if idx.segments.add_segment_only(seg, false).is_err() {
+                                    return Some(err_response(ApiError::new(
+                                        "io_exception",
+                                        "Failed to commit segment manifest",
+                                        503,
+                                    )));
+                                }
+                                idx.flushing.retain(|b| b.seg_id != seg_id);
+                                idx.segments.plan_merge()
+                            } else {
+                                None
+                            }
+                        };
+                        while let Some((dir, new_id, new_tier, sources)) = merge_plan {
+                            match crate::model::segments::merge_segments_with_snapshots(
+                                &dir, new_id, new_tier, &sources,
+                            ) {
+                                Ok((merged, live_snapshots)) => {
+                                    let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                                    merge_plan = if let Some(idx) = guard.indices.get_mut(&idx_name) {
+                                        if idx.segments.commit_merge(sources, &live_snapshots, merged).is_err() {
+                                            return Some(err_response(ApiError::new(
+                                                "io_exception",
+                                                "Failed to commit merged segment",
+                                                503,
+                                            )));
+                                        }
+                                        idx.segments.plan_merge()
+                                    } else {
+                                        None
+                                    };
+                                }
+                                Err(_) => {
+                                    return Some(err_response(ApiError::new(
+                                        "io_exception",
+                                        "Failed to merge disk segments",
+                                        503,
+                                    )));
+                                }
+                            }
+                        }
+                        if persist {
+                            let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                            if crate::storage::compact_after_segment_flush(&mut guard).is_err() {
+                                return Some(err_response(ApiError::new(
+                                    "io_exception",
+                                    "Storage journal is unavailable",
+                                    503,
+                                )));
+                            }
+                        }
+                        crate::http::memory_breaker::trim_allocator();
                     }
-                    if persist {
-                        let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
-                        let _ = crate::storage::compact_after_segment_flush(&mut guard);
+                    Err(_) => {
+                        return Some(err_response(ApiError::new(
+                            "io_exception",
+                            "Failed to write disk segment",
+                            503,
+                        )));
                     }
-                    crate::http::memory_breaker::trim_allocator();
                 }
             }
         }
@@ -4817,7 +5036,17 @@ fn byq_matched(store: &Store, target: &str, req: &Req, body: &Map<String, Value>
     }
     crate::search::request::resolve_terms_lookups_value(store, &mut query)?;
     let qm = query.as_object().cloned().unwrap_or_default();
-    let idx = &store.indices[target];
+    let orig_idx = &store.indices[target];
+    let hydrated;
+    let idx = if orig_idx.segments.visible_live_count() > 0 {
+        hydrated = crate::search::seg_search::hydrate_visible_segments(
+            orig_idx,
+            crate::http::memory_breaker::budget_bytes(),
+        )?;
+        &hydrated
+    } else {
+        orig_idx
+    };
     let extra = precompute_doc_values(idx);
     let mut ids = Vec::new();
     if let Some(cands) = crate::search::index::candidates(idx, &qm, !extra.is_empty()) {
@@ -4908,7 +5137,7 @@ pub(crate) fn delete_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
     let view = crate::model::visibility::enter(store, std::slice::from_ref(&target));
     let matched = byq_matched(store, &target, req, &body, true);
     let snap_seq: std::collections::HashMap<String, i64> = match (&matched, store.indices.get(&target)) {
-        (Ok(ids), Some(idx)) => ids.iter().filter_map(|id| idx.seq_nos.get(id).map(|s| (id.clone(), *s))).collect(),
+        (Ok(ids), Some(idx)) => ids.iter().filter_map(|id| idx.current_seq_no(id).map(|s| (id.clone(), s))).collect(),
         _ => std::collections::HashMap::new(),
     };
     crate::model::visibility::leave(store, view);
@@ -4940,9 +5169,11 @@ pub(crate) fn delete_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
             continue;
         }
         crate::model::visibility::before_write(idx, id);
-        if idx.docs.remove(id).is_some() {
+        let removed_mem = idx.docs.remove(id).is_some();
+        let removed_disk = idx.kill_disk_doc(id);
+        if removed_mem || removed_disk {
             crate::mapping::fields::remove_doc_values(idx, id);
-            let old_ver = idx.versions.get(id).copied().unwrap_or(1);
+            let old_ver = idx.current_version(id).max(1);
             let seq = idx.index_total;
             idx.versions.insert(id.clone(), old_ver + 1);
             idx.seq_nos.insert(id.clone(), seq);
@@ -5005,7 +5236,7 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
     let view = crate::model::visibility::enter(store, std::slice::from_ref(&target));
     let matched = byq_matched(store, &target, req, &body, false);
     let snap_seq: std::collections::HashMap<String, i64> = match (&matched, store.indices.get(&target)) {
-        (Ok(ids), Some(idx)) => ids.iter().filter_map(|id| idx.seq_nos.get(id).map(|s| (id.clone(), *s))).collect(),
+        (Ok(ids), Some(idx)) => ids.iter().filter_map(|id| idx.current_seq_no(id).map(|s| (id.clone(), s))).collect(),
         _ => std::collections::HashMap::new(),
     };
     crate::model::visibility::leave(store, view);
@@ -5048,11 +5279,11 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
             }
             continue;
         }
-        let old = match store.indices.get(&target).and_then(|i| i.docs.get(id)).and_then(|d| d.as_object()).cloned() {
+        let old = match store.indices.get(&target).and_then(|i| i.read_live_doc(id, true)).and_then(|l| l.doc.as_object().cloned()) {
             Some(d) => d,
             None => continue,
         };
-        let old_ver = store.indices.get(&target).and_then(|i| i.versions.get(id)).copied().unwrap_or(1);
+        let old_ver = store.indices.get(&target).map(|i| i.current_version(id).max(1)).unwrap_or(1);
         let mut cur = old.clone();
         let mut op = String::new();
         if let Some(raw) = &script_raw {
@@ -5077,6 +5308,7 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
             let idx = store.indices.get_mut(&target).unwrap();
             crate::model::visibility::before_write(idx, id);
             idx.docs.remove(id);
+            idx.kill_disk_doc(id);
             crate::mapping::fields::remove_doc_values(idx, id);
             let seq = idx.index_total;
             idx.versions.insert(id.clone(), old_ver + 1);
@@ -5107,6 +5339,7 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
                         let idx = store.indices.get_mut(&target).unwrap();
                         crate::model::visibility::before_write(idx, id);
                         idx.docs.remove(id);
+                        idx.kill_disk_doc(id);
                         idx.raw_sources.remove(id);
                         crate::mapping::fields::remove_doc_values(idx, id);
                         deleted += 1;
@@ -5138,6 +5371,10 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
             continue;
         }
         let seq = idx.index_total;
+        if !idx.docs.contains_key(id) {
+            idx.kill_disk_doc(id);
+            crate::model::visibility::push_order(idx, id);
+        }
         idx.versions.insert(id.clone(), old_ver + 1);
         idx.seq_nos.insert(id.clone(), seq);
         idx.index_total += 1;

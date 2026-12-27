@@ -241,13 +241,28 @@ pub fn validate_remote_cluster_settings(
     Ok(())
 }
 
+pub fn handle_remote_info_shared(shared: &crate::http::Shared, req: &Req) -> Response {
+    if req.method != "GET" && req.method != "HEAD" {
+        return method_not_allowed(req, &["GET"]);
+    }
+    let remotes = {
+        let guard = shared.read().unwrap_or_else(|e| e.into_inner());
+        remote_clusters(&guard)
+    };
+    probe_remote_info_unlocked(&remotes)
+}
+
 pub fn handle_remote_info_ccs(store: &Store, req: &Req) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }
     let remotes = remote_clusters(store);
+    probe_remote_info_unlocked(&remotes)
+}
+
+fn probe_remote_info_unlocked(remotes: &BTreeMap<String, RemoteClusterConfig>) -> Response {
     let mut out = Map::new();
-    for (alias, cfg) in &remotes {
+    for (alias, cfg) in remotes {
         if cfg.mode == "proxy" {
             let ok = crate::cluster::probe_remote(&cfg.proxy_address).is_some();
             let sockets = if ok { 18 } else { 0 };
@@ -814,6 +829,17 @@ pub fn execute_ccs_search(
     let minimize_rt = ccs_minimize_roundtrips(req);
 
     for (alias, indices) in &remote_targets {
+        if let Some(ref access) = req.index_access {
+            for idx_pat in indices {
+                let qualified = format!("{alias}:{idx_pat}");
+                if !access.allowed(crate::http::security::SEARCH, &qualified)
+                    && !access.allowed(crate::http::security::SEARCH, idx_pat)
+                {
+                    let err = access.denied(crate::http::security::SEARCH);
+                    return Some((err.status, err.to_value()));
+                }
+            }
+        }
         let Some(cfg) = remotes.get(alias) else {
             continue;
         };
@@ -917,6 +943,298 @@ pub fn execute_ccs_search(
     Some((200, out))
 }
 
+/// Runs Cross-Cluster Search (`GET|POST /{spec}/_search` with `alias:index`)
+/// releasing the store lock before fanning out outbound HTTP requests to remotes.
+pub fn try_handle_ccs_search_shared(
+    shared: &crate::http::Shared,
+    req: &Req,
+    spec: &str,
+) -> Option<Response> {
+    if !spec.contains(':') {
+        return None;
+    }
+    let (
+        remotes,
+        remote_targets,
+        body_val,
+        orig_from,
+        orig_size,
+        sub_body_bytes,
+        mut total_shards,
+        mut succ_shards,
+        mut skip_shards,
+        mut fail_shards,
+        mut clusters_total,
+        mut clusters_succ,
+        mut clusters_skip,
+        mut total_hits,
+        mut max_score,
+        mut all_hits,
+        mut partial_aggs,
+    ) = {
+        let store = shared.read().unwrap_or_else(|e| e.into_inner());
+        let remotes = remote_clusters(&store);
+        if remotes.is_empty() {
+            return None;
+        }
+        let (local_targets, remote_targets) = split_ccs_targets(spec, &remotes);
+        if remote_targets.is_empty() {
+            return None;
+        }
+        if let Some(err) = validate_ccs_params(req) {
+            return Some(json_response(err.status, err.to_value()));
+        }
+        let body_val: Value = if !req.body.is_empty() {
+            match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = ApiError::new("json_parse_exception", &format!("{e}"), 400);
+                    return Some(json_response(err.status, err.to_value()));
+                }
+            }
+        } else {
+            json!({})
+        };
+        let orig_from = body_val
+            .get("from")
+            .and_then(|v| v.as_u64())
+            .or_else(|| req.param("from").and_then(|s| s.parse().ok()))
+            .unwrap_or(0) as usize;
+        let orig_size = body_val
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .or_else(|| req.param("size").and_then(|s| s.parse().ok()))
+            .unwrap_or(10) as usize;
+        let mut sub_body = body_val.clone();
+        if let Some(obj) = sub_body.as_object_mut() {
+            if orig_from > 0 {
+                obj.insert("from".to_string(), json!(0));
+                obj.insert("size".to_string(), json!(orig_from + orig_size));
+            }
+        }
+        let sub_body_bytes = serde_json::to_vec(&sub_body).unwrap_or_else(|_| b"{}".to_vec());
+
+        let mut total_shards = 0i64;
+        let mut succ_shards = 0i64;
+        let mut skip_shards = 0i64;
+        let mut fail_shards = 0i64;
+        let mut clusters_total = 0i64;
+        let mut clusters_succ = 0i64;
+        let clusters_skip = 0i64;
+        let mut total_hits = 0i64;
+        let mut max_score: Option<f64> = None;
+        let mut all_hits: Vec<Value> = Vec::new();
+        let mut partial_aggs: Vec<(String, Map<String, Value>)> = Vec::new();
+
+        if !local_targets.is_empty() {
+            // If any local index has unrefreshed writes, let normal path refresh first.
+            if !store.indices.values().all(crate::model::visibility::quiescent) {
+                drop(store);
+                let mut wguard = shared.write().unwrap_or_else(|e| e.into_inner());
+                crate::model::visibility::scheduled_refresh(&mut wguard);
+                drop(wguard);
+                return try_handle_ccs_search_shared(shared, req, spec);
+            }
+            clusters_total += 1;
+            let local_spec = local_targets.join(",");
+            let o = match shared::parse_resolve_params(req, shared::ResolveOpts2::default()) {
+                Ok(o) => o,
+                Err(e) => return Some(json_response(e.status, e.to_value())),
+            };
+            let names = match shared::resolve_spec2(&store, &local_spec, &o) {
+                Ok(n) => n,
+                Err(e) => return Some(json_response(e.status, e.to_value())),
+            };
+            let mut sub_req = Req {
+                method: "POST".to_string(),
+                path: format!("/{local_spec}/_search"),
+                query: req
+                    .query
+                    .iter()
+                    .filter(|(k, _)| {
+                        k != "ccs_minimize_roundtrips"
+                            && k != "num_reduce_phases"
+                            && k != "from"
+                            && k != "size"
+                    })
+                    .cloned()
+                    .collect(),
+                headers: HeaderMap::new(),
+                body: sub_body_bytes.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                index_access: req.index_access.clone(),
+            };
+            if orig_from > 0 {
+                sub_req.query.push(("from".to_string(), "0".to_string()));
+                sub_req
+                    .query
+                    .push(("size".to_string(), (orig_from + orig_size).to_string()));
+            }
+            match crate::http::search::run_search(&store, &local_spec, &names, &sub_body, &sub_req) {
+                Ok(v) => {
+                    clusters_succ += 1;
+                    if let Some(sh) = v.get("_shards") {
+                        total_shards += json_int(sh.get("total"));
+                        succ_shards += json_int(sh.get("successful"));
+                        skip_shards += json_int(sh.get("skipped"));
+                        fail_shards += json_int(sh.get("failed"));
+                    }
+                    if let Some(hits_obj) = v.get("hits") {
+                        total_hits += json_int(hits_obj.get("total").and_then(|t| t.get("value")));
+                        if let Some(ms) = json_f64(hits_obj.get("max_score")) {
+                            max_score = Some(max_score.map_or(ms, |cur| cur.max(ms)));
+                        }
+                        if let Some(arr) = hits_obj.get("hits").and_then(|h| h.as_array()) {
+                            all_hits.extend(arr.iter().cloned());
+                        }
+                    }
+                    if let Some(aggs) = v.get("aggregations").and_then(|a| a.as_object()) {
+                        partial_aggs.push((String::new(), aggs.clone()));
+                    }
+                }
+                Err(e) => return Some(json_response(e.status, e.to_value())),
+            }
+        }
+        (
+            remotes,
+            remote_targets,
+            body_val,
+            orig_from,
+            orig_size,
+            sub_body_bytes,
+            total_shards,
+            succ_shards,
+            skip_shards,
+            fail_shards,
+            clusters_total,
+            clusters_succ,
+            clusters_skip,
+            total_hits,
+            max_score,
+            all_hits,
+            partial_aggs,
+        )
+    };
+
+    // Remote portions run completely unlocked (zero store lock held during network I/O).
+    let qs = build_query_string(
+        &req.query,
+        &["ccs_minimize_roundtrips", "num_reduce_phases", "from", "size"],
+    );
+    let minimize_rt = ccs_minimize_roundtrips(req);
+
+    for (alias, indices) in &remote_targets {
+        if let Some(ref access) = req.index_access {
+            for idx_pat in indices {
+                let qualified = format!("{alias}:{idx_pat}");
+                if !access.allowed(crate::http::security::SEARCH, &qualified)
+                    && !access.allowed(crate::http::security::SEARCH, idx_pat)
+                {
+                    let err = access.denied(crate::http::security::SEARCH);
+                    return Some(json_response(err.status, err.to_value()));
+                }
+            }
+        }
+        let Some(cfg) = remotes.get(alias) else {
+            continue;
+        };
+        clusters_total += 1;
+        let Some(http_addr) = resolve_remote_http_addr(cfg) else {
+            if cfg.skip_unavailable {
+                clusters_skip += 1;
+                continue;
+            }
+            return Some(json_response(500, connect_transport_err(cfg)));
+        };
+        let remote_spec = indices.join(",");
+        let path_q = format!("/{remote_spec}/_search{qs}");
+        let Some((status, resp_bytes)) =
+            crate::cluster::remote_http_request(&http_addr, "POST", &path_q, &sub_body_bytes)
+        else {
+            if cfg.skip_unavailable {
+                clusters_skip += 1;
+                continue;
+            }
+            return Some(json_response(500, connect_transport_err(cfg)));
+        };
+        let resp_val: Value = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| json!({}));
+        if status >= 400 {
+            return Some(json_response(status, resp_val));
+        }
+        clusters_succ += 1;
+        if let Some(sh) = resp_val.get("_shards") {
+            total_shards += json_int(sh.get("total"));
+            succ_shards += json_int(sh.get("successful"));
+            skip_shards += json_int(sh.get("skipped"));
+            fail_shards += json_int(sh.get("failed"));
+        }
+        if let Some(hits_obj) = resp_val.get("hits") {
+            total_hits += json_int(hits_obj.get("total").and_then(|t| t.get("value")));
+            if let Some(ms) = json_f64(hits_obj.get("max_score")) {
+                max_score = Some(max_score.map_or(ms, |cur| cur.max(ms)));
+            }
+            if let Some(arr) = hits_obj.get("hits").and_then(|h| h.as_array()) {
+                let mut cloned = arr.clone();
+                prefix_hit_indices(&mut cloned, alias);
+                all_hits.extend(cloned);
+            }
+        }
+        if let Some(aggs) = resp_val.get("aggregations").and_then(|a| a.as_object()) {
+            partial_aggs.push((alias.clone(), aggs.clone()));
+        }
+    }
+
+    sort_merged_hits(&mut all_hits, &body_val);
+    let sliced: Vec<Value> = if orig_from >= all_hits.len() || orig_size == 0 {
+        vec![]
+    } else {
+        let end = (orig_from + orig_size).min(all_hits.len());
+        all_hits[orig_from..end].to_vec()
+    };
+
+    let mut out = json!({
+        "took": 1,
+        "timed_out": false,
+        "_shards": {
+            "total": total_shards,
+            "successful": succ_shards,
+            "skipped": skip_shards,
+            "failed": fail_shards,
+        },
+        "_clusters": {
+            "total": clusters_total,
+            "successful": clusters_succ,
+            "skipped": clusters_skip,
+        },
+        "hits": {
+            "total": {"value": total_hits, "relation": "eq"},
+            "max_score": match max_score {
+                Some(ms) => json!(ms),
+                None => Value::Null,
+            },
+            "hits": sliced,
+        },
+    });
+    if minimize_rt {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("num_reduce_phases".to_string(), json!(3));
+        }
+    }
+    if let Some(agg_defs) = body_val
+        .get("aggs")
+        .or_else(|| body_val.get("aggregations"))
+        .and_then(|v| v.as_object())
+    {
+        if !agg_defs.is_empty() {
+            let merged_aggs = merge_ccs_aggs(agg_defs, &partial_aggs);
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("aggregations".to_string(), Value::Object(merged_aggs));
+            }
+        }
+    }
+    Some(json_response(200, out))
+}
+
 pub fn handle_ccs_search(store: &Store, req: &Req, spec: &str) -> Option<Response> {
     let (status, val) = execute_ccs_search(store, req, spec, None)?;
     Some(json_response(status, val))
@@ -979,6 +1297,16 @@ pub fn handle_ccs_count(store: &mut Store, req: &Req, spec: &str) -> Option<Resp
 
     let qs = build_query_string(&req.query, &[]);
     for (alias, indices) in &remote_targets {
+        if let Some(ref access) = req.index_access {
+            for idx_pat in indices {
+                let qualified = format!("{alias}:{idx_pat}");
+                if !access.allowed(crate::http::security::SEARCH, &qualified)
+                    && !access.allowed(crate::http::security::SEARCH, idx_pat)
+                {
+                    return Some(err_response(access.denied(crate::http::security::SEARCH)));
+                }
+            }
+        }
         let Some(cfg) = remotes.get(alias) else {
             continue;
         };
@@ -1092,6 +1420,16 @@ pub fn handle_ccs_field_caps(store: &mut Store, req: &Req, spec: &str) -> Option
 
     let qs = build_query_string(&req.query, &[]);
     for (alias, indices) in &remote_targets {
+        if let Some(ref access) = req.index_access {
+            for idx_pat in indices {
+                let qualified = format!("{alias}:{idx_pat}");
+                if !access.allowed(crate::http::security::SEARCH, &qualified)
+                    && !access.allowed(crate::http::security::SEARCH, idx_pat)
+                {
+                    return Some(err_response(access.denied(crate::http::security::SEARCH)));
+                }
+            }
+        }
         let Some(cfg) = remotes.get(alias) else {
             continue;
         };
@@ -1236,6 +1574,16 @@ pub fn handle_ccs_resolve_index(store: &mut Store, req: &Req, spec: &str) -> Opt
 
     let qs = build_query_string(&req.query, &[]);
     for (alias, indices) in &remote_targets {
+        if let Some(ref access) = req.index_access {
+            for idx_pat in indices {
+                let qualified = format!("{alias}:{idx_pat}");
+                if !access.allowed(crate::http::security::SEARCH, &qualified)
+                    && !access.allowed(crate::http::security::SEARCH, idx_pat)
+                {
+                    return Some(err_response(access.denied(crate::http::security::SEARCH)));
+                }
+            }
+        }
         let Some(cfg) = remotes.get(alias) else {
             continue;
         };

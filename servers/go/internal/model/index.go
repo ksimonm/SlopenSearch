@@ -217,6 +217,16 @@ func (idx *Index) LiveDocCount() int {
 	return n
 }
 
+// StoreBytes returns the estimated byte size across memtable and disk segments.
+func (idx *Index) StoreBytes() int64 {
+	var total int64
+	if idx.Segments != nil {
+		total += idx.Segments.DiskBytes()
+	}
+	total += int64(len(idx.Docs) * 256)
+	return total
+}
+
 // VisibleDocCount returns the total refreshed live documents.
 func (idx *Index) VisibleDocCount() int {
 	n := len(idx.Docs) - len(idx.Pending)

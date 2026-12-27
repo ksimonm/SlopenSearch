@@ -56,7 +56,7 @@ jobs:
         working-directory: servers/go
         run: |
           go vet ./...
-          go test ./...
+          go test -race ./...
           go build -o "$RUNNER_TEMP/slopensearch" .
       - name: Cache Rust build
         if: matrix.engine == 'rust'
@@ -67,6 +67,7 @@ jobs:
         if: matrix.engine == 'rust'
         working-directory: servers/rust
         run: |
+          cargo clippy --all-targets --locked -- -D clippy::correctness
           cargo test --release --locked
           cargo build --release --locked
           cp target/release/slopensearch "$RUNNER_TEMP/slopensearch"

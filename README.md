@@ -24,17 +24,18 @@ OpenSearch 3.10.1 (Lucene 10.6.0).
   semantics, and Lucene 10.6.0 analysis behavior.
 - **Enterprise features built in (zero plugins required):**
   - **Hybrid Search & Vectors:** BM25 + HNSW k-NN + `phase_results_processors` (`normalization-processor`, RRF `score-ranker-processor`).
-  - **Security & Auth:** Native TLS/mTLS, PBKDF2 Basic Auth, HS256 **JWT/OIDC** Bearer auth, persistent **RBAC API** (`/_plugins/_security/api/roles|rolesmapping|internalusers`), and CORS.
-  - **Operations & Observability:** **Alerting** (`/_plugins/_alerting/monitors` with webhook actions), **ISM** (`/_plugins/_ism`), **SQL & PPL** (`/_plugins/_sql`, `/_plugins/_ppl`), **Snapshots** (`/_snapshot` `fs` & S3-compatible AWS SigV4), Prometheus `/_metrics`, and **OpenSearch Dashboards** support ([Compose stack](examples/dashboards/docker-compose.yml)).
-  - **Multi-Node & Cross-DC:** Zone awareness, forced awareness, decommission, Cross-Cluster Search (CCS), **Cross-Cluster Replication (CCR)** (`/_plugins/_replication/*`), and built-in cross-DC WAN latency simulation.
-- **Drop-in configuration & packaging:** Prebuilt binaries for **Linux, macOS, and Windows** (Go & Rust), ~26 MB Docker images (`ghcr.io/ksimonm/slopensearch`), zero-config startup (`./slopensearch`), optional `opensearch.yml` (`--config` / `OPENSEARCH_PATH_CONF` / `-Ekey=value`), [Helm chart](charts/slopensearch/Chart.yaml), [Fluent Bit + Grafana logging stack](examples/logging-stack/docker-compose.yaml), and [RAG demo](examples/rag-hybrid-search/demo.py).
+  - **Security & Auth:** Native TLS/mTLS, 600k-round PBKDF2 Basic Auth (with concurrency-bounded DoS protection), HS256 **JWT/OIDC** Bearer auth, live persistent **RBAC API** (`/_plugins/_security/api/roles|rolesmapping|internalusers` + `/account`), alias/CCS/multi-node `IndexAccess` enforcement, SSRF-guarded webhooks, `path.repo` allowlisting, and spec-compliant CORS.
+  - **Operations & Observability:** **Alerting** (`/_plugins/_alerting/monitors` with webhook actions), **ISM** (`/_plugins/_ism`), **SQL & PPL** (`/_plugins/_sql`, `/_plugins/_ppl`), **Snapshots** (`/_snapshot` `fs` & HTTPS/SigV4 S3 with `ListObjectsV2` pagination), Prometheus `/_metrics`, and **OpenSearch Dashboards** support ([Compose stack](examples/dashboards/docker-compose.yml)).
+  - **Multi-Node & Cross-DC:** Raft `op_seq` log-completeness elections, `opLog` gap detection, DNS transport + separate bind/publish addresses (`SLOP_TRANSPORT_PUBLISH_HOST`), zone awareness, forced awareness, decommission, Cross-Cluster Search (CCS), **Cross-Cluster Replication (CCR)** (`/_plugins/_replication/*`), and built-in cross-DC WAN latency simulation.
+- **Drop-in configuration & packaging:** Prebuilt binaries for **Linux, macOS, and Windows** (Go with `LockFileEx` & Rust), ~26 MB Docker images (`ghcr.io/ksimonm/slopensearch` with `ca-certificates` & `HEALTHCHECK`), zero-config startup (`./slopensearch`), optional `opensearch.yml` (`--config` / `OPENSEARCH_PATH_CONF` / `-Ekey=value`), hardened [Helm chart](charts/slopensearch/Chart.yaml) (non-root `securityContext`, `existingSecret`, StatefulSet headless DNS), [Fluent Bit + Grafana logging stack](examples/logging-stack/docker-compose.yaml), and [RAG demo](examples/rag-hybrid-search/demo.py).
 
 ## Status
 
-Verified against OpenSearch 3.10.1 (Lucene 10.6.0) on both Go and Rust (including throttled 25% CPU CI stress tests):
+Verified against OpenSearch 3.10.1 (Lucene 10.6.0) on both Go (`go test -race ./...`) and Rust (`cargo clippy -- -D clippy::correctness` + 53 native unit tests):
 
 | Test suite | Go | Rust |
 |---|---:|---:|
+| Native unit & race/lint checks | `go vet` + `go test -race` passed | `clippy::correctness` + 53 passed |
 | Single-node REST, 4 parallel workers | 8,303 passed | 8,303 passed |
 | Crash recovery with `SIGKILL` (`test_95`, incl. ISM/RBAC/Alerting) | 32 passed | 32 passed |
 | Multi-node cluster & shard routing (`test_96`) | 148 passed | 148 passed |
@@ -75,6 +76,15 @@ immutable disk segments without decompressing `_source`:
 
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
 WAL + snapshots and survive `SIGKILL`; pass `SLOP_IN_MEMORY=true` for ephemeral in-memory runs.
+
+> [!NOTE]
+> **`v0.6.0` storage & query upgrades:** Rust replaced Snappy with a pure-Rust `lz4x` block codec
+> (cutting disk usage on repetitive 512 KiB log payloads by **105×** — from `29.43 MiB` to `0.28 MiB`
+> on 605 MiB raw JSON, a **2,184×** ratio) alongside zero-alloc single-term top-k (`1.36×` faster
+> `match_frequent`) and zero-copy scroll passthrough (`1.20×` faster `scroll`). Go wired `jsonv.Unmarshal`
+> and 1-syscall `randomID20` into bulk ingest (**265 MiB/s** on 512 KiB docs) and L2 `cutoffDist`
+> short-circuiting into k-NN. See [docs/tech-debt.md](docs/tech-debt.md) for the full `v0.6.0`
+> hardening summary.
 
 ### Recent compatibility improvements
 

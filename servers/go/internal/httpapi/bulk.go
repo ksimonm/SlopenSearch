@@ -49,9 +49,8 @@ type bulkAction struct {
 }
 
 func readBulkBody(r *http.Request) ([]byte, error) {
-	// Use Content-Length as a bounded allocation hint. The body can be longer
-	// after decompression, so still read to EOF.
-	if r.ContentLength <= 0 || r.ContentLength > 1<<20 {
+	// Use Content-Length as a bounded allocation hint (up to 32 MiB).
+	if r.ContentLength <= 0 || r.ContentLength > 32<<20 {
 		return io.ReadAll(r.Body)
 	}
 	var buf bytes.Buffer
@@ -230,18 +229,35 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 					Reason: "Validation Failed: 1: no requests added;"})
 				return
 			}
-			sourceReader.Reset(srcTrimmed)
-			if sourceDecoder == nil {
-				sourceDecoder = json.NewDecoder(&sourceReader)
-				sourceDecoder.UseNumber()
-			}
 			var srcAny any
-			start := sourceDecoder.InputOffset()
-			err := sourceDecoder.Decode(&srcAny)
-			// Reuse the decode buffer after consuming the entire line. Drop it
-			// after an error, trailing input, or an unusually large source.
-			if err != nil || sourceDecoder.InputOffset()-start != int64(len(srcTrimmed)) || len(srcTrimmed) > 64<<10 {
-				sourceDecoder = nil
+			var err error
+			if len(srcTrimmed) > 0 && srcTrimmed[0] == '{' {
+				var fastMap map[string]any
+				if ferr := jsonv.Unmarshal(srcTrimmed, &fastMap); ferr == nil {
+					srcAny = fastMap
+				} else {
+					sourceReader.Reset(srcTrimmed)
+					if sourceDecoder == nil {
+						sourceDecoder = json.NewDecoder(&sourceReader)
+						sourceDecoder.UseNumber()
+					}
+					start := sourceDecoder.InputOffset()
+					err = sourceDecoder.Decode(&srcAny)
+					if err != nil || sourceDecoder.InputOffset()-start != int64(len(srcTrimmed)) || len(srcTrimmed) > 64<<10 {
+						sourceDecoder = nil
+					}
+				}
+			} else {
+				sourceReader.Reset(srcTrimmed)
+				if sourceDecoder == nil {
+					sourceDecoder = json.NewDecoder(&sourceReader)
+					sourceDecoder.UseNumber()
+				}
+				start := sourceDecoder.InputOffset()
+				err = sourceDecoder.Decode(&srcAny)
+				if err != nil || sourceDecoder.InputOffset()-start != int64(len(srcTrimmed)) || len(srcTrimmed) > 64<<10 {
+					sourceDecoder = nil
+				}
 			}
 			if err != nil {
 				a.sourceErr = &apierr.Error{Type: "mapper_parsing_exception", Status: 400,
@@ -350,18 +366,20 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		firstItem = false
 		// Flush memtable to immutable disk segments when over doc or byte budget.
 		if flushDocs > 0 && segRoot != "" {
-			var chunkBytes int64
+			perIdxBytes := make(map[string]int64, 4)
 			for _, a := range chunk {
-				chunkBytes += int64(len(a.sourceRaw))
+				if a.indexName != "" && len(a.sourceRaw) > 0 {
+					perIdxBytes[a.indexName] += int64(len(a.sourceRaw))
+				}
 			}
 			needsFlush := false
 			s.mu.Lock()
-			for _, idx := range s.Indices {
-				if len(idx.Docs) > 0 {
-					idx.MemtableBytes += chunkBytes
-				}
-				if len(idx.Docs) >= flushDocs || (len(idx.Docs) > 0 && idx.MemtableBytes >= 32<<20) {
-					needsFlush = true
+			for idxName, added := range perIdxBytes {
+				if idx, ok := s.Indices[idxName]; ok && len(idx.Docs) > 0 {
+					idx.MemtableBytes += added
+					if len(idx.Docs) >= flushDocs || idx.MemtableBytes >= 32<<20 {
+						needsFlush = true
+					}
 				}
 			}
 			s.mu.Unlock()
@@ -369,8 +387,13 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			if needsFlush {
 				var detached []*search.DetachedMemtable
 				flushedSync := false
+				s.segMergeMu.Lock()
 				s.mu.Lock()
-				for _, idx := range s.Indices {
+				for idxName := range perIdxBytes {
+					idx, ok := s.Indices[idxName]
+					if !ok {
+						continue
+					}
 					if len(idx.Docs) >= flushDocs || (len(idx.Docs) > 0 && idx.MemtableBytes >= 32<<20) {
 						if dm := search.DetachPendingMemtable(idx, segRoot); dm != nil {
 							detached = append(detached, dm)
@@ -380,6 +403,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 					}
 				}
 				s.mu.Unlock()
+				s.segMergeMu.Unlock()
 
 				flushedAny := flushedSync
 				for _, dm := range detached {
@@ -392,9 +416,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 					s.mu.Lock()
 					var plan *model.MergePlan
 					if idx, ok := s.Indices[dm.IdxName]; ok && idx.Segments != nil {
-						for _, id := range dm.IDs {
-							idx.Segments.KillID(id)
-						}
+						idx.Segments.KillIDs(dm.IDs)
 						_ = idx.Segments.AddSegmentOnly(seg, false)
 						plan = idx.Segments.PlanMerge()
 					}
@@ -1507,7 +1529,5 @@ func bulkGetObject(idx *model.Index, id string, src map[string]any, seq int64, m
 }
 
 func reflectDeepEqual(a, b any) bool {
-	ab, err1 := json.Marshal(a)
-	bb, err2 := json.Marshal(b)
-	return err1 == nil && err2 == nil && string(ab) == string(bb)
+	return reflect.DeepEqual(a, b)
 }
