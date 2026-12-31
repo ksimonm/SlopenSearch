@@ -68,7 +68,7 @@ func TestDirectMetricsMatchGeneral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("direct Evaluate failed: %v", err)
 	}
-	docs := aggDocs(hits, idx, "")
+	docs := aggDocs(hits, nil, idx, "")
 	for name, raw := range aggsSpec {
 		want, err := evalOneAgg(name, raw.(map[string]any), docs, idx, "", false)
 		if err != nil {

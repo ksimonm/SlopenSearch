@@ -31,31 +31,47 @@ func (idx *Index) DocRawBytes(id string) ([]byte, bool) {
 }
 
 func (idx *Index) DocSource(id string) (map[string]any, bool) {
-	doc, live := idx.Docs[id]
+	doc, _, live := idx.docSource(id)
+	return doc, live
+}
+
+// DocSourceCopy is DocSource for a caller that changes the document.
+func (idx *Index) DocSourceCopy(id string) (map[string]any, bool) {
+	doc, shared, live := idx.docSource(id)
+	if shared {
+		doc, _ = jsonv.DeepCopy(doc).(map[string]any)
+	}
+	return doc, live
+}
+
+// docSource finds a live document's source; shared is whether the map is the
+// index's own rather than parsed for this call.
+func (idx *Index) docSource(id string) (doc map[string]any, shared, live bool) {
+	doc, live = idx.Docs[id]
 	if !live {
 		if idx.Segments != nil {
 			if seg, d, ok := idx.Segments.FindLive(id); ok {
 				if raw, err := seg.ReadSourceBytes(d); err == nil && len(raw) > 0 {
 					var m map[string]any
 					if err := jsonv.Unmarshal(raw, &m); err == nil && m != nil {
-						return m, true
+						return m, false, true
 					}
 				}
-				return map[string]any{}, true
+				return map[string]any{}, false, true
 			}
 		}
-		return nil, false
+		return nil, false, false
 	}
 	if doc != nil {
-		return doc, true
+		return doc, true, true
 	}
 	if raw := idx.CompactDocs[id]; len(raw) > 0 {
 		var m map[string]any
 		if err := jsonv.Unmarshal(raw, &m); err == nil && m != nil {
-			return m, true
+			return m, false, true
 		}
 	}
-	return map[string]any{}, true
+	return map[string]any{}, false, true
 }
 
 // SetDoc stores a parsed _source map for id and clears any compact representation.

@@ -190,11 +190,12 @@ locking would allow searches to continue while a different index is being writte
   field definition and the `dynamic` setting for every document; a per-thread cache of
   prepared field readers (per mapping generation, field and prefix) leaves only the
   per-document part.
-- *Simple* aggregation trees (`terms`, `histogram`, `date_histogram`, `range` and the
-  numeric metrics on mapped, non-nested fields, no scripts, one index) run on the stored
-  sources directly instead of deep copies with an injected `_id`; the ids they may need
-  come from a side table keyed by source address. Term and range buckets hold
-  references.
+- *Simple* aggregation trees (`terms`, `histogram`, `date_histogram`, `range`, `filter`,
+  `filters` and the numeric metrics on fields that every searched index maps, not nested,
+  no scripts) run on the stored sources directly instead of deep copies with an injected
+  `_id`; a side table keyed by source address gives each document's index and id. A field
+  is read as the document's own index maps it, and a `filter` evaluates its query on that
+  index's stored values, as a search does. Term and range buckets hold references.
 - Float metrics (`avg/min/max/sum/stats` on float, half_float, scaled_float) take the
   doc-value double directly instead of formatting it as Java double text and parsing it
   back (the text is chosen to round-trip, so the value is the same).
