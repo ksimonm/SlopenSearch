@@ -296,9 +296,11 @@ func unknownNameSuggestion(name string, allowed map[string]bool) string {
 		name  string
 	}
 	var candidates []candidate
-	for allowedName := range allowed {
-		if score := levenshteinSimilarity(name, allowedName); score > 0.5 {
-			candidates = append(candidates, candidate{score, allowedName})
+	for _, names := range []map[string]bool{allowed, responseParams} {
+		for allowedName := range names {
+			if score := levenshteinSimilarity(name, allowedName); score > 0.5 {
+				candidates = append(candidates, candidate{score, allowedName})
+			}
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {

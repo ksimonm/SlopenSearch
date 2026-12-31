@@ -283,7 +283,7 @@ pub fn carried_params(query: &[(String, String)]) -> Vec<(String, String)> {
     query
         .iter()
         .filter(|(k, _)| {
-            !matches!(
+            !crate::errors::RESPONSE_PARAMS.contains(&k.as_str()) && !matches!(
                 k.as_str(),
                 "scroll"
                     | "from"
@@ -291,10 +291,6 @@ pub fn carried_params(query: &[(String, String)]) -> Vec<(String, String)> {
                     | "request_cache"
                     | "search_pipeline"
                     | "verbose_pipeline"
-                    | "filter_path"
-                    | "pretty"
-                    | "human"
-                    | "error_trace"
             )
         })
         .cloned()

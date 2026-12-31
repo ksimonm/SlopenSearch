@@ -16,10 +16,10 @@ const CAT_ROOT_LISTING: &str = "=^.^=\n/_cat/allocation\n/_cat/segment_replicati
 
 fn cat_base_params() -> Vec<&'static str> {
     vec![
-        "v", "help", "h", "s", "format", "pretty", "bytes", "local",
+        "v", "help", "h", "s", "bytes", "local",
         "cluster_manager_timeout", "master_timeout", "expand_wildcards", "ignore_unavailable",
         "ts", "full_id", "label", "index", "actions", "detailed", "group_by", "node_id",
-        "pri", "name", "health", "include_unloaded_segments", "error_trace", "filter_path",
+        "pri", "name", "health", "include_unloaded_segments",
         "source", "time",
     ]
 }
@@ -573,7 +573,7 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
         return write_cat_help(endpoint);
     }
     for (name, _) in &req.query {
-        if !known.contains(&name.as_str()) {
+        if !crate::errors::known_param(&known, name) {
             return err_response(ApiError::bad(&format!(
                 "request [{}] contains unrecognized parameter: [{}]",
                 req.path, name

@@ -12,7 +12,6 @@ var explainKnownParams = map[string]bool{
 	"routing": true, "preference": true, "stored_fields": true,
 	"_source": true, "_source_includes": true, "_source_excludes": true,
 	"source": true, "source_content_type": true,
-	"pretty": true, "human": true, "error_trace": true, "filter_path": true, "format": true,
 }
 
 func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request, name, id string) {

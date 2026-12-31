@@ -16,8 +16,7 @@ import (
 var mgetParams = map[string]bool{
 	"realtime": true, "preference": true, "refresh": true, "routing": true,
 	"_source": true, "_source_includes": true, "_source_excludes": true,
-	"stored_fields": true, "error_trace": true, "human": true, "pretty": true,
-	"filter_path": true, "source": true, "source_content_type": true,
+	"stored_fields": true, "source": true, "source_content_type": true,
 }
 
 func validateMgetSourceFilters(includes, excludes []string) *apierr.Error {

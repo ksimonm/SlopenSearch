@@ -21,7 +21,6 @@ var byQueryParams = map[string]bool{
 	"q": true, "routing": true, "timeout": true, "wait_for_active_shards": true,
 	"wait_for_completion": true, "requests_per_second": true, "scroll": true,
 	"scroll_size": true, "search_timeout": true, "search_type": true,
-	"error_trace": true, "human": true, "pretty": true, "filter_path": true,
 	"ignore_unavailable": true, "allow_no_indices": true, "expand_wildcards": true,
 	"pipeline": true,
 }

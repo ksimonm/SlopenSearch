@@ -837,10 +837,6 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
                 "include_type_name",
                 "master_timeout",
                 "cluster_manager_timeout",
-                "pretty",
-                "human",
-                "error_trace",
-                "filter_path",
                 "source",
                 "source_content_type",
             ];
@@ -848,7 +844,7 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
                 .query
                 .iter()
                 .map(|(k, _)| k.as_str())
-                .filter(|k| !ALLOWED_PUT.contains(k))
+                .filter(|k| !crate::errors::known_param(ALLOWED_PUT, k))
                 .collect();
             if !bad.is_empty() {
                 bad.sort();
@@ -899,16 +895,12 @@ pub fn handle_legacy_template(store: &mut Store, req: &Req, rest: &[String]) -> 
             const ALLOWED_DEL: &[&str] = &[
                 "master_timeout",
                 "cluster_manager_timeout",
-                "pretty",
-                "human",
-                "error_trace",
-                "filter_path",
             ];
             let mut bad: Vec<&str> = req
                 .query
                 .iter()
                 .map(|(k, _)| k.as_str())
-                .filter(|k| !ALLOWED_DEL.contains(k))
+                .filter(|k| !crate::errors::known_param(ALLOWED_DEL, k))
                 .collect();
             if !bad.is_empty() {
                 bad.sort();

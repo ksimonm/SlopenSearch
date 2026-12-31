@@ -212,9 +212,18 @@ fn levenshtein_similarity(a: &str, b: &str) -> f64 {
     1.0 - prev[b.len()] as f64 / a.len().max(b.len()) as f64
 }
 
+/// The URL parameters that shape the response. They are read for every
+/// request, so no endpoint refuses them; the endpoints' own lists leave them out.
+pub const RESPONSE_PARAMS: [&str; 5] = ["pretty", "human", "error_trace", "filter_path", "format"];
+
+/// Whether an endpoint that reads the `allowed` URL parameters accepts `name`.
+pub fn known_param(allowed: &[&str], name: &str) -> bool {
+    allowed.contains(&name) || RESPONSE_PARAMS.contains(&name)
+}
+
 /// The error for a request's URL parameters that `allowed` does not hold.
 pub fn unknown_params(path: &str, query: &[(String, String)], allowed: &[&str]) -> Option<ApiError> {
-    let mut invalid: Vec<&str> = query.iter().map(|(k, _)| k.as_str()).filter(|k| !allowed.contains(k)).collect();
+    let mut invalid: Vec<&str> = query.iter().map(|(k, _)| k.as_str()).filter(|k| !known_param(allowed, k)).collect();
     invalid.sort_unstable();
     invalid.dedup();
     if invalid.is_empty() {
@@ -249,6 +258,7 @@ pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], k
 pub fn unknown_name_suggestion(name: &str, candidates: &[&str]) -> Option<String> {
     let mut scored: Vec<(f64, &str)> = candidates
         .iter()
+        .chain(&RESPONSE_PARAMS)
         .map(|candidate| (levenshtein_similarity(name, candidate), *candidate))
         .filter(|(score, _)| *score > 0.5)
         .collect();

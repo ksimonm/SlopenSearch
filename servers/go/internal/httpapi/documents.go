@@ -42,6 +42,18 @@ func (s *Server) resolveOrCreateWriteTarget(name string) (*model.Index, *apierr.
 	return s.createIndexInternal(name, map[string]any{}, false)
 }
 
+// responseParams shape the response and are read for every request, so no
+// endpoint refuses them; the endpoints' own parameter lists leave them out.
+var responseParams = map[string]bool{
+	"pretty": true, "human": true, "error_trace": true, "filter_path": true, "format": true,
+}
+
+// knownParam reports whether an endpoint that reads the allowed URL parameters
+// accepts name.
+func knownParam(allowed map[string]bool, name string) bool {
+	return allowed[name] || responseParams[name]
+}
+
 func unknownParams(r *http.Request, allowed map[string]bool) *apierr.Error {
 	return unknownQueryParams(r.URL.Path, r.URL.Query(), allowed)
 }
@@ -49,7 +61,7 @@ func unknownParams(r *http.Request, allowed map[string]bool) *apierr.Error {
 func unknownQueryParams(path string, query url.Values, allowed map[string]bool) *apierr.Error {
 	var bad []string
 	for k := range query {
-		if !allowed[k] {
+		if !knownParam(allowed, k) {
 			bad = append(bad, k)
 		}
 	}
@@ -257,29 +269,25 @@ var indexDocParams = map[string]bool{
 	"op_type": true, "version": true, "version_type": true, "if_seq_no": true,
 	"if_primary_term": true, "routing": true, "refresh": true, "timeout": true,
 	"wait_for_active_shards": true, "pipeline": true, "require_alias": true,
-	"error_trace": true, "human": true, "pretty": true, "filter_path": true,
 	"source": true, "source_content_type": true,
 }
 
 var getDocParams = map[string]bool{
 	"realtime": true, "version": true, "version_type": true, "routing": true,
 	"preference": true, "_source": true, "_source_includes": true, "_source_excludes": true,
-	"stored_fields": true, "refresh": true, "error_trace": true, "human": true,
-	"pretty": true, "filter_path": true, "format": true,
+	"stored_fields": true, "refresh": true,
 }
 
 var deleteDocParams = map[string]bool{
 	"version": true, "version_type": true, "if_seq_no": true, "if_primary_term": true,
 	"routing": true, "refresh": true, "timeout": true, "wait_for_active_shards": true,
-	"error_trace": true, "human": true, "pretty": true, "filter_path": true,
 }
 
 var updateDocParams = map[string]bool{
 	"if_seq_no": true, "if_primary_term": true, "routing": true, "refresh": true,
 	"retry_on_conflict": true, "timeout": true, "wait_for_active_shards": true,
 	"version": true, "version_type": true, "_source": true, "_source_includes": true,
-	"_source_excludes": true, "error_trace": true, "human": true, "pretty": true,
-	"filter_path": true,
+	"_source_excludes": true,
 }
 
 func storedFieldSet(idx *model.Index) map[string]bool {

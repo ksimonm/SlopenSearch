@@ -122,15 +122,10 @@ const HEALTH_KNOWN_PARAMS: &[&str] = &[
     "cluster_manager_timeout",
     "master_timeout",
     "local",
-    "human",
     "expand_wildcards",
     "ignore_unavailable",
     "allow_no_indices",
     "ignore_throttled",
-    "filter_path",
-    "pretty",
-    "format",
-    "error_trace",
     "ensure_node_weighed_in",
 ];
 
@@ -141,7 +136,7 @@ fn validate_known_params(req: &Req, known: &[&str], req_path: &str) -> Option<Ap
             continue;
         }
         seen.push(name.as_str());
-        if !known.contains(&name.as_str()) {
+        if !crate::errors::known_param(known, name) {
             return Some(ApiError::new(
                 "illegal_argument_exception",
                 &format!(
@@ -1067,11 +1062,6 @@ fn build_blocks(indices: &[&Index]) -> Value {
 
 const CLUSTER_STATS_KNOWN_PARAMS: &[&str] = &[
     "timeout",
-    "human",
-    "pretty",
-    "filter_path",
-    "format",
-    "error_trace",
 ];
 
 pub fn handle_cluster_stats(store: &mut Store, req: &Req, _node_spec: &str) -> Response {
@@ -1927,13 +1917,9 @@ pub fn handle_voting_config_exclusions(_store: &mut Store, req: &Req) -> Respons
                 "wait_for_removal",
                 "master_timeout",
                 "cluster_manager_timeout",
-                "pretty",
-                "human",
-                "error_trace",
-                "filter_path",
             ];
             for (k, _) in &req.query {
-                if !KNOWN.contains(&k.as_str()) {
+                if !crate::errors::known_param(KNOWN, k) {
                     return err_response(ApiError::new(
                         "illegal_argument_exception",
                         &format!(

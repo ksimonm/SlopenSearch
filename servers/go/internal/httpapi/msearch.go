@@ -32,7 +32,6 @@ var msearchURLParams = map[string]bool{
 	"rest_total_hits_as_int": true, "ccs_minimize_roundtrips": true,
 	"ignore_unavailable": true, "allow_no_indices": true, "expand_wildcards": true,
 	"ignore_throttled": true, "routing": true, "cancel_after_time_interval": true,
-	"filter_path": true, "pretty": true, "human": true, "error_trace": true, "format": true,
 }
 
 // msearchItemURLParams are the URL parameters of an msearch request each of
