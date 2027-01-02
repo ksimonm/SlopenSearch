@@ -49,7 +49,7 @@ func TestTermsMetricsMatchGeneralAggregation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, err := evalOneAgg("by_region", def, aggDocs(hits, idx, ""), idx, "", typed)
+		want, err := evalOneAgg("by_region", def, aggDocs(hits, nil, idx, ""), idx, "", typed)
 		key := "by_region"
 		if typed {
 			key = "sterms#" + key

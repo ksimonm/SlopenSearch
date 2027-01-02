@@ -100,36 +100,41 @@ func collectNestedPathValues(cur any, parts []string) []any {
 	return nil
 }
 
+// aliasField is a field alias of a mapping and the field it stands for.
+type aliasField struct{ path, target string }
+
+// aliasFields lists the field aliases of an index's mapping.
+func aliasFields(idx *model.Index) []aliasField {
+	var out []aliasField
+	var walk func(def map[string]any, prefix string)
+	walk = func(def map[string]any, prefix string) {
+		props, _ := def["properties"].(map[string]any)
+		for name, raw := range props {
+			field, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, _ := field["type"].(string); t != "alias" {
+				walk(field, prefix+name+".")
+			} else if target, _ := field["path"].(string); target != "" {
+				out = append(out, aliasField{prefix + name, target})
+			}
+		}
+	}
+	walk(idx.Mappings, "")
+	return out
+}
+
 // injectAliasValues copies field-alias values into the aggregation document
 // copy so aggregations can read them by the alias name.
-func injectAliasValues(mappings map[string]any, prefix string, doc map[string]any) {
-	props, ok := mappings["properties"].(map[string]any)
-	if !ok {
-		return
-	}
-	for name, raw := range props {
-		def, ok := raw.(map[string]any)
-		if !ok {
+func injectAliasValues(aliases []aliasField, doc map[string]any) {
+	for _, alias := range aliases {
+		if _, present := mapping.FieldValue(doc, alias.path); present {
 			continue
 		}
-		path := name
-		if prefix != "" {
-			path = prefix + "." + name
+		if v, ok := search.AggDocValue(doc, alias.target); ok {
+			doc[alias.path] = jsonv.DeepCopy(v)
 		}
-		if t, _ := def["type"].(string); t == "alias" {
-			target, _ := def["path"].(string)
-			if target == "" {
-				continue
-			}
-			if _, present := mapping.FieldValue(doc, path); present {
-				continue
-			}
-			if v, ok := search.AggDocValue(doc, target); ok {
-				doc[path] = jsonv.DeepCopy(v)
-			}
-			continue
-		}
-		injectAliasValues(def, path, doc)
 	}
 }
 
@@ -214,44 +219,75 @@ func projectedTermsField(aggs map[string]any, idx *model.Index, pathPrefix strin
 		}
 		terms, _ := def["terms"].(map[string]any)
 		field, _ := terms["field"].(string)
-		if _, scripted := terms["script"]; scripted || field == "" || strings.HasPrefix(field, "_") || strings.Contains(field, ".") {
+		if _, scripted := terms["script"]; scripted || field == "" || strings.HasPrefix(field, "_") || isMultiField(idx, field) || !search.RootHoldsField(idx, field) {
 			return ""
 		}
 		fieldDef, _ := mapping.FieldDef(idx, field)
 		ft, _ := fieldDef["type"].(string)
-		if ft == "keyword" || mapping.IsIntegerKind(ft) {
+		if ft == "keyword" || ft == "ip" || mapping.IsIntegerKind(ft) {
 			return field
 		}
 	}
 	return ""
 }
 
-func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
+// isMultiField reports whether field is one of another field's "fields".
+func isMultiField(idx *model.Index, field string) bool {
+	dot := strings.LastIndex(field, ".")
+	if dot < 0 {
+		return false
+	}
+	parent, _ := mapping.FieldDef(idx, field[:dot])
+	multi, _ := parent["fields"].(map[string]any)
+	_, is := multi[field[dot+1:]]
+	return is
+}
+
+// aggIndex is what preparing the documents of one index needs of its mapping.
+type aggIndex struct {
+	termsField string // see projectedTermsField
+	fields     map[string]aggField
+	aliases    []aliasField
+}
+
+// aggDocs prepares hits for aggs, evaluated over idx.
+func aggDocs(hits []Hit, aggs map[string]any, idx *model.Index, pathPrefix string) []map[string]any {
 	out := make([]map[string]any, 0, len(hits))
-	fieldsByIndex := map[*model.Index]map[string]aggField{}
+	byIndex := map[*model.Index]*aggIndex{}
 	for _, h := range hits {
-		if field != "" && h.Idx == idx {
-			if d, ok := projectTermDoc(h, field); ok {
+		own := byIndex[h.Idx]
+		if own == nil {
+			own = &aggIndex{fields: map[string]aggField{}}
+			if h.Idx != nil {
+				own.termsField = projectedTermsField(aggs, h.Idx, pathPrefix)
+				own.aliases = aliasFields(h.Idx)
+			}
+			byIndex[h.Idx] = own
+		}
+		if own.termsField != "" {
+			if d, ok := projectTermDoc(h, own.termsField); ok {
+				if d != nil && h.Idx != idx {
+					d["__slop_index"] = h.Idx
+				}
 				out = append(out, d)
 				continue
 			}
 		}
-		hDoc := h.Doc
-		if hDoc == nil && h.Idx != nil && h.ID != "" {
-			hDoc, _ = h.Idx.DocSource(h.ID)
+		var d map[string]any
+		if h.Doc == nil && h.Idx != nil && h.ID != "" {
+			d, _ = h.Idx.DocSourceCopy(h.ID)
+			if d == nil {
+				d = map[string]any{}
+			}
+		} else {
+			d = jsonv.DeepCopy(h.Doc).(map[string]any)
 		}
-		d := jsonv.DeepCopy(hDoc).(map[string]any)
 		// only root documents read their indexed values; nested elements
 		// (and documents already prepared by an outer aggregation) keep theirs
-		if _, nested := hDoc["__slop_nested_ctx"]; !nested {
-			if _, prepared := hDoc["__slop_id"]; !prepared {
-				fields := fieldsByIndex[h.Idx]
-				if fields == nil {
-					fields = map[string]aggField{}
-					fieldsByIndex[h.Idx] = fields
-				}
-				injectAggDocValues(h, d, fields)
-				injectAliasValues(h.Idx.Mappings, "", d)
+		if _, nested := d["__slop_nested_ctx"]; !nested {
+			if _, prepared := d["__slop_id"]; !prepared {
+				injectAggDocValues(h, d, own.fields)
+				injectAliasValues(own.aliases, d)
 			}
 		}
 		if _, has := d["__slop_index"]; !has && h.Idx != nil {
@@ -413,7 +449,7 @@ func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix 
 	directMetrics := metrics == nil && canDirectMetrics(aggs, hits, idx, pathPrefix)
 	var docs []map[string]any
 	if metrics == nil && !directMetrics {
-		docs = aggDocs(hits, idx, projectedTermsField(aggs, idx, pathPrefix))
+		docs = aggDocs(hits, aggs, idx, pathPrefix)
 	}
 	out := map[string]any{}
 	for name, raw := range aggs {

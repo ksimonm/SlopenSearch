@@ -96,6 +96,9 @@ fn field_reader(idx: &Index, field: &str, prefix: &str) -> std::rc::Rc<FieldRead
 /// field, without formatting each one as a Java double and parsing it back
 /// (the text round-trips exactly). None when the values need the general path.
 fn doc_field_floats(idx: &Index, doc: &Value, field: &str, prefix: &str) -> Option<Vec<f64>> {
+    if let Some(vals) = with_other_index(idx, doc, |own| doc_field_floats(own, doc, field, prefix)) {
+        return vals;
+    }
     if doc.get("__nest").is_some() {
         return None;
     }
@@ -147,6 +150,9 @@ fn doc_field_values(idx: &Index, doc: &Value, field: &str, prefix: &str) -> Vec<
 
 /// [`doc_field_values`] of the stored source of document `known_id`, when known.
 fn doc_field_values_at(idx: &Index, doc: &Value, known_id: Option<&str>, field: &str, prefix: &str) -> Vec<Value> {
+    if let Some(vals) = with_other_index(idx, doc, |own| doc_field_values_at(own, doc, known_id, field, prefix)) {
+        return vals;
+    }
     if let Some(n) = doc.get("__nest").and_then(|v| v.as_object()) {
         let p0 = n.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let elem = n.get("elem").cloned().unwrap_or(Value::Null);
@@ -183,7 +189,15 @@ fn doc_field_values_at(idx: &Index, doc: &Value, known_id: Option<&str>, field: 
     } else {
         values_of(agg_field_value(doc, field, prefix))
     };
-    if vals.is_empty() {
+    // the values the document's own index stored, which its source may not show
+    let stored = if vals.is_empty() {
+        with_agg_hit(doc, |own, id| values_of(own.doc_values.get(id).and_then(|dv| dv.get(rf))))
+    } else {
+        None
+    };
+    if let Some(stored) = stored {
+        vals = stored;
+    } else if vals.is_empty() {
         let same_doc = |id: &str| {
             let Some(orig) = idx.docs.get(id) else {
                 return false;
@@ -201,10 +215,7 @@ fn doc_field_values_at(idx: &Index, doc: &Value, known_id: Option<&str>, field: 
         let by_id = match doc.get("_id") {
             None if known_id.is_some() => known_id.and_then(|id| idx.doc_values.get(id)),
             Some(v) => v.as_str().filter(|id| same_doc(id)).and_then(|id| idx.doc_values.get(id)),
-            // a stored source without the injected `_id` (see [`set_doc_ids`])
-            None => agg_doc_id(doc)
-                .filter(|id| idx.docs.get(id).is_some_and(|orig| std::ptr::eq(orig, doc) || orig == doc))
-                .and_then(|id| idx.doc_values.get(&id)),
+            None => None,
         };
         let found = by_id.or_else(|| {
             idx.doc_values
@@ -394,6 +405,9 @@ fn nested_leaf_values(
 }
 
 fn doc_matches(idx: &Index, doc: &Value, query: &Map<String, Value>) -> bool {
+    if let Some(ok) = with_other_index(idx, doc, |own| doc_matches(own, doc, query)) {
+        return ok;
+    }
     if let Some(n) = doc.get("__nest").and_then(|v| v.as_object()) {
         let p0 = n
             .get("path")
@@ -413,6 +427,14 @@ fn doc_matches(idx: &Index, doc: &Value, query: &Map<String, Value>) -> bool {
             .eval(query)
             .map(|(ok, _)| ok)
             .unwrap_or(false);
+    }
+    // a hit has its values stored: they answer as they do for a search
+    let stored = with_agg_hit(doc, |own, id| {
+        let source = own.docs.get(id).filter(|_| own.mappings.get("derived").is_none())?;
+        Some(QueryCtx::new(own, id, source).eval(query).is_ok_and(|(ok, _)| ok))
+    });
+    if let Some(ok) = stored.flatten() {
+        return ok;
     }
     let m = match doc.as_object() {
         Some(m) => m,
@@ -808,7 +830,7 @@ fn date_bucket_start(ms: i64, fixed: Option<i64>, cal: Option<&str>) -> i64 {
     }
 }
 
-pub fn eval_aggs_root(
+fn eval_aggs_root(
     aggs: &Map<String, Value>,
     docs: &[&Value],
     idx: &Index,
@@ -841,9 +863,8 @@ pub fn eval_aggs_root(
     eval_aggs_typed(aggs, docs, idx, "", typed)
 }
 
-/// Evaluates aggregations over stored sources with their document ids and,
-/// when available, the corresponding document numbers for column reads.
-fn aggs_skip_doc_ids(aggs: &Map<String, Value>, idx: &Index) -> bool {
+/// Whether the aggregations only read values by document number, not by hit.
+fn aggs_skip_hits(aggs: &Map<String, Value>, idx: &Index) -> bool {
     if idx.mappings.get("derived").is_some() || agg_join_field(idx).is_some() {
         return false;
     }
@@ -875,27 +896,29 @@ fn aggs_skip_doc_ids(aggs: &Map<String, Value>, idx: &Index) -> bool {
     true
 }
 
-pub fn eval_aggs_with_sources<'a>(
+/// Evaluates aggregations over the documents of `hits` (each with its index and
+/// id): their stored sources or copies of them. `numbers` are, when available,
+/// the documents' numbers for column reads.
+pub fn eval_aggs_over_hits<'a>(
     aggs: &Map<String, Value>,
     docs: &[&'a Value],
     idx: &Index,
     typed: bool,
-    ids: impl Iterator<Item = (&'a Value, &'a str)>,
+    hits: impl Iterator<Item = AggHit<'a>>,
     numbers: Option<(u64, Vec<u32>)>,
 ) -> Result<Value, ApiError> {
     struct ClearSources;
     impl Drop for ClearSources {
         fn drop(&mut self) {
-            // SAFETY: an empty iterator clears the table without borrowing ids.
-            unsafe { set_doc_ids(std::iter::empty()) };
+            clear_agg_hits();
             set_root_docs(None);
         }
     }
 
     let _clear = ClearSources;
-    if !aggs_skip_doc_ids(aggs, idx) {
-        // SAFETY: the borrowed ids live until the guard clears the table.
-        unsafe { set_doc_ids(ids) };
+    if numbers.is_none() || !aggs_skip_hits(aggs, idx) {
+        // SAFETY: the borrowed hits live until the guard clears the table.
+        unsafe { set_agg_hits(idx, hits) };
     }
     set_root_docs(numbers.map(|(version, nums)| (docs, version, nums)));
     eval_aggs_root(aggs, docs, idx, typed)
@@ -9249,54 +9272,75 @@ fn sum_of(vals: &[f64]) -> f64 {
 /// id address, id length) triples, indexed on first use (most aggregations
 /// never ask).
 #[derive(Default)]
-struct DocIds {
-    entries: Vec<(usize, usize, usize)>,
-    by_addr: Option<HashMap<usize, (usize, usize)>>,
+struct AggHits {
+    entries: Vec<(usize, HitAddr)>,
+    by_addr: Option<HashMap<usize, HitAddr>>,
+    /// Whether a hit is from another index than the one the aggregations are
+    /// evaluated over.
+    other_index: bool,
 }
+
+/// A document an aggregation reads, the index it is from and its id.
+pub type AggHit<'a> = (&'a Value, &'a Index, &'a str);
+
+/// The addresses of a hit's index and id.
+type HitAddr = (*const Index, *const str);
 
 thread_local! {
-    static AGG_DOC_IDS: std::cell::RefCell<DocIds> = std::cell::RefCell::new(DocIds::default());
+    static AGG_HITS: std::cell::RefCell<AggHits> = std::cell::RefCell::new(AggHits::default());
 }
 
-/// Names the ids of the stored sources `docs` (see [`simple_agg_tree`]);
-/// an empty iterator clears the table.
+/// Names the index and id of the documents that aggregations over `idx` read.
 ///
 /// # Safety
 ///
-/// The table keeps the addresses of the id strings: they must stay alive
-/// and unchanged until the table is cleared.
-unsafe fn set_doc_ids<'a>(docs: impl Iterator<Item = (&'a Value, &'a str)>) {
-    AGG_DOC_IDS.with(|m| {
+/// The table keeps the addresses of the indices and id strings: they must stay
+/// alive and unchanged until [`clear_agg_hits`].
+unsafe fn set_agg_hits<'a>(idx: &Index, hits: impl Iterator<Item = AggHit<'a>>) {
+    AGG_HITS.with(|m| {
         let mut m = m.borrow_mut();
         m.by_addr = None;
-        m.entries = docs
-            .map(|(doc, id)| (doc as *const Value as usize, id.as_ptr() as usize, id.len()))
+        m.entries = hits
+            .map(|(doc, idx, id)| (doc as *const Value as usize, (idx as *const Index, id as *const str)))
             .collect();
+        m.other_index = m.entries.iter().any(|(_, (own, _))| !std::ptr::eq(*own, idx));
     });
 }
 
-/// The id [`set_doc_ids`] named for the stored source `doc`.
-fn agg_doc_id(doc: &Value) -> Option<String> {
-    AGG_DOC_IDS.with(|m| {
+fn clear_agg_hits() {
+    AGG_HITS.with(|m| *m.borrow_mut() = AggHits::default());
+}
+
+/// Runs `f` on the index and id [`set_agg_hits`] named for `doc`.
+fn with_agg_hit<R>(doc: &Value, f: impl FnOnce(&Index, &str) -> R) -> Option<R> {
+    let (idx, id) = AGG_HITS.with(|m| {
         let mut m = m.borrow_mut();
         if m.entries.is_empty() {
             return None;
         }
         if m.by_addr.is_none() {
-            let map = m.entries.iter().map(|&(d, p, l)| (d, (p, l))).collect();
-            m.by_addr = Some(map);
+            m.by_addr = Some(m.entries.iter().copied().collect());
         }
-        let &(p, l) = m.by_addr.as_ref()?.get(&(doc as *const Value as usize))?;
-        // SAFETY: `set_doc_ids`' contract keeps the id strings alive until the
-        // table is cleared; (p, l) is the address and length of one of them
-        let id = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(p as *const u8, l)) };
-        Some(id.to_string())
-    })
+        m.by_addr.as_ref()?.get(&(doc as *const Value as usize)).copied()
+    })?;
+    // SAFETY: `set_agg_hits`' contract keeps the indices and ids alive until
+    // the table is cleared, which only happens once the aggregations are done
+    Some(unsafe { f(&*idx, &*id) })
+}
+
+/// Runs `f` on the index of the hit `doc` when that isn't `idx`: a document's
+/// fields are read as its own index maps them.
+fn with_other_index<R>(idx: &Index, doc: &Value, f: impl FnOnce(&Index) -> R) -> Option<R> {
+    if !AGG_HITS.with(|m| m.borrow().other_index) {
+        return None;
+    }
+    with_agg_hit(doc, |own, _| (!std::ptr::eq(own, idx)).then(|| f(own))).flatten()
 }
 
 /// Whether the aggregations only read mapped fields' values (no scripts, no
 /// `_id`/metadata fields, no top hits, joins or nested scopes): they then
-/// run on the stored sources directly instead of copies with an `_id`.
+/// run on the stored sources directly instead of copies with an `_id`. A
+/// filter's queries read the document as a search does.
 pub fn simple_agg_tree(aggs: &Map<String, Value>, idx: &Index) -> bool {
     const TYPES: &[&str] = &[
         "terms", "histogram", "date_histogram", "range", "avg", "min", "max", "sum", "stats",
@@ -9312,8 +9356,13 @@ pub fn simple_agg_tree(aggs: &Map<String, Value>, idx: &Index) -> bool {
     aggs.values().all(|raw| {
         let Some(def) = raw.as_object() else { return false };
         let mut kind = None;
+        let mut filter = false;
         for (k, v) in def {
             match k.as_str() {
+                "filter" | "filters" if kind.is_none() => {
+                    kind = Some(v);
+                    filter = true;
+                }
                 "aggs" | "aggregations" => {
                     if !v.as_object().is_some_and(|m| simple_agg_tree(m, idx)) {
                         return false;
@@ -9325,6 +9374,9 @@ pub fn simple_agg_tree(aggs: &Map<String, Value>, idx: &Index) -> bool {
             }
         }
         let Some(body) = kind.and_then(|v| v.as_object()) else { return false };
+        if filter {
+            return true;
+        }
         if !no_script(&Value::Object(body.clone())) {
             return false;
         }

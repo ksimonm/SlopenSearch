@@ -4,7 +4,6 @@ use crate::search::request::*;
 use crate::search::sort::*;
 use crate::search::source::*;
 use crate::search::highlight::collect_tokens;
-use crate::aggs::eval_aggs_root;
 use crate::http::docs::{bm25_explanation, parse_q_param, search_alias_filter};
 use crate::errors::{RESPONSE_PARAMS, err_response, json_response};
 use crate::search::eval::{wildcard_regex, QueryCtx};
@@ -527,15 +526,15 @@ pub fn run_search_with_phase(
         kept_names = names.iter().filter(|n| !failures.all.iter().any(|(f, _)| f == *n)).cloned().collect();
         &kept_names
     };
-    let simple_aggs = names.len() == 1
-        && agg_section.is_some_and(|aggs| crate::aggs::simple_agg_tree(aggs, &store.indices[&names[0]]));
+    let simple_aggs = agg_section
+        .is_some_and(|aggs| names.iter().all(|n| crate::aggs::simple_agg_tree(aggs, &store.indices[n])));
     let sampler = agg_section.is_some_and(|aggs| crate::aggs::contains_sampler(&Value::Object(aggs.clone())));
     // the index options only pick the indices searched, which `names` already are
     let hit_page_params = req.query.iter().all(|(k, _)| {
         RESPONSE_PARAMS.contains(&k.as_str()) || matches!(k.as_str(), "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache"
             | "expand_wildcards" | "allow_no_indices" | "ignore_unavailable")
     });
-    let aggregations_only = size == 0 && simple_aggs && !sampler && hit_page_params
+    let aggregations_only = names.len() == 1 && size == 0 && simple_aggs && !sampler && hit_page_params
         && req.param("scroll").is_none()
         && bodym.keys().all(|k| matches!(
             k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "aggs" | "aggregations"
@@ -1885,9 +1884,9 @@ pub fn run_search_with_phase(
                     docs.push(matched.doc);
                     numbers.push(matched.number);
                 }
-                let ids = matches.map(|matched| (matched.doc, idx.order[matched.position].as_str()));
+                let hits = matches.map(|matched| (matched.doc, idx, idx.order[matched.position].as_str()));
                 crate::aggs::set_agg_search_context(HashMap::new(), tokens);
-                crate::aggs::eval_aggs_with_sources(aggs, &docs, idx, typed, ids, Some((version, numbers)))
+                crate::aggs::eval_aggs_over_hits(aggs, &docs, idx, typed, hits, Some((version, numbers)))
             } else {
                 let agg_hits: &[MultiHit] = if agg_shared { &matched } else { &agg_matched };
                 let mut order: Vec<usize> = (0..agg_hits.len()).collect();
@@ -1899,15 +1898,20 @@ pub fn run_search_with_phase(
                             .unwrap_or(std::cmp::Ordering::Equal)
                     });
                 }
-                // simple aggregations read the stored sources (their ids in a
-                // side table); others get copies with an `_id` and the scores
+                // simple aggregations read the stored sources; others get copies
+                // with an `_id` and the scores
                 if simple_aggs {
                     let docs: Vec<&Value> = order.iter().map(|&i| agg_hits[i].doc).collect();
-                    let ids = agg_hits.iter().map(|h| (h.doc, h.id));
-                    let positions = order.iter().map(|&i| agg_hits[i].pos as usize);
-                    let numbers = crate::search::index::doc_numbers_at(idx, positions);
+                    let hits = agg_hits.iter().filter_map(|h| Some((h.doc, store.indices.get(h.idx_name)?, h.id)));
+                    // document numbers are one index's own
+                    let numbers = if names.len() == 1 {
+                        let positions = order.iter().map(|&i| agg_hits[i].pos as usize);
+                        crate::search::index::doc_numbers_at(idx, positions)
+                    } else {
+                        None
+                    };
                     crate::aggs::set_agg_search_context(HashMap::new(), tokens);
-                    crate::aggs::eval_aggs_with_sources(aggs, &docs, idx, typed, ids, numbers)
+                    crate::aggs::eval_aggs_over_hits(aggs, &docs, idx, typed, hits, numbers)
                 } else {
                     let add_index = names.len() > 1
                         && crate::aggs::agg_tree_reads_index(&Value::Object(aggs.clone()));
@@ -1933,7 +1937,11 @@ pub fn run_search_with_phase(
                         ((h.idx_name.to_string(), h.id.to_string()), h.score)
                     }).collect();
                     crate::aggs::set_agg_search_context(agg_scores, tokens);
-                    eval_aggs_root(aggs, &docs, idx, typed)
+                    let hits = with_ids.iter().zip(&order).filter_map(|(doc, &i)| {
+                        let h = &agg_hits[i];
+                        Some((doc, store.indices.get(h.idx_name)?, h.id))
+                    });
+                    crate::aggs::eval_aggs_over_hits(aggs, &docs, idx, typed, hits, None)
                 }
             }?;
             let max_b = crate::http::cluster::cluster_max_buckets(store);

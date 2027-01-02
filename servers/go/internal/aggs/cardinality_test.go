@@ -90,7 +90,7 @@ func TestDirectCardinalityMatchesGeneral(t *testing.T) {
 		if err != nil {
 			t.Fatalf("direct eval %v: %v", agg, err)
 		}
-		want, err := evalOneAgg("c", agg["c"].(map[string]any), aggDocs(hits, idx, ""), idx, "", false)
+		want, err := evalOneAgg("c", agg["c"].(map[string]any), aggDocs(hits, nil, idx, ""), idx, "", false)
 		if err != nil {
 			t.Fatalf("general eval %v: %v", agg, err)
 		}

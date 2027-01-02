@@ -3518,3 +3518,151 @@ def test_diversified_sampler_rejects_multivalued_field(client, index_factory):
     assert err["type"] == "search_phase_execution_exception"
     assert err["root_cause"][0]["type"] == "illegal_argument_exception"
     assert err["root_cause"][0]["reason"] == "Sample diversifying key must be a single valued-field"
+
+
+# ------------------------------------------------- the values each document's own index holds
+
+
+@pytest.fixture(scope="module")
+def own_values(client):
+    """An index, one with the same mapping, and one that maps some of the fields
+    otherwise; documents of all three share ids."""
+    source = {"properties": {
+        "ip": {"type": "ip"},
+        "port": {"type": "integer"},
+        "name": {"type": "keyword", "fields": {"short": {"type": "keyword", "ignore_above": 3}}},
+        "addr": {"type": "alias", "path": "src.ip"},
+        "tag": {"type": "keyword", "ignore_above": 4}}}
+    peers = {"properties": {"ip": {"type": "ip"}}}
+    mapping = {"properties": {
+        "src": source, "label": {"type": "alias", "path": "src.name"}, "bytes": {"type": "long"},
+        "peers": {"type": "nested", **peers}, "seen": {"type": "nested", "include_in_root": True, **peers}}}
+    first = _make_index(client, mapping, [
+        {"src": {"ip": "10.0.0.1", "port": 80, "name": "a", "tag": "web"}, "bytes": 1,
+         "peers": [{"ip": "10.9.0.1"}], "seen": [{"ip": "10.8.0.1"}, {"ip": "10.8.0.1"}]},
+        {"src": {"ip": ["10.0.0.2", "10.0.0.1", "10.0.0.2"], "port": [80, 443, 80], "name": ["long name", "b"]}, "bytes": 2},
+        {"src": {"name": "b", "tag": "too long"}, "bytes": 4},
+        {"bytes": 8},
+        {"src": {"ip": ["::ffff:10.0.0.1", "2001:DB8::1"], "port": 53}, "bytes": 16}])
+    twin = _make_index(client, mapping, [
+        {"src": {"name": "c", "tag": "dns"}, "seen": [{"ip": "10.8.0.2"}]},
+        {"src": {"ip": "10.0.0.3", "port": 80}, "peers": [{"ip": "10.9.0.2"}]},
+        {"src": {"ip": "10.0.0.1", "port": 8080, "name": "b"}}])
+    other = _make_index(client, {"properties": {
+        "src": {"properties": {"ip": {"type": "ip"}, "port": {"type": "integer"}, "name": {"type": "keyword"}}},
+        "label": {"type": "keyword"}, "bytes": {"type": "long"}}}, [
+        {"src": {"name": "c"}, "label": "own", "bytes": 32},
+        {"src": {"ip": "10.0.0.3", "port": 80}, "bytes": 64},
+        {"src": {"ip": "10.0.0.1", "port": 8080, "name": "b"}, "label": "own", "bytes": 128}])
+    yield first, twin, other
+    client.delete(f"/{first},{twin},{other}")
+
+
+@pytest.mark.parametrize("field,one,both", [
+    ("src.ip", [("10.0.0.1", 3), ("10.0.0.2", 1), ("2001:db8::1", 1)],
+     [("10.0.0.1", 4), ("10.0.0.2", 1), ("10.0.0.3", 1), ("2001:db8::1", 1)]),
+    ("src.addr", [("10.0.0.1", 3), ("10.0.0.2", 1), ("2001:db8::1", 1)],
+     [("10.0.0.1", 4), ("10.0.0.2", 1), ("10.0.0.3", 1), ("2001:db8::1", 1)]),
+    ("src.port", [(80, 2), (53, 1), (443, 1)], [(80, 3), (53, 1), (443, 1), (8080, 1)]),
+    ("src.name", [("b", 2), ("a", 1), ("long name", 1)], [("b", 3), ("a", 1), ("c", 1), ("long name", 1)]),
+    ("src.name.short", [("b", 2), ("a", 1)], [("b", 3), ("a", 1), ("c", 1)]),
+    ("src.tag", [("web", 1)], [("dns", 1), ("web", 1)]),
+    ("label", [("b", 2), ("a", 1), ("long name", 1)], [("b", 3), ("a", 1), ("c", 1), ("long name", 1)]),
+    ("peers.ip", [], []),
+    ("seen.ip", [("10.8.0.1", 1)], [("10.8.0.1", 1), ("10.8.0.2", 1)]),
+])
+def test_terms_on_fields_of_objects(client, own_values, field, one, both):
+    first, twin, _ = own_values
+    terms = {"terms": {"field": field}}
+    for index, expected in ((first, one), (f"{first},{twin}", both)):
+        assert _kc(_agg(client, index, terms)["buckets"]) == expected
+        # with a sub-aggregation the documents are read another way
+        assert _kc(_agg(client, index, {**terms, "aggs": {"s": {"sum": {"field": "bytes"}}}})["buckets"]) == expected
+
+
+@pytest.mark.parametrize("field,expected", [
+    ("src.port", [(80, 3), (53, 1), (443, 1), (8080, 1)]),
+    ("src.name", [("b", 3), ("a", 1), ("c", 1), ("long name", 1)]),
+    ("label", [("b", 2), ("own", 2), ("a", 1), ("long name", 1)]),
+])
+def test_terms_read_a_field_as_each_documents_index_maps_it(client, own_values, field, expected):
+    first, _, other = own_values
+    terms = {"terms": {"field": field}}
+    for index in (f"{first},{other}", f"{other},{first}"):
+        assert _kc(_agg(client, index, terms)["buckets"]) == expected
+        assert _kc(_agg(client, index, {**terms, "aggs": {"s": {"sum": {"field": "bytes"}}}})["buckets"]) == expected
+
+
+@pytest.mark.parametrize("query,one,both", [
+    ({"exists": {"field": "src.ip"}}, (3, 19), (5, 211)),
+    ({"exists": {"field": "src.port"}}, (3, 19), (5, 211)),
+    ({"exists": {"field": "src.addr"}}, (3, 19), (3, 19)),
+    ({"exists": {"field": "label"}}, (3, 7), (5, 167)),
+    ({"exists": {"field": "src.tag"}}, (1, 1), (1, 1)),
+    ({"exists": {"field": "peers.ip"}}, (0, 0), (0, 0)),
+    ({"term": {"src.name": "b"}}, (2, 6), (3, 134)),
+    ({"terms": {"src.port": [443, 8080]}}, (1, 2), (2, 130)),
+    ({"range": {"bytes": {"gte": 4, "lt": 100}}}, (3, 28), (5, 124)),
+    ({"bool": {"filter": [{"exists": {"field": "src.name"}}], "must_not": [{"term": {"src.port": 80}}]}},
+     (1, 4), (3, 164)),
+])
+def test_filter_reads_the_values_of_each_documents_index(client, own_values, query, one, both):
+    first, _, other = own_values
+    total = {"s": {"sum": {"field": "bytes"}}}
+    for index, (count, size) in ((first, one), (f"{first},{other}", both)):
+        r = _agg(client, index, {"filter": query, "aggs": total})
+        assert (r["doc_count"], r["s"]["value"]) == (count, size)
+        r = _agg(client, index, {"filters": {"filters": {"f": query}, "other_bucket": True}, "aggs": total})
+        everything = 31 if index == first else 255
+        assert r["buckets"]["f"]["doc_count"] == count
+        assert r["buckets"]["_other_"]["s"]["value"] == everything - size
+        # below another bucket, and next to an aggregation that needs whole documents
+        r = _agg(client, index, {"range": {"field": "bytes", "ranges": [{"from": 0}]},
+                                 "aggs": {"f": {"filter": query, "aggs": total}, "h": {"top_hits": {"size": 1}}}})
+        assert r["buckets"][0]["f"]["s"]["value"] == size
+
+
+@pytest.mark.parametrize("query,own,port", [
+    ({"range": {"bytes": {"gte": 32}}}, 2, [(80, 1), (8080, 1)]),
+    ({"term": {"bytes": 32}}, 1, []),
+    ({"term": {"bytes": 128}}, 1, [(8080, 1)]),
+])
+def test_all_hits_from_an_index_that_maps_a_field_otherwise(client, own_values, query, own, port):
+    first, _, other = own_values
+    empty = _make_index(client, client.get(f"/{first}/_mapping").json()[first]["mappings"], [])
+    label = {"field": "label"}
+    aggs = {"label": {"terms": label}, "sum": {"terms": label, "aggs": {"s": {"sum": {"field": "bytes"}}}},
+            "count": {"value_count": label}, "distinct": {"cardinality": label},
+            "filter": {"filter": {"term": {"label": "own"}}, "aggs": {"label": {"terms": label}}},
+            "port": {"terms": {"field": "src.port"}}}
+    try:
+        for index in (f"{first},{other}", f"{other},{first}", f"{empty},{other}", f"{other},{empty}", other):
+            # with an aggregation that needs whole documents they are read another way
+            for more in ({}, {"hits": {"top_hits": {"size": 1}}}):
+                r = client.post(f"/{index}/_search", json={"size": 0, "query": query, "aggs": {**aggs, **more}})
+                assert r.status_code == 200, r.text
+                got = r.json()["aggregations"]
+                assert _kc(got["label"]["buckets"]) == _kc(got["sum"]["buckets"]) == [("own", own)], index
+                assert (got["count"]["value"], got["distinct"]["value"]) == (own, 1), index
+                assert got["filter"]["doc_count"] == own, index
+                assert _kc(got["filter"]["label"]["buckets"]) == [("own", own)], index
+                assert _kc(got["port"]["buckets"]) == port, index
+    finally:
+        client.delete(f"/{empty}")
+
+
+def test_filter_on_a_derived_field_of_one_index(client, index_factory):
+    plain = {"n": {"type": "long"}, "k": {"type": "keyword"}}
+    a = index_factory(mappings={"properties": plain})
+    b = index_factory(mappings={"properties": plain, "derived": {
+        "twice": {"type": "long", "script": {"source": "emit(doc['n'].value * 2)"}}}})
+    for index in (a, b):
+        for i in (1, 2, 3):
+            assert client.put(f"/{index}/_doc/{i}", json={"n": i, "k": index[-1:]}).status_code == 201
+        client.post(f"/{index}/_refresh")
+    query = {"range": {"twice": {"gte": 4}}}
+    for index in (b, f"{a},{b}", f"{b},{a}"):
+        r = _agg(client, index, {"filter": query, "aggs": {"s": {"sum": {"field": "n"}}}})
+        assert (r["doc_count"], r["s"]["value"]) == (2, 5), index
+        r = _agg(client, index, {"filters": {"filters": {"f": query}}})
+        assert r["buckets"]["f"]["doc_count"] == 2, index
