@@ -22,9 +22,8 @@ var healthKnownParams = map[string]bool{
 	"level": true, "wait_for_status": true, "wait_for_active_shards": true,
 	"wait_for_nodes": true, "wait_for_events": true, "wait_for_no_relocating_shards": true,
 	"wait_for_no_initializing_shards": true, "timeout": true, "cluster_manager_timeout": true,
-	"master_timeout": true, "local": true, "human": true, "expand_wildcards": true,
-	"ignore_unavailable": true, "allow_no_indices": true, "ignore_throttled": true, "filter_path": true,
-	"pretty": true, "format": true, "error_trace": true,
+	"master_timeout": true, "local": true, "expand_wildcards": true,
+	"ignore_unavailable": true, "allow_no_indices": true, "ignore_throttled": true,
 	"ensure_node_weighed_in": true,
 }
 
@@ -789,9 +788,7 @@ func (s *Server) buildBlocks(indices []*model.Index) map[string]any {
 
 // -------------------------------------------------------------------- stats
 
-var clusterStatsKnownParams = map[string]bool{
-	"timeout": true, "human": true, "pretty": true, "filter_path": true, "format": true, "error_trace": true,
-}
+var clusterStatsKnownParams = map[string]bool{"timeout": true}
 
 func (s *Server) handleClusterStats(w http.ResponseWriter, r *http.Request, nodeSpec string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1530,7 +1527,6 @@ func (s *Server) handleVotingConfigExclusions(w http.ResponseWriter, r *http.Req
 	case http.MethodDelete:
 		known := map[string]bool{
 			"wait_for_removal": true, "master_timeout": true, "cluster_manager_timeout": true,
-			"pretty": true, "human": true, "error_trace": true, "filter_path": true,
 		}
 		if err := validateKnownParams(r, known, "/_cluster/voting_config_exclusions"); err != nil {
 			writeError(w, err)

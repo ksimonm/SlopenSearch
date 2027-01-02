@@ -285,12 +285,11 @@ var searchURLParams = map[string]bool{
 	"batched_reduce_size": true, "max_concurrent_shard_requests": true,
 	"pre_filter_shard_size": true, "ccs_minimize_roundtrips": true,
 	"ignore_throttled": true,
-	"pretty":           true, "human": true, "error_trace": true, "filter_path": true,
 }
 
 func validateSearchURLParams(r *http.Request) *apierr.Error {
 	for k := range r.URL.Query() {
-		if !searchURLParams[k] {
+		if !knownParam(searchURLParams, k) {
 			return &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 				Reason: "request [" + r.URL.Path + "] contains unrecognized parameter: [" + k + "]"}
 		}

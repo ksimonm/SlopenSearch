@@ -268,7 +268,7 @@ fn bad_param(req: &Req) -> Option<Response> {
     const ALLOWED: &[&str] = &[
         "refresh", "timeout", "wait_for_active_shards", "version", "version_type",
         "if_seq_no", "if_primary_term", "op_type", "routing", "pipeline", "require_alias",
-        "error_trace", "pretty", "human", "filter_path", "_source", "_source_includes",
+        "_source", "_source_includes",
         "_source_excludes", "stored_fields", "realtime", "preference", "source", "index",
         "type", "q", "conflicts", "slices", "max_docs", "scroll_size", "wait_for_completion",
         "requests_per_second", "retry_on_conflict", "analyze_wildcard", "default_operator", "df", "lenient",
@@ -286,7 +286,7 @@ fn bad_param(req: &Req) -> Option<Response> {
     }
     let mut invalid: Vec<&str> = Vec::new();
     for (k, _) in &req.query {
-        if k != "format" && !ALLOWED.contains(&k.as_str()) && !invalid.contains(&k.as_str()) {
+        if !crate::errors::known_param(ALLOWED, k) && !invalid.contains(&k.as_str()) {
             invalid.push(k.as_str());
         }
     }
@@ -4698,7 +4698,6 @@ pub fn handle_mtermvectors(store: &mut Store, req: &Req, name: &str) -> Response
 const EXPLAIN_KNOWN_PARAMS: &[&str] = &[
     "q", "df", "analyzer", "default_operator", "routing", "preference", "stored_fields",
     "_source", "_source_includes", "_source_excludes", "source", "source_content_type",
-    "pretty", "human", "error_trace", "filter_path", "format",
 ];
 
 pub fn handle_explain(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
@@ -4706,7 +4705,7 @@ pub fn handle_explain(store: &mut Store, req: &Req, name: &str, id: &str) -> Res
         return crate::http::method_not_allowed(req, &["POST", "GET"]);
     }
     for (k, _) in &req.query {
-        if !EXPLAIN_KNOWN_PARAMS.contains(&k.as_str()) {
+        if !crate::errors::known_param(EXPLAIN_KNOWN_PARAMS, k) {
             return err_response(ApiError::bad(&format!(
                 "request [{}] contains unrecognized parameter: [{}]",
                 req.path, k

@@ -298,11 +298,11 @@ const MSEARCH_URL_PARAMS: &[&str] = &[
     "search_type", "max_concurrent_searches", "typed_keys", "pre_filter_shard_size",
     "max_concurrent_shard_requests", "rest_total_hits_as_int", "ccs_minimize_roundtrips",
     "ignore_unavailable", "allow_no_indices", "expand_wildcards", "ignore_throttled", "routing",
-    "cancel_after_time_interval", "filter_path", "pretty", "human", "error_trace", "format",
+    "cancel_after_time_interval",
 ];
 const MSEARCH_TEMPLATE_URL_PARAMS: &[&str] = &[
     "search_type", "max_concurrent_searches", "typed_keys", "rest_total_hits_as_int",
-    "ccs_minimize_roundtrips", "routing", "filter_path", "pretty", "human", "error_trace", "format",
+    "ccs_minimize_roundtrips", "routing",
 ];
 
 /// The URL parameters of an msearch request (of an _msearch/template one)

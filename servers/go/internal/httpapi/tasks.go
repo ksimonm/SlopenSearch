@@ -316,7 +316,7 @@ func (s *Server) startAsync(w http.ResponseWriter, r *http.Request, segs []strin
 	// run the whole operation in one piece, with wait_for_completion removed
 	nq := url.Values{}
 	for k, v := range q {
-		if !formatParams[k] {
+		if !outputParam(k) {
 			nq[k] = v
 		}
 	}

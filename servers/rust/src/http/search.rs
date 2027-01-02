@@ -6,7 +6,7 @@ use crate::search::source::*;
 use crate::search::highlight::collect_tokens;
 use crate::aggs::eval_aggs_root;
 use crate::http::docs::{bm25_explanation, parse_q_param, search_alias_filter};
-use crate::errors::{err_response, json_response};
+use crate::errors::{RESPONSE_PARAMS, err_response, json_response};
 use crate::search::eval::{wildcard_regex, QueryCtx};
 use crate::mapping::{mapping_field_def, resolve_alias_field};
 use crate::http::shared;
@@ -532,7 +532,7 @@ pub fn run_search_with_phase(
     let sampler = agg_section.is_some_and(|aggs| crate::aggs::contains_sampler(&Value::Object(aggs.clone())));
     // the index options only pick the indices searched, which `names` already are
     let hit_page_params = req.query.iter().all(|(k, _)| {
-        matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache"
+        RESPONSE_PARAMS.contains(&k.as_str()) || matches!(k.as_str(), "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "scroll" | "request_cache"
             | "expand_wildcards" | "allow_no_indices" | "ignore_unavailable")
     });
     let aggregations_only = size == 0 && simple_aggs && !sampler && hit_page_params
@@ -557,8 +557,8 @@ pub fn run_search_with_phase(
             | "stored_fields" | "docvalue_fields" | "fields" | "version" | "seq_no_primary_term" | "track_scores"
         ))
         && req.query.iter().all(|(k, _)| {
-            matches!(k.as_str(),
-                "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits"
+            RESPONSE_PARAMS.contains(&k.as_str()) || matches!(k.as_str(),
+                "from" | "size" | "track_total_hits"
                 | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "sort" | "scroll" | "request_cache"
                 | "_source" | "_source_includes" | "_source_excludes" | "stored_fields" | "docvalue_fields"
                 | "version" | "seq_no_primary_term" | "expand_wildcards" | "allow_no_indices" | "ignore_unavailable"
@@ -2935,7 +2935,7 @@ pub(crate) fn materialize_scroll_snapshots(store: &mut Store) {
 fn scroll_search(store: &mut Store, state: &mut ScrollState, req: &Req) -> Result<Value, ApiError> {
     use crate::http::scroll_pages;
     if let Some(linear) = state.linear.as_ref() {
-        if req.query.iter().all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int")) {
+        if scroll_pages::LinearScroll::answers(req) {
             let target = if state.url_name.is_empty() && state.names.len() == 1 {
                 state.names[0].as_str()
             } else {
@@ -3102,10 +3102,7 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
     };
     if state.slice.is_none()
         && req.param("rest_total_hits_as_int") != Some("true")
-        && req
-            .query
-            .iter()
-            .all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int"))
+        && crate::http::scroll_pages::LinearScroll::answers(req)
     {
         let target = if state.url_name.is_empty() && state.names.len() == 1 {
             state.names[0].as_str()
@@ -3380,7 +3377,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         "ignore_unavailable", "allow_no_indices", "expand_wildcards", "ignore_throttled",
         "typed_keys", "ccs_minimize_roundtrips", "num_reduce_phases", "source", "source_content_type",
         "sequence_number_primary_term", "seq_no_primary_term", "version", "explain", "track_scores",
-        "profile", "min_score", "pretty", "human", "error_trace", "filter_path",
+        "profile", "min_score",
         "docvalue_fields", "fields", "stats", "include_named_queries_score",
         "search_pipeline", "verbose_pipeline",
     ];
@@ -3396,7 +3393,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         }
     }
     for (k, _) in &req.query {
-        if !allowed_params.contains(&k.as_str()) {
+        if !crate::errors::known_param(&allowed_params, k) {
             return err_response(ApiError::new(
                 "illegal_argument_exception",
                 &format!(

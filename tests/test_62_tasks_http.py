@@ -951,6 +951,141 @@ def test_error_trace_on_success_changes_nothing(client, doc):
     assert a.status_code == 200 and a.json() == b.json()
 
 
+RESPONSE_PARAMS = [("pretty", ""), ("human", "true"), ("human", "false"), ("error_trace", "true"),
+                   ("filter_path", "*"), ("format", "json"), ("format", "yaml"), ("format", "")]
+
+
+@pytest.mark.parametrize("param,value", RESPONSE_PARAMS)
+def test_response_parameters_accepted_by_documents_and_searches(client, idx, param, value):
+    query = {param: value}
+    match_none = {"query": {"term": {"a": "none"}}}
+    for method, path, body, status in [
+        ("PUT", f"/{idx}/_doc/1", {"a": "x"}, 201),
+        ("PUT", f"/{idx}/_create/2", {"a": "y"}, 201),
+        ("POST", f"/{idx}/_doc", {"a": "z"}, 201),
+        ("POST", f"/{idx}/_update/1", {"doc": {"a": "w"}}, 200),
+        ("GET", f"/{idx}/_doc/1", None, 200),
+        ("GET", f"/{idx}/_source/1", None, 200),
+        ("DELETE", f"/{idx}/_doc/2", None, 200),
+        ("POST", "/_mget", {"docs": [{"_index": idx, "_id": "1"}]}, 200),
+        ("POST", f"/{idx}/_refresh", None, 200),
+        ("GET", f"/{idx}/_explain/1", {"query": {"match_all": {}}}, 200),
+        ("GET", f"/{idx}/_search", None, 200),
+        ("POST", f"/{idx}/_search", {"query": {"match_all": {}}}, 200),
+        ("POST", f"/{idx}/_search/template", {"source": {"query": {"match_all": {}}}}, 200),
+        ("POST", f"/{idx}/_update_by_query", match_none, 200),
+        ("POST", f"/{idx}/_delete_by_query", match_none, 200),
+    ]:
+        r = client.request(method, path, params=query, json=body)
+        assert r.status_code == status, (method, path, r.text)
+        expected = "application/yaml" if value == "yaml" else "application/json"
+        assert r.headers["content-type"].startswith(expected), (method, path)
+
+
+@pytest.mark.parametrize("param,value", RESPONSE_PARAMS)
+def test_response_parameters_accepted_by_legacy_templates(client, param, value):
+    name = _uniq()
+    path, query = f"/_template/{name}", {param: value}
+    try:
+        r = client.put(path, params=query, json={"index_patterns": [f"{name}-*"], "order": 3})
+        assert r.status_code == 200, r.text
+        assert client.head(path, params=query).status_code == 200
+        r = client.get(path, params=query)
+        assert r.status_code == 200, r.text
+        assert client.get(path).json()[name]["order"] == 3
+        r = client.delete(path, params=query)
+        assert r.status_code == 200, r.text
+        assert client.get(path).status_code == 404
+    finally:
+        client.delete(path)
+
+
+def test_legacy_template_response_formats(client):
+    name = _uniq()
+    path = f"/_template/{name}"
+    try:
+        r = client.put(path, params={"pretty": "true"}, json={"index_patterns": [f"{name}-*"]})
+        assert r.text == '{\n  "acknowledged" : true\n}\n'
+        r = client.put(path, params={"format": "yaml"}, json={"index_patterns": [f"{name}-*"]})
+        assert r.text == "---\nacknowledged: true\n"
+        r = client.delete(path, params={"filter_path": "nothing"})
+        assert r.status_code == 200 and r.json() == {}
+    finally:
+        client.delete(path)
+
+
+@pytest.mark.parametrize("endpoint", [
+    "aliases", "allocation", "cluster_manager", "count", "fielddata", "health", "indices", "nodeattrs", "nodes",
+    "pending_tasks", "plugins", "recovery", "repositories", "segments", "shards", "tasks", "templates", "thread_pool"])
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_cat_accepts_human(client, endpoint, value):
+    r = client.get(f"/_cat/{endpoint}", params={"human": value, "format": "json"})
+    assert r.status_code == 200, r.text
+    assert isinstance(r.json(), list)
+
+
+def test_response_parameters_do_not_hide_unknown_ones(client, doc):
+    for path in (f"/{doc}/_search", f"/{doc}/_doc/1", f"/_template/{_uniq()}", "/_cat/indices"):
+        method = "PUT" if path.startswith("/_template") else "GET"
+        r = client.request(method, path, params={"pretty": "true", "format": "json", "zzzz": "1"},
+                           json={"index_patterns": ["slopensearch-t62-none-*"]} if method == "PUT" else None)
+        assert r.status_code == 400
+        assert _err(r)["reason"] == f"request [{path}] contains unrecognized parameter: [zzzz]"
+
+
+@pytest.mark.parametrize("name,suggestion", [
+    ("prety", " -> did you mean [pretty]?"), ("humn", " -> did you mean [human]?"),
+    ("filter_pth", " -> did you mean [filter_path]?"), ("eror_trace", " -> did you mean [error_trace]?"),
+    ("zzzz", "")])
+def test_misspelled_response_parameter_did_you_mean(client, doc, name, suggestion):
+    for method, path in (("GET", f"/{doc}/_doc/1"), ("DELETE", f"/{doc}/_doc/9"), ("POST", f"/{doc}/_update/1")):
+        r = client.request(method, path, params={name: "1"}, json={"doc": {"n": 1}} if method == "POST" else None)
+        assert r.status_code == 400
+        assert _err(r)["reason"] == f"request [{path}] contains unrecognized parameter: [{name}]{suggestion}"
+
+
+@pytest.mark.parametrize("field", ["format", "pretty", "prety", "human", "error_trace", "filter_path", "form"])
+def test_response_parameters_are_not_suggested_for_template_fields(client, doc, field):
+    for path in (f"/{doc}/_search/template", "/_render/template"):
+        r = client.post(path, json={field: "json", "source": {"query": {"match_all": {}}}})
+        assert r.status_code == 400
+        assert _err(r)["reason"] == f"[1:2] [search_template] unknown field [{field}]"
+
+
+@pytest.mark.parametrize("param,value", [p for p in RESPONSE_PARAMS if p[1] != "yaml"])
+def test_scroll_pages_accept_response_parameters(client, index_factory, param, value):
+    idx = index_factory(settings=SINGLE)
+    _seed(client, idx, 5)
+    pages = []
+    for params in ({}, {param: value}):
+        r = client.post(f"/{idx}/_search", params={"scroll": "1m", **params}, json={"size": 2, "sort": ["_doc"]})
+        found = [r.json()["hits"]]
+        sid = r.json()["_scroll_id"]
+        for _ in range(3):
+            r = client.post("/_search/scroll", params=params, json={"scroll": "1m", "scroll_id": sid})
+            assert r.status_code == 200, r.text
+            found.append(r.json()["hits"])
+        assert client.request("DELETE", "/_search/scroll", json={"scroll_id": sid}).status_code == 200
+        pages.append(found)
+    assert [len(p["hits"]) for p in pages[0]] == [2, 2, 1, 0]
+    assert pages[1] == pages[0]
+
+
+def test_scroll_pages_have_their_own_format(client, index_factory):
+    idx = index_factory(settings=SINGLE)
+    _seed(client, idx, 3)
+    r = client.post(f"/{idx}/_search", params={"scroll": "1m", "format": "yaml"}, json={"size": 1, "sort": ["_doc"]})
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("application/yaml")
+    sid = re.search(r'^_scroll_id: "(.+)"$', r.text, re.M).group(1)
+    r = client.post("/_search/scroll", json={"scroll": "1m", "scroll_id": sid})
+    assert r.headers["content-type"].startswith("application/json")
+    assert len(r.json()["hits"]["hits"]) == 1
+    r = client.post("/_search/scroll", params={"format": "yaml"}, json={"scroll": "1m", "scroll_id": sid})
+    assert r.headers["content-type"].startswith("application/yaml")
+    assert client.request("DELETE", "/_search/scroll", json={"scroll_id": sid}).status_code == 200
+
+
 # =========================================================================== HTTP: X-Opaque-Id
 
 

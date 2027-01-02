@@ -387,7 +387,6 @@ func (s *Server) handleRenderTemplate(w http.ResponseWriter, r *http.Request, id
 var msearchTemplateURLParams = map[string]bool{
 	"search_type": true, "max_concurrent_searches": true, "typed_keys": true,
 	"rest_total_hits_as_int": true, "ccs_minimize_roundtrips": true, "routing": true,
-	"filter_path": true, "pretty": true, "human": true, "error_trace": true, "format": true,
 }
 
 // msearchTemplateItemURLParams are the URL parameters of an _msearch/template

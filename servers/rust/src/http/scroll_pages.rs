@@ -38,7 +38,7 @@ impl LinearScroll {
             || !req
                 .query
                 .iter()
-                .all(|(key, _)| matches!(key.as_str(), "scroll" | "size"))
+                .all(|(key, _)| crate::errors::known_param(&["scroll", "size"], key))
             || idx.searcher.has_stale_documents()
         {
             return None;
@@ -76,6 +76,14 @@ impl LinearScroll {
             omit_source: !source || !source_enabled_search(idx),
             source_filter: mapping_source_spec(idx),
             sort_doc,
+        })
+    }
+
+    /// Whether the request for a further page has no parameter that the pages
+    /// cut from the snapshot don't read.
+    pub fn answers(req: &crate::http::Req) -> bool {
+        req.query.iter().all(|(key, _)| {
+            crate::errors::known_param(&["scroll", "scroll_id", "rest_total_hits_as_int"], key)
         })
     }
 
@@ -283,7 +291,7 @@ pub fn carried_params(query: &[(String, String)]) -> Vec<(String, String)> {
     query
         .iter()
         .filter(|(k, _)| {
-            !matches!(
+            !crate::errors::RESPONSE_PARAMS.contains(&k.as_str()) && !matches!(
                 k.as_str(),
                 "scroll"
                     | "from"
@@ -291,10 +299,6 @@ pub fn carried_params(query: &[(String, String)]) -> Vec<(String, String)> {
                     | "request_cache"
                     | "search_pipeline"
                     | "verbose_pipeline"
-                    | "filter_path"
-                    | "pretty"
-                    | "human"
-                    | "error_trace"
             )
         })
         .cloned()

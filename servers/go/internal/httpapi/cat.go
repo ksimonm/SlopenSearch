@@ -65,12 +65,12 @@ type catRow struct {
 }
 
 var catBaseParams = map[string]bool{
-	"v": true, "help": true, "h": true, "s": true, "format": true, "pretty": true,
+	"v": true, "help": true, "h": true, "s": true,
 	"bytes": true, "local": true, "cluster_manager_timeout": true, "master_timeout": true,
 	"expand_wildcards": true, "ignore_unavailable": true, "ts": true, "full_id": true,
 	"label": true, "index": true, "actions": true, "detailed": true, "group_by": true,
 	"node_id": true, "pri": true, "name": true, "health": true, "include_unloaded_segments": true,
-	"error_trace": true, "filter_path": true, "source": true, "time": true,
+	"source": true, "time": true,
 }
 
 func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string) {
@@ -143,7 +143,7 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 		return
 	}
 	for name := range r.URL.Query() {
-		if !known[name] {
+		if !knownParam(known, name) {
 			writeError(w, apierr.BadRequest("request ["+r.URL.Path+"] contains unrecognized parameter: ["+name+"]"))
 			return
 		}

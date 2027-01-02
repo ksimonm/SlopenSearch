@@ -135,7 +135,7 @@ func (s *Server) resolveIndices(spec string, opts resolveOpts) ([]*model.Index, 
 
 func validateKnownParams(r *http.Request, known map[string]bool, reqPath string) *apierr.Error {
 	for name := range r.URL.Query() {
-		if !known[name] {
+		if !knownParam(known, name) {
 			return &apierr.Error{Type: "illegal_argument_exception",
 				Reason: fmt.Sprintf("request [%s] contains unrecognized parameter: [%s]", reqPath, name), Status: 400}
 		}
