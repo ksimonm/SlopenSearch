@@ -405,6 +405,9 @@ fn nested_leaf_values(
 }
 
 fn doc_matches(idx: &Index, doc: &Value, query: &Map<String, Value>) -> bool {
+    if let Some(ok) = with_other_index(idx, doc, |own| doc_matches(own, doc, query)) {
+        return ok;
+    }
     if let Some(n) = doc.get("__nest").and_then(|v| v.as_object()) {
         let p0 = n
             .get("path")
@@ -907,8 +910,7 @@ pub fn eval_aggs_over_hits<'a>(
     struct ClearSources;
     impl Drop for ClearSources {
         fn drop(&mut self) {
-            // SAFETY: an empty iterator clears the table without borrowing hits.
-            unsafe { set_agg_hits(std::iter::empty()) };
+            clear_agg_hits();
             set_root_docs(None);
         }
     }
@@ -916,7 +918,7 @@ pub fn eval_aggs_over_hits<'a>(
     let _clear = ClearSources;
     if numbers.is_none() || !aggs_skip_hits(aggs, idx) {
         // SAFETY: the borrowed hits live until the guard clears the table.
-        unsafe { set_agg_hits(hits) };
+        unsafe { set_agg_hits(idx, hits) };
     }
     set_root_docs(numbers.map(|(version, nums)| (docs, version, nums)));
     eval_aggs_root(aggs, docs, idx, typed)
@@ -9273,8 +9275,9 @@ fn sum_of(vals: &[f64]) -> f64 {
 struct AggHits {
     entries: Vec<(usize, HitAddr)>,
     by_addr: Option<HashMap<usize, HitAddr>>,
-    /// Whether the hits come from several indices.
-    several: bool,
+    /// Whether a hit is from another index than the one the aggregations are
+    /// evaluated over.
+    other_index: bool,
 }
 
 /// A document an aggregation reads, the index it is from and its id.
@@ -9287,22 +9290,25 @@ thread_local! {
     static AGG_HITS: std::cell::RefCell<AggHits> = std::cell::RefCell::new(AggHits::default());
 }
 
-/// Names the index and id of the documents aggregations read; an empty
-/// iterator clears the table.
+/// Names the index and id of the documents that aggregations over `idx` read.
 ///
 /// # Safety
 ///
 /// The table keeps the addresses of the indices and id strings: they must stay
-/// alive and unchanged until the table is cleared.
-unsafe fn set_agg_hits<'a>(hits: impl Iterator<Item = AggHit<'a>>) {
+/// alive and unchanged until [`clear_agg_hits`].
+unsafe fn set_agg_hits<'a>(idx: &Index, hits: impl Iterator<Item = AggHit<'a>>) {
     AGG_HITS.with(|m| {
         let mut m = m.borrow_mut();
         m.by_addr = None;
         m.entries = hits
             .map(|(doc, idx, id)| (doc as *const Value as usize, (idx as *const Index, id as *const str)))
             .collect();
-        m.several = m.entries.windows(2).any(|w| !std::ptr::eq(w[0].1.0, w[1].1.0));
+        m.other_index = m.entries.iter().any(|(_, (own, _))| !std::ptr::eq(*own, idx));
     });
+}
+
+fn clear_agg_hits() {
+    AGG_HITS.with(|m| *m.borrow_mut() = AggHits::default());
 }
 
 /// Runs `f` on the index and id [`set_agg_hits`] named for `doc`.
@@ -9325,7 +9331,7 @@ fn with_agg_hit<R>(doc: &Value, f: impl FnOnce(&Index, &str) -> R) -> Option<R> 
 /// Runs `f` on the index of the hit `doc` when that isn't `idx`: a document's
 /// fields are read as its own index maps them.
 fn with_other_index<R>(idx: &Index, doc: &Value, f: impl FnOnce(&Index) -> R) -> Option<R> {
-    if !AGG_HITS.with(|m| m.borrow().several) {
+    if !AGG_HITS.with(|m| m.borrow().other_index) {
         return None;
     }
     with_agg_hit(doc, |own, _| (!std::ptr::eq(own, idx)).then(|| f(own))).flatten()

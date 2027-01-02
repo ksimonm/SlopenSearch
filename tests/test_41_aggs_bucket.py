@@ -3620,3 +3620,49 @@ def test_filter_reads_the_values_of_each_documents_index(client, own_values, que
         r = _agg(client, index, {"range": {"field": "bytes", "ranges": [{"from": 0}]},
                                  "aggs": {"f": {"filter": query, "aggs": total}, "h": {"top_hits": {"size": 1}}}})
         assert r["buckets"][0]["f"]["s"]["value"] == size
+
+
+@pytest.mark.parametrize("query,own,port", [
+    ({"range": {"bytes": {"gte": 32}}}, 2, [(80, 1), (8080, 1)]),
+    ({"term": {"bytes": 32}}, 1, []),
+    ({"term": {"bytes": 128}}, 1, [(8080, 1)]),
+])
+def test_all_hits_from_an_index_that_maps_a_field_otherwise(client, own_values, query, own, port):
+    first, _, other = own_values
+    empty = _make_index(client, client.get(f"/{first}/_mapping").json()[first]["mappings"], [])
+    label = {"field": "label"}
+    aggs = {"label": {"terms": label}, "sum": {"terms": label, "aggs": {"s": {"sum": {"field": "bytes"}}}},
+            "count": {"value_count": label}, "distinct": {"cardinality": label},
+            "filter": {"filter": {"term": {"label": "own"}}, "aggs": {"label": {"terms": label}}},
+            "port": {"terms": {"field": "src.port"}}}
+    try:
+        for index in (f"{first},{other}", f"{other},{first}", f"{empty},{other}", f"{other},{empty}", other):
+            # with an aggregation that needs whole documents they are read another way
+            for more in ({}, {"hits": {"top_hits": {"size": 1}}}):
+                r = client.post(f"/{index}/_search", json={"size": 0, "query": query, "aggs": {**aggs, **more}})
+                assert r.status_code == 200, r.text
+                got = r.json()["aggregations"]
+                assert _kc(got["label"]["buckets"]) == _kc(got["sum"]["buckets"]) == [("own", own)], index
+                assert (got["count"]["value"], got["distinct"]["value"]) == (own, 1), index
+                assert got["filter"]["doc_count"] == own, index
+                assert _kc(got["filter"]["label"]["buckets"]) == [("own", own)], index
+                assert _kc(got["port"]["buckets"]) == port, index
+    finally:
+        client.delete(f"/{empty}")
+
+
+def test_filter_on_a_derived_field_of_one_index(client, index_factory):
+    plain = {"n": {"type": "long"}, "k": {"type": "keyword"}}
+    a = index_factory(mappings={"properties": plain})
+    b = index_factory(mappings={"properties": plain, "derived": {
+        "twice": {"type": "long", "script": {"source": "emit(doc['n'].value * 2)"}}}})
+    for index in (a, b):
+        for i in (1, 2, 3):
+            assert client.put(f"/{index}/_doc/{i}", json={"n": i, "k": index[-1:]}).status_code == 201
+        client.post(f"/{index}/_refresh")
+    query = {"range": {"twice": {"gte": 4}}}
+    for index in (b, f"{a},{b}", f"{b},{a}"):
+        r = _agg(client, index, {"filter": query, "aggs": {"s": {"sum": {"field": "n"}}}})
+        assert (r["doc_count"], r["s"]["value"]) == (2, 5), index
+        r = _agg(client, index, {"filters": {"filters": {"f": query}}})
+        assert r["buckets"]["f"]["doc_count"] == 2, index
