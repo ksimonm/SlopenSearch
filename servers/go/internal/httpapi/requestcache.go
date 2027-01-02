@@ -150,7 +150,7 @@ func (s *Server) requestCacheKey(r *http.Request, raw []byte) string {
 	unlock()
 	keys := make([]string, 0, len(q))
 	for k := range q {
-		if !formatParams[k] {
+		if !outputParam(k) {
 			keys = append(keys, k)
 		}
 	}

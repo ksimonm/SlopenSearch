@@ -2935,7 +2935,7 @@ pub(crate) fn materialize_scroll_snapshots(store: &mut Store) {
 fn scroll_search(store: &mut Store, state: &mut ScrollState, req: &Req) -> Result<Value, ApiError> {
     use crate::http::scroll_pages;
     if let Some(linear) = state.linear.as_ref() {
-        if req.query.iter().all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int")) {
+        if scroll_pages::LinearScroll::answers(req) {
             let target = if state.url_name.is_empty() && state.names.len() == 1 {
                 state.names[0].as_str()
             } else {
@@ -3102,10 +3102,7 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
     };
     if state.slice.is_none()
         && req.param("rest_total_hits_as_int") != Some("true")
-        && req
-            .query
-            .iter()
-            .all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int"))
+        && crate::http::scroll_pages::LinearScroll::answers(req)
     {
         let target = if state.url_name.is_empty() && state.names.len() == 1 {
             state.names[0].as_str()

@@ -1033,6 +1033,44 @@ def test_response_parameters_do_not_hide_unknown_ones(client, doc):
         assert _err(r)["reason"] == f"request [{path}] contains unrecognized parameter: [zzzz]"
 
 
+@pytest.mark.parametrize("name,suggestion", [
+    ("prety", " -> did you mean [pretty]?"), ("humn", " -> did you mean [human]?"),
+    ("filter_pth", " -> did you mean [filter_path]?"), ("eror_trace", " -> did you mean [error_trace]?"),
+    ("zzzz", "")])
+def test_misspelled_response_parameter_did_you_mean(client, doc, name, suggestion):
+    for method, path in (("GET", f"/{doc}/_doc/1"), ("DELETE", f"/{doc}/_doc/9"), ("POST", f"/{doc}/_update/1")):
+        r = client.request(method, path, params={name: "1"}, json={"doc": {"n": 1}} if method == "POST" else None)
+        assert r.status_code == 400
+        assert _err(r)["reason"] == f"request [{path}] contains unrecognized parameter: [{name}]{suggestion}"
+
+
+@pytest.mark.parametrize("field", ["format", "pretty", "prety", "human", "error_trace", "filter_path", "form"])
+def test_response_parameters_are_not_suggested_for_template_fields(client, doc, field):
+    for path in (f"/{doc}/_search/template", "/_render/template"):
+        r = client.post(path, json={field: "json", "source": {"query": {"match_all": {}}}})
+        assert r.status_code == 400
+        assert _err(r)["reason"] == f"[1:2] [search_template] unknown field [{field}]"
+
+
+@pytest.mark.parametrize("param,value", [p for p in RESPONSE_PARAMS if p[1] != "yaml"])
+def test_scroll_pages_accept_response_parameters(client, index_factory, param, value):
+    idx = index_factory(settings=SINGLE)
+    _seed(client, idx, 5)
+    pages = []
+    for params in ({}, {param: value}):
+        r = client.post(f"/{idx}/_search", params={"scroll": "1m", **params}, json={"size": 2, "sort": ["_doc"]})
+        found = [r.json()["hits"]]
+        sid = r.json()["_scroll_id"]
+        for _ in range(3):
+            r = client.post("/_search/scroll", params=params, json={"scroll": "1m", "scroll_id": sid})
+            assert r.status_code == 200, r.text
+            found.append(r.json()["hits"])
+        assert client.request("DELETE", "/_search/scroll", json={"scroll_id": sid}).status_code == 200
+        pages.append(found)
+    assert [len(p["hits"]) for p in pages[0]] == [2, 2, 1, 0]
+    assert pages[1] == pages[0]
+
+
 def test_scroll_pages_have_their_own_format(client, index_factory):
     idx = index_factory(settings=SINGLE)
     _seed(client, idx, 3)

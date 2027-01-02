@@ -38,7 +38,7 @@ impl LinearScroll {
             || !req
                 .query
                 .iter()
-                .all(|(key, _)| matches!(key.as_str(), "scroll" | "size"))
+                .all(|(key, _)| crate::errors::known_param(&["scroll", "size"], key))
             || idx.searcher.has_stale_documents()
         {
             return None;
@@ -76,6 +76,14 @@ impl LinearScroll {
             omit_source: !source || !source_enabled_search(idx),
             source_filter: mapping_source_spec(idx),
             sort_doc,
+        })
+    }
+
+    /// Whether the request for a further page has no parameter that the pages
+    /// cut from the snapshot don't read.
+    pub fn answers(req: &crate::http::Req) -> bool {
+        req.query.iter().all(|(key, _)| {
+            crate::errors::known_param(&["scroll", "scroll_id", "rest_total_hits_as_int"], key)
         })
     }
 

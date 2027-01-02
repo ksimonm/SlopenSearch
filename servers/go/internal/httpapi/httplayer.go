@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -296,11 +297,9 @@ func unknownNameSuggestion(name string, allowed map[string]bool) string {
 		name  string
 	}
 	var candidates []candidate
-	for _, names := range []map[string]bool{allowed, responseParams} {
-		for allowedName := range names {
-			if score := levenshteinSimilarity(name, allowedName); score > 0.5 {
-				candidates = append(candidates, candidate{score, allowedName})
-			}
+	for allowedName := range allowed {
+		if score := levenshteinSimilarity(name, allowedName); score > 0.5 {
+			candidates = append(candidates, candidate{score, allowedName})
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
@@ -323,13 +322,16 @@ func unknownNameSuggestion(name string, allowed map[string]bool) string {
 	}
 }
 
-// unrecognizedParamsReason formats OpenSearch's "unrecognized parameter" message.
+// unrecognizedParamsReason formats OpenSearch's "unrecognized parameter" message;
+// it suggests the endpoint's allowed parameters and the responseParams.
 func unrecognizedParamsReason(path string, bad []string, allowed map[string]bool) string {
 	sort.Strings(bad)
+	known := maps.Clone(responseParams)
+	maps.Copy(known, allowed)
 	parts := make([]string, 0, len(bad))
 	for _, k := range bad {
 		s := "[" + k + "]"
-		if suggestion := unknownNameSuggestion(k, allowed); suggestion != "" {
+		if suggestion := unknownNameSuggestion(k, known); suggestion != "" {
 			s += " -> " + suggestion
 		}
 		parts = append(parts, s)

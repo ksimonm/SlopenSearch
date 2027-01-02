@@ -231,10 +231,12 @@ func taskTimeoutError(t *storedTask) *apierr.Error {
 		Reason: fmt.Sprintf("Timed out waiting for completion of [%s@%x]", class, uint32(t.id*2654435761))}
 }
 
-// formatParams are dropped from internal sub-requests: their output is
+// outputParam reports whether the URL parameter name only says how and when the
+// client gets the answer. Internal sub-requests drop those: their output is
 // parsed, never sent to the client.
-var formatParams = map[string]bool{"wait_for_completion": true, "pretty": true, "human": true,
-	"error_trace": true, "filter_path": true, "format": true}
+func outputParam(name string) bool {
+	return name == "wait_for_completion" || responseParams[name]
+}
 
 func subRequest(r *http.Request, path string, q url.Values, body []byte) *http.Request {
 	r2 := r.Clone(r.Context())
@@ -358,7 +360,7 @@ func (s *Server) runThrottled(t *storedTask, r *http.Request, segs []string, q u
 		case "requests_per_second", "slices", "max_docs", "scroll_size", "q":
 			continue
 		}
-		if !formatParams[k] {
+		if !outputParam(k) {
 			nq[k] = v
 		}
 	}

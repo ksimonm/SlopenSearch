@@ -233,6 +233,7 @@ pub fn unknown_params(path: &str, query: &[(String, String)], allowed: &[&str]) 
 }
 
 /// BaseRestHandler.unrecognized: "request [p] contains unrecognized parameter(s): [a] -> did you mean [b]?, ..."
+/// The names suggested are the endpoint's `candidates` and [`RESPONSE_PARAMS`].
 pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], kind: &str) -> String {
     let mut msg = format!(
         "request [{}] contains unrecognized {}{}: ",
@@ -240,6 +241,8 @@ pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], k
         kind,
         if invalid.len() > 1 { "s" } else { "" }
     );
+    let mut known = candidates.to_vec();
+    known.extend(RESPONSE_PARAMS.iter().filter(|p| !candidates.contains(p)));
     let mut first = true;
     for inv in invalid {
         if !first {
@@ -247,7 +250,7 @@ pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], k
         }
         first = false;
         msg.push_str(&format!("[{}]", inv));
-        if let Some(suggestion) = unknown_name_suggestion(inv, candidates) {
+        if let Some(suggestion) = unknown_name_suggestion(inv, &known) {
             msg.push_str(" -> ");
             msg.push_str(&suggestion);
         }
@@ -258,7 +261,6 @@ pub fn unrecognized_message(path: &str, invalid: &[&str], candidates: &[&str], k
 pub fn unknown_name_suggestion(name: &str, candidates: &[&str]) -> Option<String> {
     let mut scored: Vec<(f64, &str)> = candidates
         .iter()
-        .chain(&RESPONSE_PARAMS)
         .map(|candidate| (levenshtein_similarity(name, candidate), *candidate))
         .filter(|(score, _)| *score > 0.5)
         .collect();
